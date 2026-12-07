@@ -56,6 +56,10 @@ env:
   UV_VERSION: "0.12.5"
   OSV_SCANNER_VERSION: "2.3.8"
   OSV_SCANNER_SHA256: "bc98e15319ed0d515e3f9235287ba53cdc5535d576d24fd573978ecfe9ab92dc"
+  # GuardDog needs pygit2, which ships no wheel for a Python newer than it
+  # supports; left to choose, uv took 3.14 and the build from source failed
+  # for want of libgit2's headers. Both tools run on this one.
+  PYTHON_VERSION: "3.13"
 
 jobs:
   supply-chain:
@@ -117,8 +121,8 @@ jobs:
           GUARDDOG_VERSION: ${{ inputs.guarddog-version }}
         run: |
           set -euo pipefail
-          uv tool install ./supply-chain-guards
-          uv tool install "guarddog==$GUARDDOG_VERSION"
+          uv tool install --python "$PYTHON_VERSION" ./supply-chain-guards
+          uv tool install --python "$PYTHON_VERSION" "guarddog==$GUARDDOG_VERSION"
           bin="$HOME/.local/bin"
           mkdir -p "$bin"
           curl -fsSL -o "$RUNNER_TEMP/osv-scanner" \
@@ -140,6 +144,7 @@ jobs:
           done
 
       - name: OSV advisories, the whole lock
+        id: audit
         working-directory: repo
         run: |
           set +e
@@ -155,7 +160,9 @@ jobs:
           exit "$status"
 
       - name: GuardDog, what the pull request adds (the whole lock on other events)
-        if: ${{ !cancelled() }}
+        # After the OSV step whatever it found, but not when it never ran:
+        # then the tools are not there and this would only repeat the failure.
+        if: ${{ !cancelled() && (steps.audit.outcome == 'success' || steps.audit.outcome == 'failure') }}
         working-directory: repo
         env:
           EVENT: ${{ github.event_name }}
