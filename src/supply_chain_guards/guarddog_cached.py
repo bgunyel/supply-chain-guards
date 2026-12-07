@@ -47,8 +47,9 @@ A scan result is a fact about PyPI — package X at version Y, judged by
 GuardDog Z — not a fact about any one project, so results are cached in
 `$XDG_CACHE_HOME/guarddog-cached/cache.json` and every project on the
 machine reuses every other project's scans. This module lives in
-ai-common so a project gets the wrapper by depending on the library
-rather than by copying a script into its own `scripts/`.
+supply-chain-guards, installed once per machine with `uv tool install`, so a
+project gets the wrapper without copying a script into its own `scripts/`
+and without depending on a library whose upgrades the wrapper vets.
 
 Being shared is what makes the cache worth having and is also the source
 of everything careful about it: entries are keyed on all three of

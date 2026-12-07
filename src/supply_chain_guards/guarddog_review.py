@@ -47,7 +47,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ai_common.security.guarddog_cached import (
+from supply_chain_guards.guarddog_cached import (
     REPORT_PROVENANCE_KEY,
     _write_json_atomically,
     cache_path,
