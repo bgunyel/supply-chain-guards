@@ -114,14 +114,27 @@ In the repository, commit this to `.claude/settings.json`:
 }
 ```
 
-Then, once per clone:
+Then, once per clone, after accepting the folder's trust dialog:
 
 ```bash
 claude plugin install supply-chain-guards@supply-chain-guards --scope project
 ```
 
-It depends on agent-guards `^0.2`, which is installed with it. Configure
-agent-guards as its README says.
+It depends on agent-guards `^0.2`, which the install brings with it and adds
+to `enabledPlugins`. **Both marketplaces have to be declared.** Without
+agent-guards', the install still reports success, warns that the dependency
+was not installed, and leaves supply-chain-guards unable to load.
+
+Where no trust dialog is ever shown (a scripted or headless setup), register
+both marketplaces first, then install:
+
+```bash
+claude plugin marketplace add bgunyel/supply-chain-guards --scope project
+claude plugin marketplace add bgunyel/agent-guards --scope project
+claude plugin install supply-chain-guards@supply-chain-guards --scope project
+```
+
+Configure agent-guards as its README says.
 
 ## Versions
 
