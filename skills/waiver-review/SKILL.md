@@ -1,6 +1,6 @@
 ---
 name: waiver-review
-description: Adjudicate GuardDog findings stored in the machine-wide report cache — read the rule that fired and the code it matched, decide whether it is a rule defect or real behaviour, and record the decision. Use when `make scan` or `make upgrade-safe` blocks on a package, when `guarddog-review` lists reports awaiting review, or when asked to review, waive, or accept a GuardDog finding.
+description: Adjudicate GuardDog findings stored in the machine-wide report cache — read the rule that fired and the code it matched, decide whether it is a rule defect or real behaviour, and record the decision. Use when `supply-chain-guards scan`, `verify` or `upgrade-safe` (or a `make` target that calls one) blocks on a package, when `guarddog-review` lists reports awaiting review, or when asked to review, waive, or accept a GuardDog finding.
 ---
 
 # Reviewing a GuardDog finding
@@ -42,8 +42,11 @@ version to the next.
 ### 1. List what is awaiting review
 
 ```bash
-cd /home/bgunyel/source/ai/ai-common && uv run guarddog-review
+guarddog-review
 ```
+
+`guarddog-review` comes with supply-chain-guards (`uv tool install`) and reads
+the machine-wide cache, so it runs from any directory.
 
 Blocking findings are listed first — those are what something is waiting on.
 Reports with no findings are never listed; there is nothing in them to decide.
@@ -150,7 +153,7 @@ the extra fields are for the next human to read:
 Then record the review:
 
 ```bash
-cd /home/bgunyel/source/ai/ai-common && uv run guarddog-review \
+guarddog-review \
   --record 'google-genai==2.11.0@3.1.0' --outcome waived \
   --note 'rule defect: eval( inside Retrieval(, JS branch on a .py file'
 ```
@@ -160,8 +163,10 @@ the note should say what the code actually does.
 
 ### 8. Verify the gate agrees
 
+In the repository whose scan blocked, from its root:
+
 ```bash
-cd /home/bgunyel/source/ai/ai-common && make scan
+supply-chain-guards scan
 ```
 
 The waived finding must still be **reported** and must no longer **block**.
@@ -183,7 +188,8 @@ Re-run `guarddog-review` and confirm the entry is no longer awaiting review.
 - Waived findings have an `accepted.json` entry keyed on `name==version`,
   carrying a note that says which classification was made and why.
 - Every decided report has a ledger entry, waived or rejected.
-- `make scan` reports the waived findings and no longer blocks on them.
+- `supply-chain-guards scan` reports the waived findings and no longer blocks
+  on them.
 
 ## Notes
 
