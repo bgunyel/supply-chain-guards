@@ -1,0 +1,179 @@
+# The supply-chain gate as a reusable workflow. A repository that locks its
+# dependencies with uv calls it from its own CI, pinned to a release tag:
+#
+#   jobs:
+#     supply-chain:
+#       uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.1.0
+#
+# It runs, in the caller's repository root:
+#
+#   supply-chain-guards audit    OSV/GHSA advisories against the whole uv.lock
+#   supply-chain-guards scan     GuardDog static analysis
+#
+# On a pull request GuardDog scans only the packages the pull request adds or
+# moves (`--changed-since` the base branch): CI starts with no GuardDog cache,
+# and a scan takes from seconds to minutes per package, so the whole lock on
+# every pull request would not finish. On any other event it scans the whole
+# lock. OSV always reads the whole lock: it takes seconds, and an advisory can
+# be published against a package nobody touched.
+#
+# A blocking finding fails the check. Review it locally with the waiver-review
+# skill; a waiver lives in the machine-wide accepted.json of whoever reviews
+# it, not in CI, so a finding waived on a laptop still blocks here. That is
+# deliberate for now: a waiver is a person's decision, and this workflow has
+# no committed place to read one from.
+#
+# THE TOOL RUN IS THE ONE THE PINNED TAG SHIPS. A called workflow's `github`
+# context is the caller's, so supply-chain-guards is checked out by
+# `job.workflow_repository` at `job.workflow_sha`, as agent-guards'
+# config-check.yml does: for a caller pinned to a release tag that is the tag
+# object, which the checkout resolves to the tagged commit, so the commit that
+# runs is printed from the checkout itself.
+#
+# THE CHECK NAME IS `supply-chain` AND STAYS THAT. A caller requires it as
+# `<caller job> / supply-chain`; renaming this job would leave such a rule
+# waiting for a check that no longer comes.
+#
+# The scanners are pinned: uv by version, GuardDog by version (an input, so a
+# caller can move it without a release here), and osv-scanner by version and
+# SHA-256. No token is left in either checkout, and none is in the steps that
+# run the scanners. The scans need the network (PyPI, the OSV database), so
+# unlike config-check.yml they do not run in a network namespace.
+name: supply chain
+
+on:
+  workflow_call:
+    inputs:
+      guarddog-version:
+        description: GuardDog version to install from PyPI
+        type: string
+        default: "3.1.0"
+
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: "0.12.5"
+  OSV_SCANNER_VERSION: "2.3.8"
+  OSV_SCANNER_SHA256: "bc98e15319ed0d515e3f9235287ba53cdc5535d576d24fd573978ecfe9ab92dc"
+
+jobs:
+  supply-chain:
+    name: supply-chain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: refuse an unknown supply-chain-guards commit
+        env:
+          SCG_REPOSITORY: ${{ job.workflow_repository }}
+          SCG_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [ -z "$SCG_REPOSITORY" ] || [ -z "$SCG_SHA" ]; then
+            echo "::error::job.workflow_repository or job.workflow_sha is empty, so which supply-chain-guards to run is unknown"
+            exit 1
+          fi
+          echo "supply-chain-guards: $SCG_REPOSITORY, called at $SCG_SHA (a commit, or the tag object of a release tag)"
+
+      - name: check out the repository under check
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: repo
+          # The base branch has to be there for --changed-since.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: check out supply-chain-guards at the commit this workflow was called at
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: supply-chain-guards
+          persist-credentials: false
+
+      - name: name the supply-chain-guards commit that runs
+        env:
+          SCG_REPOSITORY: ${{ job.workflow_repository }}
+          SCG_SHA: ${{ job.workflow_sha }}
+        run: |
+          commit=$(git -C supply-chain-guards rev-parse HEAD) || exit 1
+          echo "supply-chain-guards commit that runs: $commit"
+          {
+            echo '### supply-chain-guards'
+            echo
+            echo "\`$SCG_REPOSITORY\` at commit \`$commit\`, called at \`$SCG_SHA\`"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+
+      - name: install supply-chain-guards, GuardDog and osv-scanner
+        env:
+          GUARDDOG_VERSION: ${{ inputs.guarddog-version }}
+        run: |
+          set -euo pipefail
+          uv tool install ./supply-chain-guards
+          uv tool install "guarddog==$GUARDDOG_VERSION"
+          bin="$HOME/.local/bin"
+          mkdir -p "$bin"
+          curl -fsSL -o "$RUNNER_TEMP/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/v$OSV_SCANNER_VERSION/osv-scanner_linux_amd64"
+          echo "$OSV_SCANNER_SHA256  $RUNNER_TEMP/osv-scanner" | sha256sum --check --strict
+          install -m 0755 "$RUNNER_TEMP/osv-scanner" "$bin/osv-scanner"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: refuse a credential the scans could reach
+        run: |
+          if [ -n "${GITHUB_TOKEN:-}${GH_TOKEN:-}" ]; then
+            echo "::error::a token is in the scans' environment"
+            exit 1
+          fi
+          for d in repo supply-chain-guards; do
+            found=0
+            git -C "$d" config --get-regexp '^http\..*\.extraheader$' || found=$?
+            [ "$found" -eq 1 ] || { echo "::error::checkout left a credential in $d, or git config exited $found"; exit 1; }
+          done
+
+      - name: OSV advisories, the whole lock
+        working-directory: repo
+        run: |
+          set +e
+          supply-chain-guards audit 2>&1 | tee "$RUNNER_TEMP/audit.log"
+          status=${PIPESTATUS[0]}
+          {
+            echo '### OSV advisories'
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/audit.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: GuardDog, what the pull request adds (the whole lock on other events)
+        if: ${{ !cancelled() }}
+        working-directory: repo
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set +e
+          if [ "$EVENT" = pull_request ]; then
+            set -- --changed-since "origin/$BASE_REF"
+          else
+            set --
+          fi
+          supply-chain-guards scan "$@" 2>&1 | tee "$RUNNER_TEMP/scan.log"
+          status=${PIPESTATUS[0]}
+          {
+            echo '### GuardDog'
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/scan.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
