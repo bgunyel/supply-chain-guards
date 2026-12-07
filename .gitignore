@@ -1,0 +1,22 @@
+# Python generated files/folders
+.idea/
+__pycache__/
+.ipynb_checkpoints/
+
+# Virtual Environments
+.venv/
+
+# Coding Assistants Related
+.claude/settings.local.json
+.claude/worktrees/
+
+# Input/Output folders
+input/
+out/
+tmp/
+
+# Environment Variables
+.env
+
+
+

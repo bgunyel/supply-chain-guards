@@ -1,0 +1,14 @@
+{
+  "name": "supply-chain-guards",
+  "owner": {
+    "name": "Bertan Günyel"
+  },
+  "allowCrossMarketplaceDependenciesOn": ["agent-guards"],
+  "plugins": [
+    {
+      "name": "supply-chain-guards",
+      "source": "./",
+      "description": "Review GuardDog findings and record waivers; installs agent-guards with it"
+    }
+  ]
+}

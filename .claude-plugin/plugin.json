@@ -1,0 +1,15 @@
+{
+  "name": "supply-chain-guards",
+  "version": "0.1.0",
+  "description": "Review GuardDog findings and record waivers; installs agent-guards with it",
+  "author": {
+    "name": "Bertan Günyel"
+  },
+  "dependencies": [
+    {
+      "name": "agent-guards",
+      "marketplace": "agent-guards",
+      "version": "^0.2"
+    }
+  ]
+}
