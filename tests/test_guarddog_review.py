@@ -1,0 +1,193 @@
+"""The review ledger: what has been adjudicated, and when that goes stale.
+
+The rule under test: a ledger entry records that a person looked, and never
+changes a verdict; a review covers exactly the findings that were seen.
+"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from conftest import clean_report, risk
+from supply_chain_guards import guarddog_cached as gc
+from supply_chain_guards import guarddog_review as gr
+
+
+def store(name: str, version: str, report: dict, guarddog_version: str = "2.9.0"):
+    return gc.save_report(name, version, guarddog_version, report, "2026-12-07T09:00:00+00:00")
+
+
+def finding_report(name: str, *risks: dict, results: dict | None = None) -> dict:
+    return clean_report(name, risks=list(risks), results=results or {})
+
+
+# --- what a reviewer judges ---------------------------------------------------
+
+def test_the_subject_carries_the_text_each_rule_matched():
+    report = finding_report(
+        "google-genai", risk("high", rule="threat-runtime-obfuscation", location="a.py:9"),
+        results={"threat-runtime-obfuscation": [{"match": "eval("}, {"match": "eval("},
+                                                {"match": None}, "junk"]})
+    assert gr.review_subject(report) == [{
+        "rule": "threat-runtime-obfuscation", "severity": "high", "location": "a.py:9",
+        "matched": ["eval("], "detail": "sends data out",
+    }]
+
+
+def test_the_subject_is_ordered_whatever_order_guarddog_used():
+    a, b = risk("low", rule="a-rule"), risk("high", rule="b-rule")
+    assert gr.review_subject(finding_report("p", b, a)) == gr.review_subject(finding_report("p", a, b))
+
+
+def test_a_finding_without_a_location_is_described_by_its_detail():
+    bare = {"name": "risk.bundled_binary", "severity": "medium",
+            "threat_description": "ships   a\nbinary"}
+    assert gr.describe(gr.review_subject(finding_report("p", bare))) == [
+        "risk.bundled_binary [medium] — ships a binary"]
+
+
+def test_a_located_finding_is_described_by_where_and_what_matched():
+    report = finding_report("p", risk("high"), results={
+        "threat-network-exfiltration": [{"match": "post("}]})
+    assert gr.describe(gr.review_subject(report)) == [
+        "threat-network-exfiltration [high] at pkg/net.py:12 matched 'post('"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r["risks"][0].update(severity="medium"),
+    lambda r: r["risks"][0].update(threat_location="pkg/other.py:1"),
+    lambda r: r["results"].update({"threat-network-exfiltration": [{"match": "get("}]}),
+    lambda r: r["risks"].append(risk("low", rule="another")),
+])
+def test_any_change_to_what_was_seen_changes_the_digest(change):
+    report = finding_report("p", risk("high"), results={
+        "threat-network-exfiltration": [{"match": "post("}]})
+    before = gr.subject_digest(gr.review_subject(report))
+    change(report)
+    assert gr.subject_digest(gr.review_subject(report)) != before
+
+
+# --- what is pending ----------------------------------------------------------
+
+def test_reports_without_findings_are_never_pending():
+    store("quiet", "1.0", clean_report("quiet"))
+    reports, unreadable = gr.stored_reports()
+    assert len(reports) == 1 and unreadable == []
+    assert gr.pending(reports, gr.load_reviewed()) == []
+
+
+def test_blocking_reports_come_first():
+    store("aaa", "1.0", finding_report("aaa", risk("low")))
+    store("zzz", "1.0", finding_report("zzz", risk("high")))
+    reports, _ = gr.stored_reports()
+    assert [r.key for r in gr.pending(reports, gr.load_reviewed())] == [
+        "zzz==1.0@2.9.0", "aaa==1.0@2.9.0"]
+
+
+def test_a_review_covers_the_report_until_its_findings_change():
+    store("p", "1.0", finding_report("p", risk("high")))
+    ledger = gr.load_reviewed()
+    reports, _ = gr.stored_reports()
+    gr.record_review(ledger, reports[0], "waived", "rule defect: matched a docstring")
+    gr.save_reviewed(ledger)
+    assert gr.pending(gr.stored_reports()[0], gr.load_reviewed()) == []
+
+    store("p", "1.0", finding_report("p", risk("high"), risk("low", rule="new-rule")))
+    assert [r.key for r in gr.pending(gr.stored_reports()[0], gr.load_reviewed())] == [
+        "p==1.0@2.9.0"]
+
+
+def test_a_review_is_of_one_guarddog_version():
+    store("p", "1.0", finding_report("p", risk("high")))
+    ledger = gr.load_reviewed()
+    gr.record_review(ledger, gr.stored_reports()[0][0], "rejected", "real exfiltration")
+    gr.save_reviewed(ledger)
+    store("p", "1.0", finding_report("p", risk("high")), guarddog_version="3.0.0")
+    assert [r.key for r in gr.pending(gr.stored_reports()[0], gr.load_reviewed())] == [
+        "p==1.0@3.0.0"]
+
+
+def test_unreadable_reports_are_returned_not_skipped(isolated_cache):
+    reports_dir = isolated_cache / "reports"
+    reports_dir.mkdir(parents=True)
+    (reports_dir / "broken.json").write_text("{")
+    (reports_dir / "list.json").write_text("[]")
+    (reports_dir / "anonymous.json").write_text(json.dumps(clean_report("x")))
+    reports, unreadable = gr.stored_reports()
+    assert reports == []
+    reasons = {path.name: why for path, why in unreadable}
+    assert set(reasons) == {"broken.json", "list.json", "anonymous.json"}
+    assert reasons["list.json"] == "not a JSON object"
+    assert reasons["anonymous.json"] == f"no {gc.REPORT_PROVENANCE_KEY}.cache_key"
+
+
+# --- recording a decision -----------------------------------------------------
+
+def test_a_review_needs_a_known_outcome_and_a_note():
+    store("p", "1.0", finding_report("p", risk("high")))
+    report = gr.stored_reports()[0][0]
+    ledger = gr.load_reviewed()
+    with pytest.raises(ValueError, match="outcome"):
+        gr.record_review(ledger, report, "fine", "looked at it")
+    with pytest.raises(ValueError, match="note"):
+        gr.record_review(ledger, report, "waived", "   ")
+    assert ledger["reviewed"] == {}
+
+
+@pytest.mark.parametrize("content", [
+    "nope", json.dumps({"schema": 99, "reviewed": {"k": {}}}),
+    json.dumps({"schema": gr.REVIEW_SCHEMA, "reviewed": []}),
+])
+def test_an_unusable_ledger_starts_empty(isolated_cache, content):
+    isolated_cache.mkdir(parents=True)
+    (isolated_cache / "reviewed.json").write_text(content)
+    assert gr.load_reviewed() == {"schema": gr.REVIEW_SCHEMA, "reviewed": {}}
+
+
+# --- the command ----------------------------------------------------------------
+
+def test_listing_reports_counts_and_unreadable_files(isolated_cache, capsys):
+    store("p", "1.0", finding_report("p", risk("high")))
+    store("q", "1.0", clean_report("q"))
+    (isolated_cache / "reports" / "broken.json").write_text("{")
+    assert gr.main(["guarddog-review"]) == 0
+    out = capsys.readouterr().out
+    assert "2 stored reports · 1 with findings · 1 awaiting review" in out
+    assert "1 report(s) could not be read" in out
+    assert "p==1.0@2.9.0  ← fails the gate" in out
+
+
+def test_recording_a_waiver_does_not_write_one(isolated_cache, capsys):
+    store("p", "1.0", finding_report("p", risk("high")))
+    assert gr.main(["guarddog-review", "--record", "p==1.0@2.9.0",
+                    "--outcome", "waived", "--note", "matched a comment"]) == 0
+    out = capsys.readouterr().out
+    assert "still blocks until a waiver is written into accepted.json" in out
+    assert not (isolated_cache / "accepted.json").exists()
+    entry = gr.load_reviewed()["reviewed"]["p==1.0@2.9.0"]
+    assert entry["outcome"] == "waived" and entry["note"] == "matched a comment"
+    # The gate still blocks: only accepted.json waives.
+    cached = {"errors": {}, "risks": [risk("high")]}
+    assert gc.verdict_for(cached, gc.waived_rules(gc.load_accepted(), "p", "1.0"))[0] == gc.BLOCKED
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["--record", "p==1.0@2.9.0", "--outcome", "waived"], "needs both --outcome and --note"),
+    (["--record", "nobody==1@2", "--outcome", "rejected", "--note", "x"], "no stored report"),
+])
+def test_a_bad_record_request_exits_2(capsys, argv, message):
+    store("p", "1.0", finding_report("p", risk("high")))
+    assert gr.main(["guarddog-review", *argv]) == 2
+    assert message in capsys.readouterr().err
+
+
+def test_all_lists_reviewed_reports_too(capsys):
+    store("p", "1.0", finding_report("p", risk("high")))
+    gr.main(["guarddog-review", "--record", "p==1.0@2.9.0", "--outcome", "rejected",
+             "--note", "real"])
+    capsys.readouterr()
+    gr.main(["guarddog-review"])
+    assert "Nothing awaiting review." in capsys.readouterr().out
+    gr.main(["guarddog-review", "--all"])
+    assert "p==1.0@2.9.0" in capsys.readouterr().out
