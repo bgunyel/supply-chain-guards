@@ -1,0 +1,4 @@
+# Text files are checked out with LF everywhere: a CRLF checkout, from
+# core.autocrlf=true on Windows, breaks shebang lines and the scripts behind
+# them (agent-guards AG-17).
+* text=auto eol=lf
