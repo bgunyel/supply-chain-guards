@@ -1,0 +1,283 @@
+"""The five commands: what each runs, what it refuses, and what it leaves behind.
+
+The rule under test for `upgrade-safe`: a candidate lock is adopted only when
+both scans pass it, and every other ending — a failed scan, an unfinished
+one, an interrupt, a termination — leaves uv.lock exactly as it was.
+"""
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+
+import pytest
+
+from conftest import clean_report, risk
+from supply_chain_guards import cli
+
+OLD_LOCK = "old lock\n"
+NEW_LOCK = "candidate lock\n"
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch, tools):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "uv.lock").write_text(OLD_LOCK)
+    monkeypatch.chdir(root)
+    return root
+
+
+def export_gives(tools, *pins: str) -> None:
+    tools.on("uv", "export", write_output="".join(f"{pin}\n" for pin in pins))
+
+
+def candidate(tools, *pins: str) -> None:
+    tools.on("uv", "lock --upgrade", write_lock=NEW_LOCK)
+    export_gives(tools, *pins)
+
+
+def lock(repo) -> str:
+    return (repo / "uv.lock").read_text()
+
+
+def commands(tools) -> list[str]:
+    return [" ".join([c["tool"], *c["args"]]) for c in tools.calls()]
+
+
+# --- refusing to run ----------------------------------------------------------
+
+@pytest.mark.parametrize("command, tool", [
+    ("audit", "osv-scanner"), ("scan", "guarddog"), ("verify", "osv-scanner"),
+    ("verify", "guarddog"), ("upgrade-safe", "osv-scanner"), ("upgrade-safe", "guarddog"),
+])
+def test_a_missing_scanner_is_named_with_how_to_install_it(repo, guarddog, command, tool,
+                                                          capsys):
+    (guarddog.bin / tool).unlink()
+    # Leave only the fakes and the interpreter's own directory on PATH, so a
+    # real scanner installed on this machine cannot stand in for the fake.
+    os.environ["PATH"] = os.pathsep.join([str(guarddog.bin), os.path.dirname(sys.executable)])
+    assert cli.main([command]) == 1
+    assert f"{tool} not installed. Install via" in capsys.readouterr().out
+    assert lock(repo) == OLD_LOCK
+
+
+@pytest.mark.parametrize("command", ["audit", "scan", "verify", "upgrade-safe"])
+def test_without_a_uv_lock_nothing_runs(repo, tools, command, capsys):
+    (repo / "uv.lock").unlink()
+    assert cli.main([command]) == 2
+    assert "No uv.lock in" in capsys.readouterr().out
+    assert tools.calls() == []
+
+
+def test_a_command_is_required(capsys):
+    with pytest.raises(SystemExit) as exit_:
+        cli.main([])
+    assert exit_.value.code == 2
+
+
+# --- audit, scan, verify --------------------------------------------------------
+
+def test_audit_runs_osv_on_the_lock_and_returns_its_exit(repo, tools):
+    tools.on("osv-scanner", "--lockfile", exit=1)
+    assert cli.main(["audit"]) == 1
+    assert commands(tools) == ["osv-scanner --lockfile=uv.lock"]
+
+
+def test_scan_exports_the_frozen_lock_and_scans_every_pin(repo, tools, guarddog):
+    export_gives(tools, "a==1.0.1", "b==2.0.1")
+    guarddog.answer("a", "1.0.1", clean_report("a"))
+    guarddog.answer("b", "2.0.1", clean_report("b"))
+    assert cli.main(["scan"]) == 0
+    [export] = tools.calls("uv")
+    assert export["args"][:4] == ["export", "--frozen", "--no-hashes", "--all-groups"]
+    assert guarddog.scans() == ["a==1.0.1", "b==2.0.1"]
+
+
+def test_scan_leaves_nothing_in_the_repository(repo, tools, guarddog):
+    export_gives(tools, "a==1.0.1")
+    guarddog.answer("a", "1.0.1", clean_report("a"))
+    cli.main(["scan"])
+    assert sorted(p.name for p in repo.iterdir()) == ["uv.lock"]
+    out = tools.calls("uv")[0]["args"]
+    exported = out[out.index("-o") + 1]
+    assert not os.path.exists(exported)
+    assert not exported.startswith(str(repo))
+
+
+def test_scan_fails_on_a_blocking_finding(repo, tools, guarddog):
+    export_gives(tools, "bad==1.0.1")
+    guarddog.answer("bad", "1.0.1", clean_report("bad", risks=[risk("high")]))
+    assert cli.main(["scan"]) == 1
+
+
+def test_scan_fails_when_the_export_fails(repo, tools, guarddog, capsys):
+    tools.on("uv", "export", exit=2)
+    assert cli.main(["scan"]) == 1
+    assert "uv export failed" in capsys.readouterr().out
+    assert guarddog.scans() == []
+
+
+def test_scan_passes_the_budget_on_and_says_unfinished_is_not_a_pass(repo, tools, guarddog,
+                                                                     capsys):
+    export_gives(tools, "a==1.0.1")
+    assert cli.main(["scan", "--time-budget", "0"]) == 75
+    assert "UNFINISHED is not" in capsys.readouterr().out
+    assert guarddog.scans() == []
+
+
+def test_scan_passes_the_scan_timeout_on(repo, tools, guarddog):
+    export_gives(tools, "slow==1.0.1")
+    guarddog.answer("slow", "1.0.1", clean_report("slow"), sleep=10)
+    assert cli.main(["scan", "--scan-timeout", "0.5"]) == 1
+
+
+def test_verify_stops_at_a_failed_audit(repo, tools, guarddog):
+    tools.on("osv-scanner", "--lockfile", exit=1)
+    export_gives(tools, "a==1.0.1")
+    assert cli.main(["verify"]) == 1
+    assert tools.calls("uv") == [] and guarddog.scans() == []
+
+
+def test_verify_runs_both(repo, tools, guarddog):
+    export_gives(tools, "a==1.0.1")
+    guarddog.answer("a", "1.0.1", clean_report("a"))
+    assert cli.main(["verify"]) == 0
+    assert commands(tools)[0] == "osv-scanner --lockfile=uv.lock"
+    assert guarddog.scans() == ["a==1.0.1"]
+
+
+# --- upgrade-safe ---------------------------------------------------------------
+
+def test_a_clean_candidate_is_adopted_and_synced(repo, tools, guarddog, capsys):
+    candidate(tools, "a==1.0.1")
+    guarddog.answer("a", "1.0.1", clean_report("a"))
+    assert cli.main(["upgrade-safe"]) == 0
+    assert lock(repo) == NEW_LOCK
+    assert not (repo / "uv.lock.preupgrade").exists()
+    assert commands(tools)[-1] == "uv sync --all-groups"
+    # Both scanners read the candidate, not the committed lock.
+    assert [c["lock"] for c in tools.calls("osv-scanner")] == [NEW_LOCK]
+    assert "✓ Clean across both tiers" in capsys.readouterr().out
+
+
+def test_a_candidate_osv_rejects_is_not_adopted(repo, tools, guarddog, capsys):
+    candidate(tools, "a==1.0.1")
+    tools.on("osv-scanner", "--lockfile", exit=1)
+    assert cli.main(["upgrade-safe"]) == 1
+    assert lock(repo) == OLD_LOCK and not (repo / "uv.lock.preupgrade").exists()
+    assert guarddog.scans() == []
+    out = capsys.readouterr().out
+    assert "Candidate fails OSV/GHSA scan" in out and "restored" in out
+
+
+def test_a_candidate_guarddog_blocks_is_not_adopted(repo, tools, guarddog):
+    candidate(tools, "bad==1.0.1")
+    guarddog.answer("bad", "1.0.1", clean_report("bad", risks=[risk("high")]))
+    assert cli.main(["upgrade-safe"]) == 1
+    assert lock(repo) == OLD_LOCK
+    assert "uv sync --all-groups" not in commands(tools)
+
+
+def test_an_incompletely_scanned_candidate_is_not_adopted(repo, tools, guarddog):
+    candidate(tools, "gone==1.0.1")
+    assert cli.main(["upgrade-safe"]) == 1
+    assert lock(repo) == OLD_LOCK
+
+
+def test_an_unfinished_candidate_is_not_adopted(repo, tools, guarddog, capsys):
+    candidate(tools, "a==1.0.1")
+    assert cli.main(["upgrade-safe", "--time-budget", "0"]) == 75
+    assert lock(repo) == OLD_LOCK
+    assert "adopted only once a run gets all the way through" in capsys.readouterr().out
+
+
+def test_a_failed_resolution_restores_the_lock(repo, tools, guarddog):
+    tools.on("uv", "lock --upgrade", write_lock="half-written\n", exit=1)
+    assert cli.main(["upgrade-safe"]) == 1
+    assert lock(repo) == OLD_LOCK
+    assert tools.calls("osv-scanner") == []
+
+
+def test_a_failed_export_restores_the_lock(repo, tools, guarddog):
+    tools.on("uv", "lock --upgrade", write_lock=NEW_LOCK)
+    tools.on("uv", "export", exit=2)
+    assert cli.main(["upgrade-safe"]) == 1
+    assert lock(repo) == OLD_LOCK
+
+
+def test_an_interrupt_restores_the_lock(repo, tools, guarddog, monkeypatch, capsys):
+    candidate(tools, "a==1.0.1")
+
+    def interrupted(*args):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(cli, "osv", interrupted)
+    assert cli.main(["upgrade-safe"]) == 130
+    assert lock(repo) == OLD_LOCK and not (repo / "uv.lock.preupgrade").exists()
+    assert "Interrupted — nothing adopted" in capsys.readouterr().out
+
+
+def test_an_interrupted_guarddog_sweep_restores_the_lock(repo, tools, guarddog, monkeypatch):
+    candidate(tools, "a==1.0.1")
+    monkeypatch.setattr(cli.guarddog_cached, "main", lambda argv: 130)
+    assert cli.main(["upgrade-safe"]) == 130
+    assert lock(repo) == OLD_LOCK
+
+
+def test_a_terminated_upgrade_restores_the_lock(repo, tools, guarddog):
+    """SIGTERM to a real process: the lock comes back and the exit is 143."""
+    tools.on("uv", "lock --upgrade", write_lock=NEW_LOCK)
+    export_gives(tools, "slow==1.0.1")
+    guarddog.answer("slow", "1.0.1", clean_report("slow"), sleep=30)
+    proc = subprocess.Popen([sys.executable, "-m", "supply_chain_guards.cli", "upgrade-safe"],
+                            cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True)
+    for line in proc.stdout:
+        if "[scanning] slow" in line:
+            break
+    proc.send_signal(signal.SIGTERM)
+    out = proc.communicate(timeout=20)[0]
+    assert proc.returncode == 143, out
+    assert lock(repo) == OLD_LOCK and not (repo / "uv.lock.preupgrade").exists()
+
+
+def test_a_leftover_backup_stops_it_and_is_kept(repo, tools, guarddog, capsys):
+    (repo / "uv.lock.preupgrade").write_text("the lock a person chose\n")
+    candidate(tools, "a==1.0.1")
+    assert cli.main(["upgrade-safe"]) == 2
+    assert (repo / "uv.lock.preupgrade").read_text() == "the lock a person chose\n"
+    assert lock(repo) == OLD_LOCK
+    assert tools.calls() == []
+    assert "an earlier upgrade-safe did not finish" in capsys.readouterr().out
+
+
+def test_a_failed_sync_keeps_the_adopted_lock_and_fails(repo, tools, guarddog, capsys):
+    candidate(tools, "a==1.0.1")
+    tools.on("uv", "sync", exit=1)
+    guarddog.answer("a", "1.0.1", clean_report("a"))
+    assert cli.main(["upgrade-safe"]) == 1
+    assert lock(repo) == NEW_LOCK
+    assert "uv sync failed" in capsys.readouterr().out
+
+
+# --- upgrade --------------------------------------------------------------------
+
+def test_upgrade_takes_only_releases_older_than_a_week(repo, tools, capsys):
+    assert cli.main(["upgrade"]) == 0
+    [call] = tools.calls("uv")
+    assert call["args"][:4] == ["sync", "--all-groups", "--upgrade", "--exclude-newer"]
+    from datetime import datetime, timedelta, timezone
+    cutoff = datetime.strptime(call["args"][4], "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=timezone.utc)
+    age = datetime.now(timezone.utc) - cutoff
+    assert timedelta(days=7) <= age < timedelta(days=7, minutes=1)
+    assert "bypasses both scans" in capsys.readouterr().out
+
+
+def test_the_command_is_installed_under_its_name():
+    proc = subprocess.run([sys.executable, "-m", "supply_chain_guards.cli", "--help"],
+                          capture_output=True, text=True)
+    assert proc.returncode == 0
+    for name in cli.COMMANDS:
+        assert name in proc.stdout

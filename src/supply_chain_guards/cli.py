@@ -1,0 +1,271 @@
+"""`supply-chain-guards`: the gate's five commands, run in a repository's root.
+
+These were Makefile recipes, copied by hand into every repository that had
+the gate. Each repository's Makefile now keeps thin targets that call this
+command, so a fix lands once.
+
+    audit         OSV/GHSA known-advisory scan of the committed uv.lock
+    scan          GuardDog static analysis of every package in uv.lock (cached)
+    verify        audit, then scan
+    upgrade-safe  resolve an upgrade, run both scans on it, adopt it only if
+                  both pass, and restore uv.lock otherwise
+    upgrade       upgrade with only a 7-day quarantine, bypassing both scans
+
+Exit codes: 0 passed; 1 the gate failed or a step it needs failed; 2 the
+command cannot run here; 75 the time budget ran out before every package
+was scanned, which is not a pass; 130 interrupted; 143 terminated.
+
+Two things the recipes did are done differently here, both on purpose:
+
+* The flattened requirements go to a private temporary directory, unique to
+  each run, rather than to a fixed `tmp/flat-requirements.txt`. The recipes
+  moved that file out of /tmp so that another repository's export could not
+  replace it between this repository's export and its read; a fixed path in
+  the repository still let two sweeps in the same repository do the same.
+* `upgrade-safe` refuses to start while `uv.lock.preupgrade` exists. That
+  file is the lock from before an upgrade that never finished (a killed
+  process runs no cleanup), and the recipe's first act was to copy the
+  candidate lock over it, destroying the one copy of the lock a person had
+  chosen.
+
+GuardDog runs in this process, not through `uv run guarddog-cached`. The
+recipes needed `uv run --frozen --no-sync` so that uv would not install a
+rejected candidate's packages before scanning them; with no `uv run` there
+is no sync to prevent.
+"""
+from __future__ import annotations
+
+import argparse
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from supply_chain_guards import guarddog_cached
+
+LOCK = Path("uv.lock")
+BACKUP = Path("uv.lock.preupgrade")
+
+#: How old a release must be before `upgrade` will take it.
+QUARANTINE = timedelta(days=7)
+
+INSTALL_HINTS = {
+    "osv-scanner": "Install via 'brew install osv-scanner', "
+                   "'go install github.com/google/osv-scanner/cmd/osv-scanner@latest', "
+                   "or https://github.com/google/osv-scanner/releases",
+    "guarddog": "Install via 'uv tool install guarddog', 'pip install guarddog', "
+                "or 'docker pull ghcr.io/datadog/guarddog'",
+}
+
+
+class Stop(Exception):
+    """End the command with this exit code; the message is already printed."""
+
+    def __init__(self, code: int):
+        super().__init__(code)
+        self.code = code
+
+
+def say(*lines: str) -> None:
+    print("\n".join(lines), flush=True)
+
+
+def need(*tools: str) -> None:
+    for tool in tools:
+        if shutil.which(tool) is None:
+            say(f"{tool} not installed. {INSTALL_HINTS[tool]}")
+            raise Stop(1)
+
+
+def need_lock() -> None:
+    if not LOCK.is_file():
+        say(f"No uv.lock in {Path.cwd()}. Run this in the root of a repository "
+            f"that locks its dependencies with uv.")
+        raise Stop(2)
+
+
+def run(*argv: str, quiet: bool = False) -> int:
+    out = subprocess.DEVNULL if quiet else None
+    return subprocess.run(argv, stdout=out).returncode
+
+
+def osv() -> int:
+    return run("osv-scanner", f"--lockfile={LOCK}")
+
+
+def guarddog_sweep(budget: float | None, scan_timeout: float | None) -> int:
+    """Flatten uv.lock and scan every pinned package, through the cache.
+
+    `uv export --frozen` is load-bearing: without it, an export from a lock
+    that has drifted from pyproject.toml re-resolves and rewrites uv.lock, so
+    a read-only command would edit the lock and then scan a resolution nobody
+    chose, and `verify` would audit one lock and scan another.
+    """
+    with tempfile.TemporaryDirectory(prefix="supply-chain-guards-") as workdir:
+        requirements = Path(workdir) / "requirements.txt"
+        if run("uv", "export", "--frozen", "--no-hashes", "--all-groups",
+               "-o", str(requirements), quiet=True) != 0:
+            say("✗ uv export failed, so there is nothing to scan.")
+            return 1
+        argv = ["guarddog-cached", str(requirements)]
+        if budget is not None:
+            argv += ["--time-budget", f"{budget:g}"]
+        if scan_timeout is not None:
+            argv += ["--scan-timeout", f"{scan_timeout:g}"]
+        return guarddog_cached.main(argv)
+
+
+def unfinished_note() -> None:
+    say("",
+        "⏱ Time budget reached before every package was scanned. UNFINISHED is not",
+        "  a pass. Completed scans are cached: run it again to continue. (make turns",
+        "  this 75 into its own exit 2; a caller that must tell 'unfinished' from",
+        "  'blocked' should run supply-chain-guards directly.)")
+
+
+# --- the commands -------------------------------------------------------------
+
+def audit(args: argparse.Namespace) -> int:
+    need("osv-scanner")
+    need_lock()
+    return osv()
+
+
+def scan(args: argparse.Namespace) -> int:
+    need("guarddog")
+    need_lock()
+    status = guarddog_sweep(args.time_budget, args.scan_timeout)
+    if status == guarddog_cached.EXIT_UNFINISHED:
+        unfinished_note()
+    return status
+
+
+def verify(args: argparse.Namespace) -> int:
+    need("osv-scanner", "guarddog")
+    need_lock()
+    status = osv()
+    if status != 0:
+        return status
+    return scan(args)
+
+
+def upgrade_safe(args: argparse.Namespace) -> int:
+    need("osv-scanner", "guarddog")
+    need_lock()
+    if BACKUP.exists():
+        say(f"✗ {BACKUP} exists: an earlier upgrade-safe did not finish, and that file",
+            f"  is the lock from before it. Compare it with {LOCK}, then restore it",
+            f"  (mv {BACKUP} {LOCK}) or delete it, and run again.")
+        return 2
+
+    shutil.copy2(LOCK, BACKUP)
+    try:
+        return _upgrade_candidate(args)
+    except KeyboardInterrupt:
+        say("", "⚠ Interrupted — nothing adopted.")
+        return 130
+    finally:
+        if BACKUP.exists():
+            BACKUP.replace(LOCK)
+            say("", f"↩ {LOCK} restored to its pre-upgrade state.")
+
+
+def _upgrade_candidate(args: argparse.Namespace) -> int:
+    say("→ Resolving candidate upgrade...")
+    if run("uv", "lock", "--upgrade") != 0:
+        return 1
+
+    say("→ Tier 1 — OSV/GHSA known-advisory scan...")
+    if osv() != 0:
+        say("", "✗ Candidate fails OSV/GHSA scan.",
+            "  Skip an affected package: uv lock --upgrade-package <other> ...",
+            "  Or pin a safe version in pyproject.toml and run upgrade-safe again.")
+        return 1
+
+    say("→ Tier 2 — GuardDog static analysis on candidate deps (cached)...")
+    status = guarddog_sweep(args.time_budget, args.scan_timeout)
+    if status == 130:
+        say("", "⚠ Interrupted — nothing adopted.")
+        return 130
+    if status == guarddog_cached.EXIT_UNFINISHED:
+        say("", "⏱ Time budget reached before the candidate was fully scanned.",
+            "  Completed scans are cached — run it again to continue; the upgrade is",
+            "  adopted only once a run gets all the way through.")
+        return status
+    if status != 0:
+        say("", "✗ Candidate fails GuardDog static analysis.")
+        return 1
+
+    # Adopted: from here on the candidate is the lock, so there is nothing to
+    # restore whatever the sync does.
+    BACKUP.unlink()
+    if run("uv", "sync", "--all-groups") != 0:
+        say("", f"✗ {LOCK} is updated, but uv sync failed: the environment is not in step",
+            "  with it. Fix the error above and run uv sync --all-groups.")
+        return 1
+    say("✓ Clean across both tiers. uv.lock updated and environment synced.")
+    return 0
+
+
+def upgrade(args: argparse.Namespace) -> int:
+    cutoff = (datetime.now(timezone.utc) - QUARANTINE).strftime("%Y-%m-%dT%H:%M:%SZ")
+    say("⚠ upgrade bypasses both scans: only releases older than 7 days are taken.",
+        "  Prefer upgrade-safe.")
+    return run("uv", "sync", "--all-groups", "--upgrade", "--exclude-newer", cutoff)
+
+
+COMMANDS = {
+    "audit": (audit, "OSV/GHSA known-advisory scan of uv.lock"),
+    "scan": (scan, "GuardDog static analysis of every package in uv.lock (cached)"),
+    "verify": (verify, "audit, then scan"),
+    "upgrade-safe": (upgrade_safe, "upgrade only if both scans pass the candidate lock"),
+    "upgrade": (upgrade, "upgrade with only a 7-day quarantine, bypassing both scans"),
+}
+
+
+def _parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="supply-chain-guards",
+        description="The supply-chain gate, run in the root of a repository locked with uv.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    for name, (_, help_text) in COMMANDS.items():
+        sub = commands.add_parser(name, help=help_text, description=help_text)
+        if name in ("scan", "verify", "upgrade-safe"):
+            sub.add_argument(
+                "--time-budget", type=float, metavar="SECONDS",
+                help="stop starting GuardDog scans after SECONDS and exit 75; "
+                     "completed scans are cached, so running it again continues")
+            sub.add_argument(
+                "--scan-timeout", type=float, metavar="SECONDS",
+                help="kill any one GuardDog scan after SECONDS (default "
+                     f"{guarddog_cached.SCAN_TIMEOUT_SECONDS:g}; 0 waits forever)")
+    return parser.parse_args(argv)
+
+
+def _terminated(signum, frame):
+    # SIGTERM becomes an exception, so `finally` blocks run: a terminated
+    # upgrade-safe restores the lock just as an interrupted one does.
+    raise SystemExit(143)
+
+
+def main(argv: list[str]) -> int:
+    args = _parse_args(argv)
+    previous = signal.signal(signal.SIGTERM, _terminated)
+    try:
+        return COMMANDS[args.command][0](args)
+    except Stop as stop:
+        return stop.code
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def cli() -> None:
+    sys.exit(main(sys.argv[1:]))
+
+
+if __name__ == "__main__":
+    cli()
