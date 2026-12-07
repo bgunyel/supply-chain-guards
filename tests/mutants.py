@@ -122,3 +122,24 @@ MUTANTS = [
     ("quarantine-one-day", "cli.py",
      "QUARANTINE = timedelta(days=7)", "QUARANTINE = timedelta(days=1)"),
 ]
+
+MUTANTS += [
+    # --- scan --changed-since ---
+    ("changed-since-ignored", "cli.py",
+     "        if changed_since is not None and keep_changed(requirements, changed_since) == 0:",
+     "        if False:"),
+    ("changed-since-names-not-canonical", "cli.py",
+     "    changed = [(n, v) for n, v in pins if (canonicalize_name(n), v) not in before]",
+     "    changed = [(n, v) for n, v in pins if (n, v) not in before]"),
+    ("changed-since-version-ignored", "cli.py",
+     "    changed = [(n, v) for n, v in pins if (canonicalize_name(n), v) not in before]",
+     "    names = {n for n, _ in before}\n"
+     "    changed = [(n, v) for n, v in pins if canonicalize_name(n) not in names]"),
+    ("changed-since-unknown-ref-scans-all", "cli.py",
+     "        say(f\"✗ {ref} is not a commit here, so what changed since it is unknown.\")\n"
+     "        raise Stop(2)",
+     "        return None"),
+    ("changed-since-unreadable-lock-scans-all", "cli.py",
+     "        say(f\"✗ {LOCK} at {ref} cannot be read ({exc}).\")\n        raise Stop(2)",
+     "        return None"),
+]

@@ -281,3 +281,84 @@ def test_the_command_is_installed_under_its_name():
     assert proc.returncode == 0
     for name in cli.COMMANDS:
         assert name in proc.stdout
+
+
+# --- scan --changed-since -------------------------------------------------------
+
+def git(repo, *args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo,
+                   check=True, capture_output=True)
+
+
+def toml_lock(*pins: str) -> str:
+    blocks = ['version = 1\n\n[[package]]\nname = "the-project"\nsource = { virtual = "." }\n']
+    for pin in pins:
+        name, version = pin.split("==")
+        blocks.append(f'[[package]]\nname = "{name}"\nversion = "{version}"\n')
+    return "\n".join(blocks)
+
+
+@pytest.fixture
+def history(repo):
+    """A git repository whose `base` commit locks a==1.0.1 and foo-bar==2.0.1."""
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "uv.lock").write_text(toml_lock("a==1.0.1", "foo-bar==2.0.1"))
+    git(repo, "add", "uv.lock")
+    git(repo, "commit", "-q", "-m", "base")
+    git(repo, "tag", "base")
+    return repo
+
+
+def test_changed_since_scans_only_what_the_base_did_not_pin(history, tools, guarddog, capsys):
+    # a is unchanged, Foo_Bar is foo-bar spelled another way, b is new, and
+    # foo-bar's version moved in the requirements uv exports.
+    export_gives(tools, "a==1.0.1", "Foo_Bar==2.0.1", "b==3.0.1")
+    guarddog.answer("b", "3.0.1", clean_report("b"))
+    assert cli.main(["scan", "--changed-since", "base"]) == 0
+    assert guarddog.scans() == ["b==3.0.1"]
+    assert "1 of 3 packages are new or changed since base." in capsys.readouterr().out
+
+
+def test_changed_since_scans_a_changed_version(history, tools, guarddog):
+    export_gives(tools, "a==1.0.2", "foo-bar==2.0.1")
+    guarddog.answer("a", "1.0.2", clean_report("a", risks=[risk("high")]))
+    assert cli.main(["scan", "--changed-since", "base"]) == 1
+    assert guarddog.scans() == ["a==1.0.2"]
+
+
+def test_changed_since_with_nothing_new_scans_nothing(history, tools, guarddog, capsys):
+    export_gives(tools, "a==1.0.1", "foo-bar==2.0.1")
+    assert cli.main(["scan", "--changed-since", "base"]) == 0
+    assert guarddog.scans() == []
+    assert "Nothing to scan." in capsys.readouterr().out
+
+
+def test_changed_since_a_ref_without_a_lock_scans_everything(history, tools, guarddog, capsys):
+    git(history, "rm", "-q", "uv.lock")
+    git(history, "commit", "-q", "-m", "no lock")
+    git(history, "tag", "nolock")
+    (history / "uv.lock").write_text(toml_lock("a==1.0.1"))
+    export_gives(tools, "a==1.0.1", "b==3.0.1")
+    guarddog.answer("a", "1.0.1", clean_report("a"))
+    guarddog.answer("b", "3.0.1", clean_report("b"))
+    assert cli.main(["scan", "--changed-since", "nolock"]) == 0
+    assert guarddog.scans() == ["a==1.0.1", "b==3.0.1"]
+    assert "No uv.lock at nolock: scanning all 2 packages." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("ref", ["no-such-ref", "base:uv.lock"])
+def test_changed_since_an_unknown_ref_stops(history, tools, guarddog, ref, capsys):
+    export_gives(tools, "a==1.0.1", "b==3.0.1")
+    assert cli.main(["scan", "--changed-since", ref]) == 2
+    assert f"{ref} is not a commit here" in capsys.readouterr().out
+    assert guarddog.scans() == []
+
+
+def test_changed_since_an_unreadable_base_lock_stops(history, tools, guarddog, capsys):
+    (history / "uv.lock").write_text("this is [not toml")
+    git(history, "commit", "-q", "-am", "broken lock")
+    git(history, "tag", "broken")
+    export_gives(tools, "a==1.0.1")
+    assert cli.main(["scan", "--changed-since", "broken"]) == 2
+    assert "uv.lock at broken cannot be read" in capsys.readouterr().out
+    assert guarddog.scans() == []

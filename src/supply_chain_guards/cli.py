@@ -5,7 +5,8 @@ the gate. Each repository's Makefile now keeps thin targets that call this
 command, so a fix lands once.
 
     audit         OSV/GHSA known-advisory scan of the committed uv.lock
-    scan          GuardDog static analysis of every package in uv.lock (cached)
+    scan          GuardDog static analysis of every package in uv.lock (cached),
+                  or with --changed-since REF of those new since REF
     verify        audit, then scan
     upgrade-safe  resolve an upgrade, run both scans on it, adopt it only if
                   both pass, and restore uv.lock otherwise
@@ -41,8 +42,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import tomllib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from packaging.utils import canonicalize_name
 
 from supply_chain_guards import guarddog_cached
 
@@ -96,13 +100,59 @@ def osv() -> int:
     return run("osv-scanner", f"--lockfile={LOCK}")
 
 
-def guarddog_sweep(budget: float | None, scan_timeout: float | None) -> int:
+def locked_at(ref: str) -> set[tuple[str, str]] | None:
+    """Every (name, version) in uv.lock as committed at `ref`.
+
+    None when `ref` has no uv.lock, so that a repository's first lock is
+    scanned whole. A ref that does not exist, or a lock that cannot be read,
+    stops the command: guessing would mean scanning nothing, or everything
+    without saying why.
+    """
+    if run("git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", quiet=True) != 0:
+        say(f"✗ {ref} is not a commit here, so what changed since it is unknown.")
+        raise Stop(2)
+    if run("git", "cat-file", "-e", f"{ref}:./{LOCK}", quiet=True) != 0:
+        return None
+    text = subprocess.run(["git", "show", f"{ref}:./{LOCK}"], capture_output=True,
+                          text=True, check=True).stdout
+    try:
+        packages = tomllib.loads(text).get("package", [])
+    except tomllib.TOMLDecodeError as exc:
+        say(f"✗ {LOCK} at {ref} cannot be read ({exc}).")
+        raise Stop(2)
+    return {(canonicalize_name(p["name"]), str(p["version"]))
+            for p in packages if isinstance(p, dict) and "name" in p and "version" in p}
+
+
+def keep_changed(requirements: Path, ref: str) -> int:
+    """Cut the requirements down to the pins that are not in uv.lock at `ref`.
+
+    Returns how many are left. Names are compared canonically, so `Foo_Bar`
+    in one place and `foo-bar` in the other are one package.
+    """
+    pins = guarddog_cached.parse_requirements(requirements)
+    before = locked_at(ref)
+    if before is None:
+        say(f"No {LOCK} at {ref}: scanning all {len(pins)} packages.")
+        return len(pins)
+    changed = [(n, v) for n, v in pins if (canonicalize_name(n), v) not in before]
+    requirements.write_text("".join(f"{n}=={v}\n" for n, v in changed))
+    say(f"{len(changed)} of {len(pins)} packages are new or changed since {ref}.")
+    return len(changed)
+
+
+def guarddog_sweep(budget: float | None, scan_timeout: float | None,
+                   changed_since: str | None = None) -> int:
     """Flatten uv.lock and scan every pinned package, through the cache.
 
     `uv export --frozen` is load-bearing: without it, an export from a lock
     that has drifted from pyproject.toml re-resolves and rewrites uv.lock, so
     a read-only command would edit the lock and then scan a resolution nobody
     chose, and `verify` would audit one lock and scan another.
+
+    With `changed_since`, only the packages that uv.lock did not already pin
+    at that ref are scanned: what a pull request adds. That is what makes the
+    scan affordable in CI, which starts with no cache.
     """
     with tempfile.TemporaryDirectory(prefix="supply-chain-guards-") as workdir:
         requirements = Path(workdir) / "requirements.txt"
@@ -110,6 +160,9 @@ def guarddog_sweep(budget: float | None, scan_timeout: float | None) -> int:
                "-o", str(requirements), quiet=True) != 0:
             say("✗ uv export failed, so there is nothing to scan.")
             return 1
+        if changed_since is not None and keep_changed(requirements, changed_since) == 0:
+            say("Nothing to scan.")
+            return 0
         argv = ["guarddog-cached", str(requirements)]
         if budget is not None:
             argv += ["--time-budget", f"{budget:g}"]
@@ -137,7 +190,8 @@ def audit(args: argparse.Namespace) -> int:
 def scan(args: argparse.Namespace) -> int:
     need("guarddog")
     need_lock()
-    status = guarddog_sweep(args.time_budget, args.scan_timeout)
+    status = guarddog_sweep(args.time_budget, args.scan_timeout,
+                            getattr(args, "changed_since", None))
     if status == guarddog_cached.EXIT_UNFINISHED:
         unfinished_note()
     return status
@@ -243,6 +297,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
                 "--scan-timeout", type=float, metavar="SECONDS",
                 help="kill any one GuardDog scan after SECONDS (default "
                      f"{guarddog_cached.SCAN_TIMEOUT_SECONDS:g}; 0 waits forever)")
+        if name == "scan":
+            sub.add_argument(
+                "--changed-since", metavar="REF",
+                help="scan only the packages uv.lock did not pin at REF, such as a "
+                     "pull request's base branch; all of them if REF has no uv.lock")
     return parser.parse_args(argv)
 
 
