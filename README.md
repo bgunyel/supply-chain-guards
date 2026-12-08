@@ -94,6 +94,34 @@ take minutes per package), and on other events the whole lock. The check is
 named `supply-chain`. A waiver written on a laptop does not reach CI, so a
 finding waived there still fails the check.
 
+### Every day on main, too
+
+A pull request checks the lock only when there is one. An advisory published
+against a package already on `main` shows up nowhere until the next pull
+request, which then fails for something it did not touch. A scheduled run
+finds it within a day, reading the whole lock in both tiers, and fails on its
+own, with the email GitHub sends for a failed workflow:
+
+```yaml
+on:
+  schedule:
+    - cron: "17 4 * * *"   # every day at 04:17 UTC
+  workflow_dispatch:       # and by hand, from the Actions tab
+
+jobs:
+  supply-chain:
+    uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.1.1
+```
+
+The run finds; fixing is `supply-chain-guards upgrade-safe` on the next
+branch, and the pull request check keeps the lock from landing on `main`
+until then. GuardDog scans every package from an empty cache, from seconds
+to minutes each, within the job's 60 minutes: for a large lock, run it weekly
+(`"17 4 * * 1"`). GitHub turns a scheduled workflow off after 60 days without
+activity in a public repository, says so by email, and one click turns it on
+again. This repository runs its own lock this way
+(`.github/workflows/scheduled.yml`).
+
 ## The Claude Code plugin
 
 In the repository, commit this to `.claude/settings.json`:
