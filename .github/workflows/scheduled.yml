@@ -1,0 +1,30 @@
+# The gate on main every day, whether or not a pull request comes. A pull
+# request checks the lock only when there is one: an advisory published
+# against a package already on main shows up nowhere until the next pull
+# request, which then fails for something it did not touch. This run finds it
+# within a day, and fails on its own, with the email GitHub sends for a failed
+# workflow; nothing waits on it to merge.
+#
+# A schedule runs on the default branch, and the reusable workflow scans the
+# whole lock on any event but a pull request: OSV and GuardDog both read every
+# package. It is the caller the README shows, run on this repository's own
+# lock. workflow_dispatch runs it by hand from the Actions tab.
+#
+# 04:17 UTC is 07:17 in Ankara: a failure is in the inbox before the day's
+# work starts. Off the hour, because scheduled runs queue at the top of it.
+#
+# GitHub turns a scheduled workflow off after 60 days without activity in a
+# public repository, says so by email, and one click turns it on again.
+name: scheduled
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  supply-chain:
+    uses: ./.github/workflows/supply-chain.yml

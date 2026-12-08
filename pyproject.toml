@@ -3,7 +3,7 @@ name = "supply-chain-guards"
 # Kept equal to .claude-plugin/plugin.json's version: one release, one number,
 # tagged supply-chain-guards--v<version>. The version check on pull requests
 # into main fails when the two disagree.
-version = "0.1.1"
+version = "0.1.2"
 description = "Supply-chain gate for Python repositories: OSV and GuardDog scans of uv.lock, a machine-wide GuardDog cache, and a gated upgrade"
 readme = "README.md"
 authors = [
