@@ -125,6 +125,18 @@ to `enabledPlugins`. **Both marketplaces have to be declared.** Without
 agent-guards', the install still reports success, warns that the dependency
 was not installed, and leaves supply-chain-guards unable to load.
 
+**If agent-guards' marketplace was added before, update it first.** The
+install takes the dependency from the copy already on disk without fetching
+it. A copy older than agent-guards 0.2 gives agent-guards 0.1.0, and the
+install still reports success, but supply-chain-guards does not load:
+`claude plugin list` shows it failed, with `Requires "agent-guards@agent-guards"
+^0.2, installed 0.1.0`. Update that copy and install again:
+
+```bash
+claude plugin marketplace update agent-guards
+claude plugin install supply-chain-guards@supply-chain-guards --scope project
+```
+
 Where no trust dialog is ever shown (a scripted or headless setup), register
 both marketplaces first, then install:
 
