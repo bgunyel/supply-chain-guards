@@ -1,0 +1,46 @@
+# supply-chain-guards' own CI: its tests and its mutation check on every push
+# to a dev-NN branch and every pull request into main, and the gate run on
+# its own lock through the reusable workflow it publishes, so that workflow
+# is exercised before any caller pins it. On a pull request into main it also
+# runs the version check every repository runs: the merge must raise the
+# version, in plugin.json and pyproject.toml alike, by exactly one step above
+# the latest supply-chain-guards--vx.y.z tag.
+name: ci
+
+on:
+  push:
+    branches: ["dev-*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.12.5"
+          enable-cache: false
+      - name: tests
+        run: uv run --frozen --group test pytest -q tests
+      - name: mutation check, every known defect caught
+        run: uv run --frozen --group test python scripts/mutate.py
+
+  supply-chain:
+    uses: ./.github/workflows/supply-chain.yml
+
+  version:
+    if: github.event_name == 'pull_request'
+    uses: bgunyel/agent-guards/.github/workflows/version-check.yml@agent-guards--v0.2.1

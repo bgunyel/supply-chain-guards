@@ -1,0 +1,32 @@
+[project]
+name = "supply-chain-guards"
+# Kept equal to .claude-plugin/plugin.json's version: one release, one number,
+# tagged supply-chain-guards--v<version>. The version check on pull requests
+# into main fails when the two disagree.
+version = "0.1.0"
+description = "Supply-chain gate for Python repositories: OSV and GuardDog scans of uv.lock, a machine-wide GuardDog cache, and a gated upgrade"
+readme = "README.md"
+authors = [
+    { name = "Bertan Günyel" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    # PEP 440 version normalisation, so the GuardDog wrapper can tell that a
+    # lock's `13.0.3.0` and PyPI's `13.0.3` are one release.
+    "packaging>=25.0",
+]
+
+[project.scripts]
+supply-chain-guards = "supply_chain_guards.cli:cli"
+guarddog-cached = "supply_chain_guards.guarddog_cached:cli"
+guarddog-review = "supply_chain_guards.guarddog_review:cli"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv]
+required-version = ">=0.12,<0.13"
+
+[dependency-groups]
+test = ["pytest>=9.0.3"]
