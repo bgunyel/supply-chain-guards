@@ -141,7 +141,9 @@ Configure agent-guards as its README says.
 Every release is tagged `supply-chain-guards--vx.y.z`, and the version in
 `pyproject.toml` and `.claude-plugin/plugin.json` is one number. Each release
 raises exactly one part: `z` when nothing that works can stop working, `y`
-when something may, and `x` stays 0 until the first stable release.
+when something may, and `x` stays 0 until the first stable release. A pull
+request into main runs agent-guards' version check, which fails unless both
+files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
