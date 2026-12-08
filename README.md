@@ -24,7 +24,7 @@ It comes in three parts:
 Once per machine, with GuardDog and osv-scanner beside it:
 
 ```bash
-uv tool install git+https://github.com/bgunyel/supply-chain-guards@supply-chain-guards--v0.1.0
+uv tool install git+https://github.com/bgunyel/supply-chain-guards@supply-chain-guards--v0.1.1
 uv tool install guarddog
 brew install osv-scanner   # or a release binary from github.com/google/osv-scanner
 ```
@@ -85,7 +85,7 @@ rule fired, not what it matched.
 ```yaml
 jobs:
   supply-chain:
-    uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.1.0
+    uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.1.1
 ```
 
 OSV reads the whole lock on every run. GuardDog reads, on a pull request,
