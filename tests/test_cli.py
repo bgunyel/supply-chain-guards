@@ -13,7 +13,7 @@ import sys
 
 import pytest
 
-from conftest import clean_report, risk
+from conftest import FAILURES, clean_report, risk
 from supply_chain_guards import cli
 
 OLD_LOCK = "old lock\n"
@@ -79,9 +79,10 @@ def test_a_command_is_required(capsys):
 
 # --- audit, scan, verify --------------------------------------------------------
 
-def test_audit_runs_osv_on_the_lock_and_returns_its_exit(repo, tools):
-    tools.on("osv-scanner", "--lockfile", exit=1)
-    assert cli.main(["audit"]) == 1
+@pytest.mark.parametrize("exit", FAILURES)
+def test_audit_runs_osv_on_the_lock_and_returns_its_exit(repo, tools, exit):
+    tools.on("osv-scanner", "--lockfile", exit=exit)
+    assert cli.main(["audit"]) == exit
     assert commands(tools) == ["osv-scanner --lockfile=uv.lock"]
 
 
@@ -106,23 +107,27 @@ def test_scan_leaves_nothing_in_the_repository(repo, tools, guarddog):
     assert not exported.startswith(str(repo))
 
 
-def test_scan_fails_on_a_blocking_finding(repo, tools, guarddog):
+@pytest.mark.parametrize("command", ["scan", "verify"])
+def test_a_blocking_finding_fails(repo, tools, guarddog, command):
     export_gives(tools, "bad==1.0.1")
     guarddog.answer("bad", "1.0.1", clean_report("bad", risks=[risk("high")]))
-    assert cli.main(["scan"]) == 1
+    assert cli.main([command]) == 1
 
 
-def test_scan_fails_when_the_export_fails(repo, tools, guarddog, capsys):
-    tools.on("uv", "export", exit=2)
+@pytest.mark.parametrize("exit", FAILURES)
+def test_scan_fails_when_the_export_fails(repo, tools, guarddog, capsys, exit):
+    # Failing after it wrote something: what it wrote is not the whole lock.
+    tools.on("uv", "export", write_output="a==1.0.1\n", exit=exit)
     assert cli.main(["scan"]) == 1
     assert "uv export failed" in capsys.readouterr().out
     assert guarddog.scans() == []
 
 
-def test_scan_passes_the_budget_on_and_says_unfinished_is_not_a_pass(repo, tools, guarddog,
-                                                                     capsys):
+@pytest.mark.parametrize("command", ["scan", "verify"])
+def test_the_budget_is_passed_on_and_unfinished_is_not_a_pass(repo, tools, guarddog, command,
+                                                              capsys):
     export_gives(tools, "a==1.0.1")
-    assert cli.main(["scan", "--time-budget", "0"]) == 75
+    assert cli.main([command, "--time-budget", "0"]) == 75
     assert "UNFINISHED is not" in capsys.readouterr().out
     assert guarddog.scans() == []
 
@@ -133,10 +138,30 @@ def test_scan_passes_the_scan_timeout_on(repo, tools, guarddog):
     assert cli.main(["scan", "--scan-timeout", "0.5"]) == 1
 
 
-def test_verify_stops_at_a_failed_audit(repo, tools, guarddog):
-    tools.on("osv-scanner", "--lockfile", exit=1)
+@pytest.mark.parametrize("command", ["scan", "verify", "upgrade-safe"])
+def test_both_limits_reach_guarddog_even_at_zero(repo, tools, guarddog, monkeypatch, command):
+    """0 is a value, not "not given": a spent budget, and a scan with no limit."""
+    seen = []
+    monkeypatch.setattr(cli.guarddog_cached, "main", lambda argv: seen.append(argv[2:]) or 1)
+    candidate(tools, "a==1.0.1")
+    assert cli.main([command, "--time-budget", "0", "--scan-timeout", "0"]) == 1
+    assert seen == [["--time-budget", "0", "--scan-timeout", "0"]]
+
+
+@pytest.mark.parametrize("command", ["scan", "verify"])
+@pytest.mark.parametrize("status", [1, 2, 75, 130])
+def test_however_the_sweep_ends_is_how_the_command_ends(repo, tools, guarddog, monkeypatch,
+                                                        command, status):
     export_gives(tools, "a==1.0.1")
-    assert cli.main(["verify"]) == 1
+    monkeypatch.setattr(cli.guarddog_cached, "main", lambda argv: status)
+    assert cli.main([command]) == status
+
+
+@pytest.mark.parametrize("exit", FAILURES)
+def test_verify_stops_at_a_failed_audit(repo, tools, guarddog, exit):
+    tools.on("osv-scanner", "--lockfile", exit=exit)
+    export_gives(tools, "a==1.0.1")
+    assert cli.main(["verify"]) == exit
     assert tools.calls("uv") == [] and guarddog.scans() == []
 
 
@@ -157,14 +182,18 @@ def test_a_clean_candidate_is_adopted_and_synced(repo, tools, guarddog, capsys):
     assert lock(repo) == NEW_LOCK
     assert not (repo / "uv.lock.preupgrade").exists()
     assert commands(tools)[-1] == "uv sync --all-groups"
-    # Both scanners read the candidate, not the committed lock.
-    assert [c["lock"] for c in tools.calls("osv-scanner")] == [NEW_LOCK]
+    # Both scanners read the candidate, not the lock from before: osv-scanner
+    # the file it is pointed at, GuardDog what uv exports from the directory.
+    assert [c["lockfile"] for c in tools.calls("osv-scanner")] == [NEW_LOCK]
+    [export] = [c for c in tools.calls("uv") if c["args"][0] == "export"]
+    assert export["lock"] == NEW_LOCK
     assert "✓ Clean across both tiers" in capsys.readouterr().out
 
 
-def test_a_candidate_osv_rejects_is_not_adopted(repo, tools, guarddog, capsys):
+@pytest.mark.parametrize("exit", FAILURES)
+def test_a_candidate_osv_does_not_pass_is_not_adopted(repo, tools, guarddog, capsys, exit):
     candidate(tools, "a==1.0.1")
-    tools.on("osv-scanner", "--lockfile", exit=1)
+    tools.on("osv-scanner", "--lockfile", exit=exit)
     assert cli.main(["upgrade-safe"]) == 1
     assert lock(repo) == OLD_LOCK and not (repo / "uv.lock.preupgrade").exists()
     assert guarddog.scans() == []
@@ -193,8 +222,9 @@ def test_an_unfinished_candidate_is_not_adopted(repo, tools, guarddog, capsys):
     assert "adopted only once a run gets all the way through" in capsys.readouterr().out
 
 
-def test_a_failed_resolution_restores_the_lock(repo, tools, guarddog):
-    tools.on("uv", "lock --upgrade", write_lock="half-written\n", exit=1)
+@pytest.mark.parametrize("exit", FAILURES)
+def test_a_failed_resolution_restores_the_lock(repo, tools, guarddog, exit):
+    tools.on("uv", "lock --upgrade", write_lock="half-written\n", exit=exit)
     assert cli.main(["upgrade-safe"]) == 1
     assert lock(repo) == OLD_LOCK
     assert tools.calls("osv-scanner") == []
@@ -218,10 +248,12 @@ def test_an_interrupt_restores_the_lock(repo, tools, guarddog, monkeypatch, caps
     assert "Interrupted — nothing adopted" in capsys.readouterr().out
 
 
-def test_an_interrupted_guarddog_sweep_restores_the_lock(repo, tools, guarddog, monkeypatch):
+@pytest.mark.parametrize("status, exit", [(1, 1), (2, 1), (75, 75), (130, 130)])
+def test_however_a_guarddog_sweep_fails_the_lock_is_restored(repo, tools, guarddog, monkeypatch,
+                                                             status, exit):
     candidate(tools, "a==1.0.1")
-    monkeypatch.setattr(cli.guarddog_cached, "main", lambda argv: 130)
-    assert cli.main(["upgrade-safe"]) == 130
+    monkeypatch.setattr(cli.guarddog_cached, "main", lambda argv: status)
+    assert cli.main(["upgrade-safe"]) == exit
     assert lock(repo) == OLD_LOCK
 
 
@@ -252,9 +284,10 @@ def test_a_leftover_backup_stops_it_and_is_kept(repo, tools, guarddog, capsys):
     assert "an earlier upgrade-safe did not finish" in capsys.readouterr().out
 
 
-def test_a_failed_sync_keeps_the_adopted_lock_and_fails(repo, tools, guarddog, capsys):
+@pytest.mark.parametrize("exit", FAILURES)
+def test_a_failed_sync_keeps_the_adopted_lock_and_fails(repo, tools, guarddog, capsys, exit):
     candidate(tools, "a==1.0.1")
-    tools.on("uv", "sync", exit=1)
+    tools.on("uv", "sync", exit=exit)
     guarddog.answer("a", "1.0.1", clean_report("a"))
     assert cli.main(["upgrade-safe"]) == 1
     assert lock(repo) == NEW_LOCK
@@ -273,6 +306,21 @@ def test_upgrade_takes_only_releases_older_than_a_week(repo, tools, capsys):
     age = datetime.now(timezone.utc) - cutoff
     assert timedelta(days=7) <= age < timedelta(days=7, minutes=1)
     assert "bypasses both scans" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("exit", FAILURES)
+def test_upgrade_returns_uvs_exit(repo, tools, exit):
+    tools.on("uv", "sync", exit=exit)
+    assert cli.main(["upgrade"]) == exit
+
+
+def test_the_command_exits_with_what_main_returns(repo, tools, guarddog):
+    """As a process: a shell and CI see the exit status, not a return value."""
+    export_gives(tools, "bad==1.0.1")
+    guarddog.answer("bad", "1.0.1", clean_report("bad", risks=[risk("high")]))
+    proc = subprocess.run([sys.executable, "-m", "supply_chain_guards.cli", "scan"],
+                          cwd=repo, capture_output=True, text=True)
+    assert proc.returncode == 1, proc.stderr
 
 
 def test_the_command_is_installed_under_its_name():
@@ -300,7 +348,11 @@ def toml_lock(*pins: str) -> str:
 
 @pytest.fixture
 def history(repo):
-    """A git repository whose `base` commit locks a==1.0.1 and foo-bar==2.0.1."""
+    """A git repository whose `base` commit locks a==1.0.1 and foo-bar==2.0.1.
+
+    What is scanned against it comes from `pull_request`, so that the lock at
+    `base` is not also the lock at HEAD and in the working directory.
+    """
     git(repo, "init", "-q", "-b", "main")
     (repo / "uv.lock").write_text(toml_lock("a==1.0.1", "foo-bar==2.0.1"))
     git(repo, "add", "uv.lock")
@@ -309,10 +361,17 @@ def history(repo):
     return repo
 
 
+def pull_request(project, tools, *pins: str) -> None:
+    """Commit a lock with these pins, and have uv export the same ones."""
+    (project / "uv.lock").write_text(toml_lock(*pins))
+    git(project, "add", "uv.lock")
+    git(project, "commit", "-q", "--allow-empty", "-m", "pull request")
+    export_gives(tools, *pins)
+
+
 def test_changed_since_scans_only_what_the_base_did_not_pin(history, tools, guarddog, capsys):
-    # a is unchanged, Foo_Bar is foo-bar spelled another way, b is new, and
-    # foo-bar's version moved in the requirements uv exports.
-    export_gives(tools, "a==1.0.1", "Foo_Bar==2.0.1", "b==3.0.1")
+    # a is unchanged, Foo_Bar is foo-bar spelled another way, and b is new.
+    pull_request(history, tools, "a==1.0.1", "Foo_Bar==2.0.1", "b==3.0.1")
     guarddog.answer("b", "3.0.1", clean_report("b"))
     assert cli.main(["scan", "--changed-since", "base"]) == 0
     assert guarddog.scans() == ["b==3.0.1"]
@@ -320,14 +379,40 @@ def test_changed_since_scans_only_what_the_base_did_not_pin(history, tools, guar
 
 
 def test_changed_since_scans_a_changed_version(history, tools, guarddog):
-    export_gives(tools, "a==1.0.2", "foo-bar==2.0.1")
+    pull_request(history, tools, "a==1.0.2", "foo-bar==2.0.1")
     guarddog.answer("a", "1.0.2", clean_report("a", risks=[risk("high")]))
     assert cli.main(["scan", "--changed-since", "base"]) == 1
     assert guarddog.scans() == ["a==1.0.2"]
 
 
+def test_changed_since_scans_every_change_not_only_the_first(history, tools, guarddog):
+    pull_request(history, tools, "a==1.0.2", "foo-bar==2.0.1", "bad==3.0.1")
+    guarddog.answer("a", "1.0.2", clean_report("a"))
+    guarddog.answer("bad", "3.0.1", clean_report("bad", risks=[risk("high")]))
+    assert cli.main(["scan", "--changed-since", "base"]) == 1
+    assert guarddog.scans() == ["a==1.0.2", "bad==3.0.1"]
+
+
+def test_changed_since_reads_the_lock_beside_it_not_the_one_at_the_top(
+        history, tools, guarddog, monkeypatch):
+    """A project in a subdirectory, below another whose lock pins what it adds."""
+    project = history / "sub"
+    project.mkdir()
+    (project / "uv.lock").write_text(toml_lock("b==3.0.1"))
+    git(history, "add", "sub")
+    git(history, "commit", "-q", "-m", "a second project")
+    git(history, "tag", "two")
+    monkeypatch.chdir(project)
+    pull_request(project, tools, "b==3.0.1", "a==1.0.1")
+    guarddog.answer("b", "3.0.1", clean_report("b"))
+    guarddog.answer("a", "1.0.1", clean_report("a", risks=[risk("high")]))
+    assert cli.main(["scan", "--changed-since", "two"]) == 1
+    assert guarddog.scans() == ["a==1.0.1"]
+
+
 def test_changed_since_with_nothing_new_scans_nothing(history, tools, guarddog, capsys):
-    export_gives(tools, "a==1.0.1", "foo-bar==2.0.1")
+    # Dropping a package changes the lock and leaves nothing to scan.
+    pull_request(history, tools, "a==1.0.1")
     assert cli.main(["scan", "--changed-since", "base"]) == 0
     assert guarddog.scans() == []
     assert "Nothing to scan." in capsys.readouterr().out
@@ -337,8 +422,7 @@ def test_changed_since_a_ref_without_a_lock_scans_everything(history, tools, gua
     git(history, "rm", "-q", "uv.lock")
     git(history, "commit", "-q", "-m", "no lock")
     git(history, "tag", "nolock")
-    (history / "uv.lock").write_text(toml_lock("a==1.0.1"))
-    export_gives(tools, "a==1.0.1", "b==3.0.1")
+    pull_request(history, tools, "a==1.0.1", "b==3.0.1")
     guarddog.answer("a", "1.0.1", clean_report("a"))
     guarddog.answer("b", "3.0.1", clean_report("b"))
     assert cli.main(["scan", "--changed-since", "nolock"]) == 0
@@ -348,9 +432,16 @@ def test_changed_since_a_ref_without_a_lock_scans_everything(history, tools, gua
 
 @pytest.mark.parametrize("ref", ["no-such-ref", "base:uv.lock"])
 def test_changed_since_an_unknown_ref_stops(history, tools, guarddog, ref, capsys):
-    export_gives(tools, "a==1.0.1", "b==3.0.1")
+    pull_request(history, tools, "a==1.0.1", "b==3.0.1")
     assert cli.main(["scan", "--changed-since", ref]) == 2
     assert f"{ref} is not a commit here" in capsys.readouterr().out
+    assert guarddog.scans() == []
+
+
+def test_changed_since_outside_a_git_repository_stops(repo, tools, guarddog, capsys):
+    export_gives(tools, "a==1.0.1")
+    assert cli.main(["scan", "--changed-since", "base"]) == 2
+    assert "base is not a commit here" in capsys.readouterr().out
     assert guarddog.scans() == []
 
 
@@ -358,7 +449,7 @@ def test_changed_since_an_unreadable_base_lock_stops(history, tools, guarddog, c
     (history / "uv.lock").write_text("this is [not toml")
     git(history, "commit", "-q", "-am", "broken lock")
     git(history, "tag", "broken")
-    export_gives(tools, "a==1.0.1")
+    pull_request(history, tools, "a==1.0.1")
     assert cli.main(["scan", "--changed-since", "broken"]) == 2
     assert "uv.lock at broken cannot be read" in capsys.readouterr().out
     assert guarddog.scans() == []

@@ -6,6 +6,9 @@ changes a verdict; a review covers exactly the findings that were seen.
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from datetime import datetime, timezone
 
 import pytest
 
@@ -58,6 +61,7 @@ def test_a_located_finding_is_described_by_where_and_what_matched():
     lambda r: r["risks"][0].update(severity="medium"),
     lambda r: r["risks"][0].update(threat_location="pkg/other.py:1"),
     lambda r: r["results"].update({"threat-network-exfiltration": [{"match": "get("}]}),
+    lambda r: r["results"]["threat-network-exfiltration"].append({"match": "get("}),
     lambda r: r["risks"].append(risk("low", rule="another")),
 ])
 def test_any_change_to_what_was_seen_changes_the_digest(change):
@@ -79,7 +83,8 @@ def test_reports_without_findings_are_never_pending():
 
 def test_blocking_reports_come_first():
     store("aaa", "1.0", finding_report("aaa", risk("low")))
-    store("zzz", "1.0", finding_report("zzz", risk("high")))
+    # Its blocking finding is the second of two.
+    store("zzz", "1.0", finding_report("zzz", risk("low", rule="a"), risk("high", rule="b")))
     reports, _ = gr.stored_reports()
     assert [r.key for r in gr.pending(reports, gr.load_reviewed())] == [
         "zzz==1.0@2.9.0", "aaa==1.0@2.9.0"]
@@ -122,6 +127,13 @@ def test_unreadable_reports_are_returned_not_skipped(isolated_cache):
     assert reasons["anonymous.json"] == f"no {gc.REPORT_PROVENANCE_KEY}.cache_key"
 
 
+def test_the_key_comes_from_the_report_not_its_filename():
+    """A filename is sanitised, so it can differ from the key it was made from."""
+    path = store("evil", "1.0/x", finding_report("evil", risk("high")))
+    assert path.name.startswith("evil==1.0_x@2.9.0.")
+    assert [r.key for r in gr.stored_reports()[0]] == ["evil==1.0/x@2.9.0"]
+
+
 # --- recording a decision -----------------------------------------------------
 
 def test_a_review_needs_a_known_outcome_and_a_note():
@@ -133,6 +145,28 @@ def test_a_review_needs_a_known_outcome_and_a_note():
     with pytest.raises(ValueError, match="note"):
         gr.record_review(ledger, report, "waived", "   ")
     assert ledger["reviewed"] == {}
+
+
+def test_the_ledger_keeps_the_findings_a_decision_was_about_and_when():
+    """A row has to be legible without opening the report again."""
+    store("p", "1.0", finding_report("p", risk("high"), risk("low", rule="z-rule"), results={
+        "threat-network-exfiltration": [{"match": "post("}]}))
+    ledger = gr.load_reviewed()
+    before = datetime.now(timezone.utc).replace(microsecond=0)
+    gr.record_review(ledger, gr.stored_reports()[0][0], "rejected", "real exfiltration")
+    gr.save_reviewed(ledger)
+    entry = gr.load_reviewed()["reviewed"]["p==1.0@2.9.0"]
+    assert entry["findings"] == [
+        "threat-network-exfiltration [high] at pkg/net.py:12 matched 'post('",
+        "z-rule [low] at pkg/net.py:12"]
+    assert before <= datetime.fromisoformat(entry["reviewed_at"]) <= datetime.now(timezone.utc)
+
+
+def test_the_ledger_is_replaced_by_rename_not_rewritten_in_place():
+    gr.save_reviewed(gr.load_reviewed())
+    before = gr.reviewed_path().stat().st_ino
+    gr.save_reviewed(gr.load_reviewed())
+    assert gr.reviewed_path().stat().st_ino != before
 
 
 @pytest.mark.parametrize("content", [
@@ -172,6 +206,17 @@ def test_recording_a_waiver_does_not_write_one(isolated_cache, capsys):
     assert gc.verdict_for(cached, gc.waived_rules(gc.load_accepted(), "p", "1.0"))[0] == gc.BLOCKED
 
 
+def test_each_decision_is_kept_and_is_about_the_report_it_names(capsys):
+    for name in ("p", "q"):
+        store(name, "1.0", finding_report(name, risk("high")))
+    for done, name in enumerate(("q", "p"), start=1):
+        assert gr.main(["guarddog-review", "--record", f"{name}==1.0@2.9.0",
+                        "--outcome", "rejected", "--note", f"about {name}"]) == 0
+        reviewed = gr.load_reviewed()["reviewed"]
+        assert reviewed[f"{name}==1.0@2.9.0"]["note"] == f"about {name}"
+        assert len(reviewed) == done
+
+
 @pytest.mark.parametrize("argv, message", [
     (["--record", "p==1.0@2.9.0", "--outcome", "waived"], "needs both --outcome and --note"),
     (["--record", "nobody==1@2", "--outcome", "rejected", "--note", "x"], "no stored report"),
@@ -180,6 +225,12 @@ def test_a_bad_record_request_exits_2(capsys, argv, message):
     store("p", "1.0", finding_report("p", risk("high")))
     assert gr.main(["guarddog-review", *argv]) == 2
     assert message in capsys.readouterr().err
+
+
+def test_the_command_exits_with_what_main_returns():
+    proc = subprocess.run([sys.executable, "-m", "supply_chain_guards.guarddog_review",
+                           "--record", "nobody==1@2"], capture_output=True, text=True)
+    assert proc.returncode == 2, proc.stderr
 
 
 def test_all_lists_reviewed_reports_too(capsys):
