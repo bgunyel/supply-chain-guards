@@ -81,6 +81,14 @@ def test_a_waiver_for_one_finding_does_not_clear_another():
     assert gc.verdict_for(two_errors, {"a"}) == (gc.INCOMPLETE, ["b"])
 
 
+def test_every_reason_is_named():
+    """A reviewer deciding a waiver has to hear about all of them."""
+    risks = [risk("high", rule="b"), risk("low", rule="c"), risk("high", rule="a")]
+    assert gc.verdict_for({"errors": {}, "risks": risks}, set()) == (gc.BLOCKED, ["a", "b"])
+    errors = {"y": "boom", "x": "boom"}
+    assert gc.verdict_for({"errors": errors, "risks": []}, set()) == (gc.INCOMPLETE, ["x", "y"])
+
+
 def test_low_and_medium_risks_are_advisory():
     entry = {"errors": {}, "risks": [risk("low", rule="a"), risk("medium", rule="b")]}
     assert gc.verdict_for(entry, set()) == (gc.ADVISORY, ["a", "b"])
@@ -104,9 +112,13 @@ def test_parse_requirements(tmp_path):
         "unpinned>=1.0\n"
         "Some_Pkg.name==1.0.0rc1  # trailing comment\n"
         "\n"
+        # One package locked at two versions, for different Pythons: both count.
+        "numpy==2.2.6 ; python_full_version < '3.11'\n"
+        "numpy==2.3.1 ; python_full_version >= '3.11'\n"
     )
     assert gc.parse_requirements(path) == [
         ("requests", "2.32.3"), ("colorama", "0.4.6"), ("some_pkg.name", "1.0.0rc1"),
+        ("numpy", "2.2.6"), ("numpy", "2.3.1"),
     ]
 
 
@@ -155,14 +167,15 @@ def test_an_unusable_cache_is_discarded(isolated_cache, content):
 
 
 def test_save_merges_what_another_project_wrote(isolated_cache):
-    gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"theirs": {"errors": {}}}})
+    gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {
+        "theirs": {"errors": {}}, "theirs too": {"errors": {}}}})
     ours = {"schema": gc.CACHE_SCHEMA, "entries": {"ours": {"errors": {}}}}
     entries = ours["entries"]
     gc.save_cache(ours)
     on_disk = json.loads((isolated_cache / "cache.json").read_text())
-    assert set(on_disk["entries"]) == {"theirs", "ours"}
+    assert set(on_disk["entries"]) == {"theirs", "theirs too", "ours"}
     # Merged into the caller's dict in place, not rebound.
-    assert set(entries) == {"theirs", "ours"}
+    assert set(entries) == {"theirs", "theirs too", "ours"}
 
 
 def test_on_conflict_this_run_wins(isolated_cache):
@@ -286,6 +299,13 @@ def test_a_clean_scan_is_trimmed_and_its_full_report_kept(guarddog):
     assert stored[gc.REPORT_PROVENANCE_KEY]["scanned_at"] == entry["scanned_at"]
 
 
+def test_a_stored_report_is_replaced_by_rename_not_rewritten_in_place():
+    def save():
+        return gc.save_report("p", "1.0", "2.9.0", clean_report("p"), "2026-12-18T09:00:00+00:00")
+    before = save().stat().st_ino
+    assert save().stat().st_ino != before
+
+
 def test_the_cache_entry_keeps_what_the_verdict_and_the_output_need(guarddog):
     guarddog.answer("pkg", "1.0", clean_report("pkg", risks=[risk("high")]))
     assert gc.scan_package("pkg", "1.0")["risks"] == [{
@@ -371,8 +391,16 @@ def test_a_lock_spelling_pypi_does_not_use_is_retried_canonically(guarddog):
     assert stored[gc.REPORT_PROVENANCE_KEY]["scanned_version"] == "13.0.3"
 
 
-def test_a_failed_retry_keeps_the_first_error(guarddog):
+@pytest.mark.parametrize("retry", [
+    None,                                              # PyPI does not have it either
+    {"report": clean_report("cuda-toolkit"), "exit": 1},
+    {"raw": "Traceback: boom\n"},
+])
+def test_a_failed_retry_keeps_the_first_error(guarddog, retry):
+    if retry:
+        guarddog.answer("cuda-toolkit", "13.0.3", **retry)
     entry = gc.scan_package("cuda-toolkit", "13.0.3.0", "2.9.0")
+    assert guarddog.scans() == ["cuda-toolkit==13.0.3.0", "cuda-toolkit==13.0.3"]
     assert entry["errors"] == {"fetch": "no release 13.0.3.0"}
     assert "scanned_version" not in entry
 
@@ -410,6 +438,12 @@ def run(path, *flags):
     return gc.main(["guarddog-cached", *flags, str(path)])
 
 
+def waive(cache_dir, waivers: dict[str, list[str]]) -> None:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "accepted.json").write_text(json.dumps(
+        {"schema": 1, "accepted": {pin: {"rules": rules} for pin, rules in waivers.items()}}))
+
+
 def test_a_clean_sweep_passes_and_the_second_run_scans_nothing(guarddog, requirements, capsys):
     guarddog.answer("a", "1.0", clean_report("a"))
     guarddog.answer("b", "2.0", clean_report("b"))
@@ -429,6 +463,60 @@ def test_a_blocking_finding_fails_and_points_at_the_report(guarddog, requirement
     # A complete scan is cached even when it blocks: the verdict is recomputed
     # on every read, so a waiver can clear it without a re-scan.
     assert "bad==1.0@2.9.0" in gc.load_cache()["entries"]
+
+
+# The same rule can fire twice at two severities: GuardDog lowers a risk whose
+# two halves are in different files.
+@pytest.mark.parametrize("rules", [("a", "b"), ("same", "same")])
+@pytest.mark.parametrize("severities", [("low", "high"), ("high", "low"), ("low", "critical")])
+def test_one_blocking_risk_among_others_fails_when_scanned_and_when_cached(
+        guarddog, requirements, capsys, severities, rules):
+    guarddog.answer("mixed", "1.0", clean_report(
+        "mixed", risks=[risk(s, rule=r) for s, r in zip(severities, rules)]))
+    path = requirements("mixed==1.0")
+    for source in ("[scanning]", "[cached]"):
+        assert run(path) == 1
+        out = capsys.readouterr().out
+        assert f"{source} mixed==1.0" in out
+        for severity, rule in zip(severities, rules):
+            assert f" {rule} [{severity}]" in out
+
+
+@pytest.mark.parametrize("waived, left", [
+    ([], "a, b"), (["a"], "b"), (["b"], "a"), (["a", "b"], None)])
+def test_every_rule_that_did_not_run_has_to_be_waived(
+        guarddog, requirements, isolated_cache, capsys, waived, left):
+    guarddog.answer("pkg", "1.0.1", clean_report("pkg", errors={"a": "boom", "b": "bang"}))
+    waive(isolated_cache, {"pkg==1.0.1": waived})
+    assert run(requirements("pkg==1.0.1")) == (1 if left else 0)
+    out = capsys.readouterr().out
+    if left:
+        assert f"INCOMPLETE pkg==1.0.1  ({left})" in out
+    assert ("a: boom" in out, "b: bang" in out) == ("a" not in waived, "b" not in waived)
+
+
+def test_a_waived_error_does_not_hide_a_blocking_risk(
+        guarddog, requirements, isolated_cache, capsys):
+    guarddog.answer("bad", "1.0.1", clean_report(
+        "bad", errors={"repository_integrity_mismatch": "no repo"}, risks=[risk("high")]))
+    waive(isolated_cache, {"bad==1.0.1": ["repository_integrity_mismatch"]})
+    assert run(requirements("bad==1.0.1")) == 1
+    assert "BLOCKED    bad==1.0.1  (threat-network-exfiltration)" in capsys.readouterr().out
+
+
+def test_a_waiver_covers_its_own_package_and_no_other(
+        guarddog, requirements, isolated_cache, capsys):
+    for name in ("a", "b", "c"):
+        guarddog.answer(name, "1.0", clean_report(name, risks=[risk("high")]))
+    waive(isolated_cache, {"a==1.0": ["threat-network-exfiltration"],
+                           "c==1.0": ["threat-network-exfiltration"]})
+    path = requirements("a==1.0", "b==1.0", "c==1.0")
+    for source in ("[scanning]", "[cached]"):
+        assert run(path) == 1
+        out = capsys.readouterr().out
+        assert f"{source} b==1.0" in out
+        assert "clean 2 · advisory findings 0 · BLOCKED 1 · INCOMPLETE 0" in out
+        assert "BLOCKED    b==1.0" in out.split("Not passed:")[1]
 
 
 def test_the_summary_counts_every_package_once(guarddog, requirements, capsys):
@@ -537,6 +625,18 @@ def test_a_waiver_clears_a_cached_block_without_rescanning(guarddog, requirement
     assert guarddog.scans() == ["bad==1.0"]
 
 
+def test_a_withdrawn_waiver_blocks_again_without_rescanning(
+        guarddog, requirements, isolated_cache):
+    """The cache holds what was found, not what was waived when it was found."""
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    waive(isolated_cache, {"bad==1.0": ["threat-network-exfiltration"]})
+    path = requirements("bad==1.0")
+    assert run(path) == 0
+    (isolated_cache / "accepted.json").unlink()
+    assert run(path) == 1
+    assert guarddog.scans() == ["bad==1.0"]
+
+
 def test_an_incomplete_scan_fails_and_is_not_cached(guarddog, requirements):
     path = requirements("gone==1.2.3")
     assert run(path) == 1
@@ -601,33 +701,38 @@ def test_a_failure_outranks_an_unfinished_run(guarddog, requirements):
     assert run(requirements("bad==1.0", "later==1.0"), "--time-budget", "0") == 1
 
 
-def test_scan_timeout_zero_waits_forever(guarddog, requirements, monkeypatch):
-    seen = []
-    real = gc.scan_package
-    monkeypatch.setattr(gc, "scan_package",
-                        lambda n, v, g, t: seen.append(t) or real(n, v, g, t))
-    guarddog.answer("a", "1.0", clean_report("a"))
-    run(requirements("a==1.0"), "--scan-timeout", "0")
-    assert seen == [None]
-
-
 def test_a_slow_scan_within_its_limit_passes(guarddog, requirements):
     guarddog.answer("slow", "1.0", clean_report("slow"), sleep=0.3)
     assert run(requirements("slow==1.0"), "--scan-timeout", "30") == 0
 
 
-def test_by_default_no_guarddog_call_can_run_forever(guarddog, requirements, monkeypatch):
-    limits = {}
+def test_a_retry_that_does_not_return_is_killed(guarddog, requirements):
+    guarddog.answer("cuda-toolkit", "13.0.3", clean_report("cuda-toolkit"), sleep=3)
+    assert run(requirements("cuda-toolkit==13.0.3.0"), "--scan-timeout", "0.5") == 1
+    assert gc.load_cache()["entries"] == {}
+
+
+@pytest.mark.parametrize("flags, limit", [
+    ((), gc.SCAN_TIMEOUT_SECONDS), (("--scan-timeout", "30"), 30.0),
+    (("--scan-timeout", "0"), None),   # the one way to wait forever
+])
+def test_every_guarddog_call_is_given_its_limit(
+        guarddog, requirements, monkeypatch, flags, limit):
+    """Every call, in order: each package's first scan and its retry."""
+    calls = []
     real = subprocess.run
 
     def record(cmd, **kwargs):
-        limits[cmd[1]] = kwargs.get("timeout")
+        calls.append((" ".join(cmd[1:5]), kwargs.get("timeout")))
         return real(cmd, **kwargs)
     monkeypatch.setattr(gc.subprocess, "run", record)
-    guarddog.answer("a", "1.0", clean_report("a"))
-    assert run(requirements("a==1.0")) == 0
-    assert set(limits) == {"--version", "pypi"}
-    assert None not in limits.values()
+    assert run(requirements("a==1.0", "b==1.0"), *flags) == 1
+    assert calls == [
+        ("--version", gc.VERSION_TIMEOUT_SECONDS),
+        ("pypi scan a --version", limit), ("pypi scan a --version", limit),
+        ("pypi scan b --version", limit), ("pypi scan b --version", limit),
+    ]
+    assert guarddog.scans() == ["a==1.0", "a==1", "b==1.0", "b==1"]
 
 
 def test_a_missing_requirements_file_exits_2(guarddog, tmp_path):

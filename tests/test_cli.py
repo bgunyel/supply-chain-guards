@@ -106,10 +106,11 @@ def test_scan_leaves_nothing_in_the_repository(repo, tools, guarddog):
     assert not exported.startswith(str(repo))
 
 
-def test_scan_fails_on_a_blocking_finding(repo, tools, guarddog):
+@pytest.mark.parametrize("command", ["scan", "verify"])
+def test_a_blocking_finding_fails(repo, tools, guarddog, command):
     export_gives(tools, "bad==1.0.1")
     guarddog.answer("bad", "1.0.1", clean_report("bad", risks=[risk("high")]))
-    assert cli.main(["scan"]) == 1
+    assert cli.main([command]) == 1
 
 
 def test_scan_fails_when_the_export_fails(repo, tools, guarddog, capsys):
@@ -119,10 +120,11 @@ def test_scan_fails_when_the_export_fails(repo, tools, guarddog, capsys):
     assert guarddog.scans() == []
 
 
-def test_scan_passes_the_budget_on_and_says_unfinished_is_not_a_pass(repo, tools, guarddog,
-                                                                     capsys):
+@pytest.mark.parametrize("command", ["scan", "verify"])
+def test_the_budget_is_passed_on_and_unfinished_is_not_a_pass(repo, tools, guarddog, command,
+                                                              capsys):
     export_gives(tools, "a==1.0.1")
-    assert cli.main(["scan", "--time-budget", "0"]) == 75
+    assert cli.main([command, "--time-budget", "0"]) == 75
     assert "UNFINISHED is not" in capsys.readouterr().out
     assert guarddog.scans() == []
 
@@ -131,6 +133,16 @@ def test_scan_passes_the_scan_timeout_on(repo, tools, guarddog):
     export_gives(tools, "slow==1.0.1")
     guarddog.answer("slow", "1.0.1", clean_report("slow"), sleep=10)
     assert cli.main(["scan", "--scan-timeout", "0.5"]) == 1
+
+
+@pytest.mark.parametrize("command", ["scan", "verify", "upgrade-safe"])
+def test_both_limits_reach_guarddog_even_at_zero(repo, tools, guarddog, monkeypatch, command):
+    """0 is a value, not "not given": a spent budget, and a scan with no limit."""
+    seen = []
+    monkeypatch.setattr(cli.guarddog_cached, "main", lambda argv: seen.append(argv[2:]) or 1)
+    candidate(tools, "a==1.0.1")
+    assert cli.main([command, "--time-budget", "0", "--scan-timeout", "0"]) == 1
+    assert seen == [["--time-budget", "0", "--scan-timeout", "0"]]
 
 
 def test_verify_stops_at_a_failed_audit(repo, tools, guarddog):
@@ -324,6 +336,14 @@ def test_changed_since_scans_a_changed_version(history, tools, guarddog):
     guarddog.answer("a", "1.0.2", clean_report("a", risks=[risk("high")]))
     assert cli.main(["scan", "--changed-since", "base"]) == 1
     assert guarddog.scans() == ["a==1.0.2"]
+
+
+def test_changed_since_scans_every_change_not_only_the_first(history, tools, guarddog):
+    export_gives(tools, "a==1.0.2", "foo-bar==2.0.1", "bad==3.0.1")
+    guarddog.answer("a", "1.0.2", clean_report("a"))
+    guarddog.answer("bad", "3.0.1", clean_report("bad", risks=[risk("high")]))
+    assert cli.main(["scan", "--changed-since", "base"]) == 1
+    assert guarddog.scans() == ["a==1.0.2", "bad==3.0.1"]
 
 
 def test_changed_since_with_nothing_new_scans_nothing(history, tools, guarddog, capsys):

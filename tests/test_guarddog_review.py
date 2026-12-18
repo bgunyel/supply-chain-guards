@@ -81,7 +81,8 @@ def test_reports_without_findings_are_never_pending():
 
 def test_blocking_reports_come_first():
     store("aaa", "1.0", finding_report("aaa", risk("low")))
-    store("zzz", "1.0", finding_report("zzz", risk("high")))
+    # Its blocking finding is the second of two.
+    store("zzz", "1.0", finding_report("zzz", risk("low", rule="a"), risk("high", rule="b")))
     reports, _ = gr.stored_reports()
     assert [r.key for r in gr.pending(reports, gr.load_reviewed())] == [
         "zzz==1.0@2.9.0", "aaa==1.0@2.9.0"]
@@ -159,6 +160,13 @@ def test_the_ledger_keeps_the_findings_a_decision_was_about_and_when():
     assert before <= datetime.fromisoformat(entry["reviewed_at"]) <= datetime.now(timezone.utc)
 
 
+def test_the_ledger_is_replaced_by_rename_not_rewritten_in_place():
+    gr.save_reviewed(gr.load_reviewed())
+    before = gr.reviewed_path().stat().st_ino
+    gr.save_reviewed(gr.load_reviewed())
+    assert gr.reviewed_path().stat().st_ino != before
+
+
 @pytest.mark.parametrize("content", [
     "nope", json.dumps({"schema": 99, "reviewed": {"k": {}}}),
     json.dumps({"schema": gr.REVIEW_SCHEMA, "reviewed": []}),
@@ -194,6 +202,17 @@ def test_recording_a_waiver_does_not_write_one(isolated_cache, capsys):
     # The gate still blocks: only accepted.json waives.
     cached = {"errors": {}, "risks": [risk("high")]}
     assert gc.verdict_for(cached, gc.waived_rules(gc.load_accepted(), "p", "1.0"))[0] == gc.BLOCKED
+
+
+def test_each_decision_is_kept_and_is_about_the_report_it_names(capsys):
+    for name in ("p", "q"):
+        store(name, "1.0", finding_report(name, risk("high")))
+    for done, name in enumerate(("q", "p"), start=1):
+        assert gr.main(["guarddog-review", "--record", f"{name}==1.0@2.9.0",
+                        "--outcome", "rejected", "--note", f"about {name}"]) == 0
+        reviewed = gr.load_reviewed()["reviewed"]
+        assert reviewed[f"{name}==1.0@2.9.0"]["note"] == f"about {name}"
+        assert len(reviewed) == done
 
 
 @pytest.mark.parametrize("argv, message", [
