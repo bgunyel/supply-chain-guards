@@ -16,16 +16,34 @@ from pathlib import Path
 
 import pytest
 
-FAKE_GUARDDOG = """\
-import json, os, sys, time
+#: Exits that all mean "failed": what a tool returns for a finding, for a wrong
+#: call or an error of its own, and -9, which is `subprocess`'s way of saying
+#: that it was killed (by the kernel, when memory runs out).
+FAILURES = (1, 2, 127, -9)
+
+# Shared by both fakes: a negative exit is a death by that signal, as it is in
+# `subprocess`.
+LEAVE = """\
+import os, sys
+def leave(code):
+    sys.stdout.flush()
+    if code < 0:
+        os.kill(os.getpid(), -code)
+    sys.exit(code)
+"""
+
+FAKE_GUARDDOG = LEAVE + """\
+import json, time
 plan = json.load(open(os.environ["FAKE_GUARDDOG_PLAN"]))
 args = sys.argv[1:]
 with open(os.environ["FAKE_GUARDDOG_LOG"], "a") as log:
     log.write(json.dumps(args) + "\\n")
 if args == ["--version"]:
+    # As the real one can: a line on stderr beside the answer on stdout.
+    print("WARNING: not the answer", file=sys.stderr)
     time.sleep(plan.get("version_sleep", 0))
     print(plan.get("version", "2.9.0"))
-    sys.exit(plan.get("version_exit", 0))
+    leave(plan.get("version_exit", 0))
 name, version = args[2], args[4]
 item = plan["scans"].get(f"{name}=={version}")
 if item is None:
@@ -36,21 +54,24 @@ time.sleep(item.get("sleep", 0))
 if "raw" in item:
     sys.stdout.write(item["raw"])
 else:
+    print("WARNING: not the report", file=sys.stderr)
     print(json.dumps(item["report"]))
-sys.exit(item.get("exit", 0))
+leave(item.get("exit", 0))
 """
 
-# A generic stand-in for `uv` and `osv-scanner`: it logs its arguments and the
-# working directory's uv.lock, then does what the plan says for the first
-# plan key that prefixes its arguments.
-FAKE_TOOL = """\
-import json, os, sys, shutil
+# A generic stand-in for `uv` and `osv-scanner`: it logs its arguments, the
+# working directory's uv.lock and the file that --lockfile names, then does what
+# the plan says for the first plan key that prefixes its arguments.
+FAKE_TOOL = LEAVE + """\
+import json, shutil
 tool = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
 lock = os.path.join(os.getcwd(), "uv.lock")
+named = next((a.split("=", 1)[1] for a in args if a.startswith("--lockfile=")), None)
 with open(os.environ["FAKE_TOOL_LOG"], "a") as log:
     log.write(json.dumps({"tool": tool, "args": args,
-                          "lock": open(lock).read() if os.path.exists(lock) else None}) + "\\n")
+                          "lock": open(lock).read() if os.path.exists(lock) else None,
+                          "lockfile": open(named).read() if named else None}) + "\\n")
 plan = json.load(open(os.environ["FAKE_TOOL_PLAN"])).get(tool, {})
 for prefix, action in plan.items():
     if " ".join(args).startswith(prefix):
@@ -62,7 +83,7 @@ for prefix, action in plan.items():
             open(out, "w").write(action["write_output"])
         if "stdout" in action:
             sys.stdout.write(action["stdout"])
-        sys.exit(action.get("exit", 0))
+        leave(action.get("exit", 0))
 sys.exit(0)
 """
 

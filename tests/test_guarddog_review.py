@@ -6,6 +6,8 @@ changes a verdict; a review covers exactly the findings that were seen.
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from datetime import datetime, timezone
 
 import pytest
@@ -223,6 +225,12 @@ def test_a_bad_record_request_exits_2(capsys, argv, message):
     store("p", "1.0", finding_report("p", risk("high")))
     assert gr.main(["guarddog-review", *argv]) == 2
     assert message in capsys.readouterr().err
+
+
+def test_the_command_exits_with_what_main_returns():
+    proc = subprocess.run([sys.executable, "-m", "supply_chain_guards.guarddog_review",
+                           "--record", "nobody==1@2"], capture_output=True, text=True)
+    assert proc.returncode == 2, proc.stderr
 
 
 def test_all_lists_reviewed_reports_too(capsys):

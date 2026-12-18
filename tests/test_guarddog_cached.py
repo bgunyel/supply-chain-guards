@@ -16,7 +16,7 @@ from itertools import count
 
 import pytest
 
-from conftest import clean_report, risk
+from conftest import FAILURES, clean_report, risk
 from supply_chain_guards import guarddog_cached as gc
 
 
@@ -128,6 +128,13 @@ def test_locations_follow_xdg_cache_home(isolated_cache):
     assert gc.cache_path() == isolated_cache / "cache.json"
     assert gc.accepted_path() == isolated_cache / "accepted.json"
     assert gc.reports_dir() == isolated_cache / "reports"
+
+
+def test_without_xdg_cache_home_they_are_in_the_home_directory(tmp_path, monkeypatch):
+    """Never in the repository being scanned, which could then waive its own findings."""
+    monkeypatch.delenv("XDG_CACHE_HOME")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    assert gc.accepted_path() == tmp_path / "home/.cache/guarddog-cached/accepted.json"
 
 
 def test_an_ordinary_key_is_its_own_report_filename(isolated_cache):
@@ -368,10 +375,11 @@ def test_output_the_wrapper_cannot_read_is_a_failed_scan(guarddog, raw, fragment
     assert not gc.reports_dir().exists()
 
 
-def test_a_nonzero_exit_with_a_readable_report_is_still_a_failure(guarddog):
-    guarddog.answer("pkg", "1.0", clean_report("pkg"), exit=1)
+@pytest.mark.parametrize("exit", FAILURES)
+def test_a_nonzero_exit_with_a_readable_report_is_still_a_failure(guarddog, exit):
+    guarddog.answer("pkg", "1.0", clean_report("pkg"), exit=exit)
     entry = gc.scan_package("pkg", "1.0", "2.9.0")
-    assert entry["errors"] == {"guarddog-cached": "guarddog exited 1"}
+    assert entry["errors"] == {"guarddog-cached": f"guarddog exited {exit}"}
 
 
 def test_a_scan_that_does_not_return_is_killed(guarddog):
@@ -608,8 +616,9 @@ def test_a_report_that_cannot_be_stored_does_not_fail_the_scan(
     assert list(gc.load_cache()["entries"]) == ["a==1.0@2.9.0"]
 
 
-def test_a_failing_version_check_stops_the_sweep(guarddog, requirements):
-    guarddog.version("2.9.0", exit=1)
+@pytest.mark.parametrize("exit", FAILURES)
+def test_a_failing_version_check_stops_the_sweep(guarddog, requirements, exit):
+    guarddog.version("2.9.0", exit=exit)
     with pytest.raises(subprocess.CalledProcessError):
         run(requirements("a==1.0"))
     assert guarddog.scans() == []
