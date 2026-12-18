@@ -143,3 +143,162 @@ MUTANTS += [
      "        say(f\"✗ {LOCK} at {ref} cannot be read ({exc}).\")\n        raise Stop(2)",
      "        return None"),
 ]
+
+MUTANTS += [
+    # --- the verdict, and which waiver applies ---
+    ("score-label-blocks", "guarddog_cached.py",
+     "    if blocking:\n        return BLOCKED, blocking",
+     '    if blocking or (entry.get("risk_score") or {}).get("label") == "high_risk":\n'
+     "        return BLOCKED, blocking"),
+    ("score-label-blocks-a-clean-package", "guarddog_cached.py",
+     "    return CLEAN, []",
+     '    if (entry.get("risk_score") or {}).get("label") == "high_risk":\n'
+     "        return BLOCKED, []\n    return CLEAN, []"),
+    ("waiver-for-pypis-spelling", "guarddog_cached.py",
+     "            waived = waived_rules(accepted, name, version)\n",
+     "            waived = (waived_rules(accepted, name, version)\n"
+     "                      | waived_rules(accepted, name, canonicalize_version(version)))\n"),
+
+    # --- the version check ---
+    ("version-check-no-timeout", "guarddog_cached.py",
+     "check=True,\n        timeout=timeout,\n", "check=True,\n"),
+    ("version-check-no-timeout-by-default", "guarddog_cached.py",
+     "timeout: float | None = VERSION_TIMEOUT_SECONDS", "timeout: float | None = None"),
+    ("version-check-exit-ignored", "guarddog_cached.py",
+     "text=True, check=True,", "text=True, check=False,"),
+
+    # --- writing the cache ---
+    ("cache-rewritten-in-place", "guarddog_cached.py",
+     "        os.replace(tmp, path)\n",
+     "        path.write_text(tmp.read_text())\n        tmp.unlink()\n"),
+    ("failed-write-leaves-temp-file", "guarddog_cached.py",
+     "        tmp.unlink(missing_ok=True)\n        raise", "        raise"),
+    ("interrupted-write-leaves-temp-file", "guarddog_cached.py",
+     "    except BaseException:\n        tmp.unlink", "    except OSError:\n        tmp.unlink"),
+    ("cache-lock-not-taken", "guarddog_cached.py",
+     "        fcntl.flock(handle, fcntl.LOCK_EX)\n", ""),
+    ("cache-lock-shared", "guarddog_cached.py",
+     "fcntl.flock(handle, fcntl.LOCK_EX)", "fcntl.flock(handle, fcntl.LOCK_SH)"),
+    ("cache-read-outside-the-lock", "guarddog_cached.py",
+     '    with _cache_lock():\n        for key, entry in load_cache()["entries"].items():',
+     '    on_disk = load_cache()["entries"]\n'
+     "    with _cache_lock():\n        for key, entry in on_disk.items():"),
+    ("cache-replaced-outside-the-lock", "guarddog_cached.py",
+     "        _write_json_atomically(cache_path(), cache)",
+     "    _write_json_atomically(cache_path(), cache)"),
+    ("cache-lock-released-before-the-replace", "guarddog_cached.py",
+     "        _write_json_atomically(cache_path(), cache)",
+     "    with _cache_lock():\n        _write_json_atomically(cache_path(), cache)"),
+    ("not-saved-after-each-scan", "guarddog_cached.py",
+     "                    entries[key] = entry\n                    save_cache(cache)\n",
+     "                    entries[key] = entry\n"),
+    ("unstorable-report-fails-the-scan", "guarddog_cached.py",
+     '    except OSError as exc:\n        print(f"  · could not store',
+     '    except OSError as exc:\n        raise\n        print(f"  · could not store'),
+
+    # --- what the sweep evaluates and says ---
+    ("budget-stops-the-sweep", "guarddog_cached.py",
+     '— time budget reached", flush=True)\n                continue',
+     '— time budget reached", flush=True)\n                break'),
+    ("missing-report-named", "guarddog_cached.py",
+     "            if report.exists():", "            if True:"),
+    ("respelling-not-announced", "guarddog_cached.py",
+     '                print(f"  · PyPI has this release as {alternative}; scanned that",\n'
+     "                      flush=True)\n", ""),
+    ("only-last-failure-listed", "guarddog_cached.py",
+     "        for label, verdict, rules, report in problems:",
+     "        for label, verdict, rules, report in problems[-1:]:"),
+    ("one-failure-listed-per-verdict", "guarddog_cached.py",
+     "        for label, verdict, rules, report in problems:",
+     "        for label, verdict, rules, report in {p[1]: p for p in problems}.values():"),
+    ("score-not-shown", "guarddog_cached.py",
+     '    if score.get("label") and', '    if False and'),
+]
+
+MUTANTS += [
+    # --- severities, and what one waiver covers ---
+    ("absent-severity-is-low", "guarddog_cached.py",
+     'severity_blocks(risk.get("severity"))', 'severity_blocks(risk.get("severity", "low"))'),
+    ("malformed-severity-crashes", "guarddog_cached.py",
+     "    if severity not in RISK_SEVERITIES:", "    if severity not in set(RISK_SEVERITIES):"),
+    ("one-waiver-clears-every-risk", "guarddog_cached.py",
+     "    blocking = sorted({",
+     "    if len(live) < len(risks):\n        live = []\n    blocking = sorted({"),
+    ("one-waiver-clears-every-error", "guarddog_cached.py",
+     '    unrun = sorted(set(entry.get("errors") or {}) - waived)',
+     '    unrun = sorted(set(entry.get("errors") or {}) - waived)\n'
+     '    if set(entry.get("errors") or {}) & waived:\n        unrun = []'),
+
+    # --- what the cache may hold ---
+    ("schema-3-read-as-current", "guarddog_cached.py", "CACHE_SCHEMA = 4", "CACHE_SCHEMA = 3"),
+    ("cached-under-pypis-spelling", "guarddog_cached.py",
+     "                    entries[key] = entry\n",
+     '                    entries[entry_key(name, entry.get("scanned_version", version),\n'
+     "                                      guarddog_version)] = entry\n"),
+
+    # --- what an entry and a report keep ---
+    ("entry-loses-risk-name", "guarddog_cached.py",
+     '"name", "category", "severity"', '"category", "severity"'),
+    ("entry-loses-category", "guarddog_cached.py",
+     '"name", "category", "severity"', '"name", "severity"'),
+    ("entry-loses-tactics", "guarddog_cached.py",
+     '"mitre_tactics", "threat_rule",', '"threat_rule",'),
+    ("entry-loses-description", "guarddog_cached.py",
+     '"threat_description", "threat_location", "file_path"', '"threat_location", "file_path"'),
+    ("entry-loses-location", "guarddog_cached.py",
+     '"threat_description", "threat_location", "file_path"', '"threat_description", "file_path"'),
+    ("entry-loses-file-path", "guarddog_cached.py",
+     '"threat_description", "threat_location", "file_path"',
+     '"threat_description", "threat_location"'),
+    ("report-reads-the-clock-again", "guarddog_cached.py",
+     '        "scanned_at": scanned_at,\n    }\n',
+     '        "scanned_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),\n    }\n'),
+    ("report-loses-package", "guarddog_cached.py",
+     '        "package": name,\n        "version": version,\n', '        "version": version,\n'),
+    ("report-names-pypis-spelling", "guarddog_cached.py",
+     '        "package": name,\n        "version": version,\n',
+     '        "package": name,\n        "version": scanned_version or version,\n'),
+    ("report-loses-guarddog-version", "guarddog_cached.py",
+     '        "guarddog_version": guarddog_version,\n        "cache_key"', '        "cache_key"'),
+
+    # --- the sweep's limits ---
+    ("any-budget-is-spent", "guarddog_cached.py",
+     "time.monotonic() - started >= budget:", "True:"),
+    ("a-budget-never-finishes", "guarddog_cached.py",
+     '    if skipped:\n        print(f"\\n⏱', '    if budget is not None:\n        print(f"\\n⏱'),
+    ("scan-cut-short", "guarddog_cached.py",
+     "text=True, timeout=timeout,\n        )\n    except",
+     "text=True, timeout=timeout and timeout / 1000,\n        )\n    except"),
+    ("scan-no-timeout-by-default", "guarddog_cached.py",
+     '"--scan-timeout", type=float, default=SCAN_TIMEOUT_SECONDS',
+     '"--scan-timeout", type=float, default=None'),
+
+    # --- what the sweep says ---
+    ("stops-at-the-first-failure", "guarddog_cached.py",
+     "                                 report_path(name, version, guarddog_version)))\n",
+     "                                 report_path(name, version, guarddog_version)))\n"
+     "                break\n"),
+    ("verdicts-not-counted", "guarddog_cached.py", "            tally[verdict] += 1\n", ""),
+    ("cached-not-counted", "guarddog_cached.py", "                cached += 1\n", ""),
+    ("findings-not-shown", "guarddog_cached.py",
+     '    for risk in sorted((entry.get("risks") or []),', "    for risk in sorted([],"),
+    ("cached-findings-not-shown", "guarddog_cached.py",
+     '                print(f"[cached] {label}", flush=True)\n',
+     '                print(f"[cached] {label}", flush=True)\n'
+     "                if verdict_for(entry, waived)[0] == ADVISORY:\n"
+     "                    tally[ADVISORY] += 1\n                    continue\n"),
+    ("error-message-not-shown", "guarddog_cached.py",
+     "lines.append(f\"      {rule}: {entry['errors'][rule]}\")", "pass"),
+
+    # --- the review ledger ---
+    ("ledger-key-always-from-filename", "guarddog_review.py",
+     "Report(path, str(key), report)", "Report(path, path.stem, report)"),
+    ("only-first-match-reviewed", "guarddog_review.py",
+     "            for m in (matches.get(rule) or [])", "            for m in (matches.get(rule) or [])[:1]"),
+    ("ledger-loses-findings", "guarddog_review.py",
+     '        "findings": describe(report.subject),\n', '        "findings": [],\n'),
+    ("ledger-keeps-only-the-first-finding", "guarddog_review.py",
+     '"findings": describe(report.subject),', '"findings": describe(report.subject)[:1],'),
+    ("ledger-loses-review-date", "guarddog_review.py",
+     '        "reviewed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),\n', ""),
+]

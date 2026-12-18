@@ -23,8 +23,9 @@ args = sys.argv[1:]
 with open(os.environ["FAKE_GUARDDOG_LOG"], "a") as log:
     log.write(json.dumps(args) + "\\n")
 if args == ["--version"]:
+    time.sleep(plan.get("version_sleep", 0))
     print(plan.get("version", "2.9.0"))
-    sys.exit(0)
+    sys.exit(plan.get("version_exit", 0))
 name, version = args[2], args[4]
 item = plan["scans"].get(f"{name}=={version}")
 if item is None:
@@ -97,8 +98,13 @@ class FakeGuardDog:
     def _save(self) -> None:
         self.plan_path.write_text(json.dumps(self.plan))
 
-    def version(self, version: str) -> None:
-        self.plan["version"] = version
+    def version(self, version: str, *, exit: int = 0, sleep: float = 0) -> None:
+        """What `--version` prints, how it exits and how long it takes.
+
+        Keep `sleep` finite and short: the mutation check removes the timeout
+        that cuts it off, and the suite still has to end.
+        """
+        self.plan.update(version=version, version_exit=exit, version_sleep=sleep)
         self._save()
 
     def answer(self, name: str, version: str, report: dict | None = None, *,

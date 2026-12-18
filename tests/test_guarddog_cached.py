@@ -6,8 +6,13 @@ anything the wrapper does not understand blocks rather than passes, and
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from itertools import count
 
 import pytest
 
@@ -21,7 +26,7 @@ from supply_chain_guards import guarddog_cached as gc
     ("low", False), ("medium", False), ("high", True),
     # Unknown severities block: a vocabulary change must make the gate noisy,
     # never silent.
-    ("critical", True), ("HIGH", True), (None, True), ("", True),
+    ("critical", True), ("HIGH", True), (None, True), ("", True), ({"level": "high"}, True),
 ])
 def test_severity_blocks(severity, blocks):
     assert gc.severity_blocks(severity) is blocks
@@ -62,6 +67,18 @@ def test_a_waiver_names_the_threat_rule_or_the_risk(waiver):
 def test_a_waiver_for_another_rule_does_not_clear_this_one():
     entry = {"errors": {}, "risks": [risk("high")]}
     assert gc.verdict_for(entry, {"threat-something-else"})[0] == gc.BLOCKED
+
+
+def test_a_risk_with_no_severity_at_all_blocks():
+    entry = {"errors": {}, "risks": [{"threat_rule": "threat-x"}]}
+    assert gc.verdict_for(entry, set()) == (gc.BLOCKED, ["threat-x"])
+
+
+def test_a_waiver_for_one_finding_does_not_clear_another():
+    two_risks = {"errors": {}, "risks": [risk("high", rule="a"), risk("high", rule="b")]}
+    assert gc.verdict_for(two_risks, {"a"}) == (gc.BLOCKED, ["b"])
+    two_errors = {"errors": {"a": "boom", "b": "boom"}, "risks": []}
+    assert gc.verdict_for(two_errors, {"a"}) == (gc.INCOMPLETE, ["b"])
 
 
 def test_low_and_medium_risks_are_advisory():
@@ -127,6 +144,9 @@ def test_a_missing_cache_is_empty():
     json.dumps([1, 2]),
     json.dumps({"schema": gc.CACHE_SCHEMA - 1, "entries": {"a": {}}}),
     json.dumps({"schema": gc.CACHE_SCHEMA, "entries": []}),
+    # Spelled out, not derived: schema 3 has no `risks`, so reading it as
+    # current would make every package in it clean.
+    json.dumps({"schema": 3, "entries": {"k": {"errors": {}, "findings": {"x": [{}]}}}}),
 ])
 def test_an_unusable_cache_is_discarded(isolated_cache, content):
     isolated_cache.mkdir(parents=True)
@@ -154,6 +174,69 @@ def test_on_conflict_this_run_wins(isolated_cache):
 def test_the_cache_is_replaced_whole_and_leaves_no_temp_file(isolated_cache):
     gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"k": {}}})
     assert sorted(p.name for p in isolated_cache.iterdir()) == ["cache.json", "cache.json.lock"]
+
+
+def test_the_cache_is_replaced_by_rename_not_rewritten_in_place():
+    """A reader in another project must never see a half-written file."""
+    gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"a": {}}})
+    before = gc.cache_path().stat().st_ino
+    gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"b": {}}})
+    assert gc.cache_path().stat().st_ino != before
+
+
+@pytest.mark.parametrize("ending", [OSError, KeyboardInterrupt])
+def test_a_failed_write_leaves_the_previous_cache_and_no_temp_file(
+        isolated_cache, monkeypatch, ending):
+    gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"good": {}}})
+
+    def fail(*args):
+        raise ending
+    monkeypatch.setattr(gc.os, "replace", fail)
+    with pytest.raises(ending):
+        gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"new": {}}})
+    assert set(gc.load_cache()["entries"]) == {"good"}
+    assert sorted(p.name for p in isolated_cache.iterdir()) == ["cache.json", "cache.json.lock"]
+
+
+def test_a_save_holds_the_exclusive_lock_from_its_read_to_its_replace(isolated_cache, monkeypatch):
+    """Asked from inside the save, so nothing here depends on timing.
+
+    While the save reads the cache, and again while it replaces it, another
+    project's attempt on the lock is made and must be refused. The attempt is
+    for a *shared* lock, which only an exclusive holder refuses. Refused both
+    times, with the lock taken once, means it was never let go in between.
+    """
+    isolated_cache.mkdir(parents=True)
+    refused = {}
+    taken = []
+    real_flock, real_load, real_replace = fcntl.flock, gc.load_cache, os.replace
+
+    def try_the_lock(during):
+        with open(isolated_cache / "cache.json.lock", "w") as handle:
+            try:
+                real_flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                refused[during] = False
+            except BlockingIOError:
+                refused[during] = True
+
+    def flock(handle, operation):
+        if operation != fcntl.LOCK_UN:
+            taken.append(operation)
+        return real_flock(handle, operation)
+
+    def load():
+        try_the_lock("read")
+        return real_load()
+
+    def replace(*args):
+        try_the_lock("replace")
+        return real_replace(*args)
+    monkeypatch.setattr(gc.fcntl, "flock", flock)
+    monkeypatch.setattr(gc, "load_cache", load)
+    monkeypatch.setattr(gc.os, "replace", replace)
+    gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"k": {}}})
+    assert refused == {"read": True, "replace": True}
+    assert len(taken) == 1
 
 
 def test_a_legacy_cache_in_the_working_directory_is_removed(tmp_path, monkeypatch):
@@ -201,6 +284,36 @@ def test_a_clean_scan_is_trimmed_and_its_full_report_kept(guarddog):
     assert stored["risks"][0]["threat_code"] == "requests.post(url, data)"
     assert stored[gc.REPORT_PROVENANCE_KEY]["cache_key"] == "pkg==1.0@2.9.0"
     assert stored[gc.REPORT_PROVENANCE_KEY]["scanned_at"] == entry["scanned_at"]
+
+
+def test_the_cache_entry_keeps_what_the_verdict_and_the_output_need(guarddog):
+    guarddog.answer("pkg", "1.0", clean_report("pkg", risks=[risk("high")]))
+    assert gc.scan_package("pkg", "1.0")["risks"] == [{
+        "name": "risk.network.outbound", "category": "network", "severity": "high",
+        "mitre_tactics": ["exfiltration"], "threat_rule": "threat-network-exfiltration",
+        "threat_description": "sends data out", "threat_location": "pkg/net.py:12",
+        "file_path": "pkg/net.py",
+    }]
+
+
+def test_a_report_says_what_was_asked_for_and_agrees_with_its_entry(guarddog, monkeypatch):
+    # A clock that never gives the same time twice: with the real one, two
+    # readings in the same second would look like one.
+    ticks = count()
+
+    class Clock:
+        @staticmethod
+        def now(tz=None):
+            return datetime(2026, 12, 18, tzinfo=timezone.utc) + timedelta(hours=next(ticks))
+    monkeypatch.setattr(gc, "datetime", Clock)
+    guarddog.answer("cuda-toolkit", "13.0.3", clean_report("cuda-toolkit"))
+    entry = gc.scan_package("cuda-toolkit", "13.0.3.0", "2.9.0")
+    stored = json.loads(gc.report_path("cuda-toolkit", "13.0.3.0", "2.9.0").read_text())
+    assert stored[gc.REPORT_PROVENANCE_KEY] == {
+        "package": "cuda-toolkit", "version": "13.0.3.0", "guarddog_version": "2.9.0",
+        "cache_key": "cuda-toolkit==13.0.3.0@2.9.0", "scanned_version": "13.0.3",
+        "scanned_at": entry["scanned_at"],
+    }
 
 
 def test_without_a_guarddog_version_no_report_is_stored(guarddog):
@@ -274,6 +387,12 @@ def test_get_guarddog_version(guarddog):
     assert gc.get_guarddog_version() == "2.9.0"
 
 
+def test_a_version_check_that_does_not_return_is_killed(guarddog):
+    guarddog.version("2.9.0", sleep=3)
+    with pytest.raises(subprocess.TimeoutExpired):
+        gc.get_guarddog_version(timeout=0.3)
+
+
 # --- the whole sweep ----------------------------------------------------------
 
 @pytest.fixture
@@ -310,6 +429,102 @@ def test_a_blocking_finding_fails_and_points_at_the_report(guarddog, requirement
     # A complete scan is cached even when it blocks: the verdict is recomputed
     # on every read, so a waiver can clear it without a re-scan.
     assert "bad==1.0@2.9.0" in gc.load_cache()["entries"]
+
+
+def test_the_summary_counts_every_package_once(guarddog, requirements, capsys):
+    guarddog.answer("ok", "1.0", clean_report("ok"))
+    guarddog.answer("noisy", "1.0", clean_report("noisy", risks=[risk("low")]))
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    run(requirements("ok==1.0"))
+    capsys.readouterr()
+    assert run(requirements("ok==1.0", "gone==1.2.3", "bad==1.0", "noisy==1.0")) == 1
+    out = capsys.readouterr().out
+    assert "Summary: 1 cached, 3 scanned." in out
+    assert "clean 1 · advisory findings 1 · BLOCKED 1 · INCOMPLETE 1" in out
+
+
+def test_every_failing_package_is_listed(guarddog, requirements, capsys):
+    for name in ("bad", "worse"):
+        guarddog.answer(name, "1.0", clean_report(name, risks=[risk("high")]))
+    assert run(requirements("bad==1.0", "worse==1.0", "gone==1.2.3")) == 1
+    listed = capsys.readouterr().out.split("Not passed:")[1]
+    assert "BLOCKED    bad==1.0" in listed
+    assert "BLOCKED    worse==1.0" in listed
+    assert "INCOMPLETE gone==1.2.3" in listed
+
+
+def test_an_incomplete_package_is_not_pointed_at_a_report_it_does_not_have(
+        guarddog, requirements, capsys):
+    assert run(requirements("gone==1.2.3")) == 1
+    out = capsys.readouterr().out
+    assert "INCOMPLETE gone==1.2.3" in out
+    assert "matched code:" not in out
+
+
+def test_an_incomplete_package_is_shown_with_guarddogs_own_message(guarddog, requirements, capsys):
+    run(requirements("gone==1.2.3"))
+    assert "fetch: no release 1.2.3" in capsys.readouterr().out
+
+
+def test_advisory_findings_are_shown_from_the_scan_and_from_the_cache(
+        guarddog, requirements, capsys):
+    guarddog.answer("noisy", "1.0", clean_report("noisy", risks=[risk("medium")]))
+    path = requirements("noisy==1.0")
+    for source in ("[scanning]", "[cached]"):
+        assert run(path) == 0
+        out = capsys.readouterr().out
+        assert f"{source} noisy==1.0" in out
+        assert "threat-network-exfiltration [medium]" in out
+
+
+@pytest.mark.parametrize("risks", [[], [risk("medium")]])
+def test_guarddogs_headline_score_is_shown_and_decides_nothing(
+        guarddog, requirements, capsys, risks):
+    # tqdm 4.67.1 really scores this, for naming api.telegram.org.
+    guarddog.answer("tqdm", "4.67.1", clean_report(
+        "tqdm", risks=risks, risk_score={"score": 7.2, "label": "high_risk"}))
+    assert run(requirements("tqdm==4.67.1")) == 0
+    assert "GuardDog score 7.2/10 (high_risk)" in capsys.readouterr().out
+
+
+def test_scanning_pypis_spelling_of_a_version_is_announced(guarddog, requirements, capsys):
+    guarddog.answer("cuda-toolkit", "13.0.3", clean_report("cuda-toolkit"))
+    assert run(requirements("cuda-toolkit==13.0.3.0")) == 0
+    assert "PyPI has this release as 13.0.3; scanned that" in capsys.readouterr().out
+
+
+def test_a_respelled_version_is_cached_under_the_locks_spelling(guarddog, requirements):
+    guarddog.answer("cuda-toolkit", "13.0.3", clean_report("cuda-toolkit"))
+    run(requirements("cuda-toolkit==13.0.3.0"))
+    assert list(gc.load_cache()["entries"]) == ["cuda-toolkit==13.0.3.0@2.9.0"]
+
+
+@pytest.mark.parametrize("waived_version, status", [("13.0.3.0", 0), ("13.0.3", 1)])
+def test_a_waiver_applies_only_to_the_locks_spelling(
+        guarddog, requirements, isolated_cache, waived_version, status):
+    """A reviewer waives the version they can see in `uv.lock`."""
+    guarddog.answer("cuda-toolkit", "13.0.3", clean_report("cuda-toolkit", risks=[risk("high")]))
+    isolated_cache.mkdir(parents=True)
+    (isolated_cache / "accepted.json").write_text(json.dumps({"schema": 1, "accepted": {
+        f"cuda-toolkit=={waived_version}": {"rules": ["threat-network-exfiltration"]}}}))
+    assert run(requirements("cuda-toolkit==13.0.3.0")) == status
+
+
+def test_a_report_that_cannot_be_stored_does_not_fail_the_scan(
+        guarddog, requirements, isolated_cache, capsys):
+    guarddog.answer("a", "1.0", clean_report("a"))
+    isolated_cache.mkdir(parents=True)
+    (isolated_cache / "reports").write_text("a file where the directory should be")
+    assert run(requirements("a==1.0")) == 0
+    assert "could not store the raw report" in capsys.readouterr().err
+    assert list(gc.load_cache()["entries"]) == ["a==1.0@2.9.0"]
+
+
+def test_a_failing_version_check_stops_the_sweep(guarddog, requirements):
+    guarddog.version("2.9.0", exit=1)
+    with pytest.raises(subprocess.CalledProcessError):
+        run(requirements("a==1.0"))
+    assert guarddog.scans() == []
 
 
 def test_a_waiver_clears_a_cached_block_without_rescanning(guarddog, requirements, isolated_cache):
@@ -360,6 +575,26 @@ def test_a_spent_budget_skips_unscanned_packages_and_exits_75(guarddog, requirem
     assert guarddog.scans() == ["a==1.0"]
 
 
+def test_a_spent_budget_still_evaluates_cached_packages_after_a_skipped_one(
+        guarddog, requirements, capsys):
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    run(requirements("bad==1.0"))
+    capsys.readouterr()
+    assert run(requirements("new==1.0", "bad==1.0"), "--time-budget", "0") == 1
+    out = capsys.readouterr().out
+    assert "[skipped] new==1.0" in out and "[cached] bad==1.0" in out
+    assert guarddog.scans() == ["bad==1.0"]
+
+
+def test_a_budget_that_is_enough_finishes_and_none_is_needed_after_that(guarddog, requirements):
+    guarddog.answer("a", "1.0", clean_report("a"))
+    guarddog.answer("b", "1.0", clean_report("b"))
+    path = requirements("a==1.0", "b==1.0")
+    assert run(path, "--time-budget", "600") == 0
+    assert guarddog.scans() == ["a==1.0", "b==1.0"]
+    assert run(path, "--time-budget", "0") == 0
+
+
 def test_a_failure_outranks_an_unfinished_run(guarddog, requirements):
     guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
     run(requirements("bad==1.0"))
@@ -376,6 +611,25 @@ def test_scan_timeout_zero_waits_forever(guarddog, requirements, monkeypatch):
     assert seen == [None]
 
 
+def test_a_slow_scan_within_its_limit_passes(guarddog, requirements):
+    guarddog.answer("slow", "1.0", clean_report("slow"), sleep=0.3)
+    assert run(requirements("slow==1.0"), "--scan-timeout", "30") == 0
+
+
+def test_by_default_no_guarddog_call_can_run_forever(guarddog, requirements, monkeypatch):
+    limits = {}
+    real = subprocess.run
+
+    def record(cmd, **kwargs):
+        limits[cmd[1]] = kwargs.get("timeout")
+        return real(cmd, **kwargs)
+    monkeypatch.setattr(gc.subprocess, "run", record)
+    guarddog.answer("a", "1.0", clean_report("a"))
+    assert run(requirements("a==1.0")) == 0
+    assert set(limits) == {"--version", "pypi"}
+    assert None not in limits.values()
+
+
 def test_a_missing_requirements_file_exits_2(guarddog, tmp_path):
     assert run(tmp_path / "nope.txt") == 2
 
@@ -384,6 +638,21 @@ def test_the_sweep_removes_a_legacy_cache(guarddog, requirements, tmp_path):
     (tmp_path / gc.LEGACY_CACHE_NAME).write_text("{}")
     run(requirements())
     assert not (tmp_path / gc.LEGACY_CACHE_NAME).exists()
+
+
+def test_each_completed_scan_is_saved_before_the_next_begins(guarddog, requirements, monkeypatch):
+    """Read while the second scan runs: the saves at the end and on Ctrl-C come later."""
+    guarddog.answer("a", "1.0", clean_report("a"))
+    guarddog.answer("b", "1.0", clean_report("b"))
+    on_disk = {}
+    real = gc.scan_package
+
+    def look_then_scan(name, *rest):
+        on_disk[name] = set(gc.load_cache()["entries"])
+        return real(name, *rest)
+    monkeypatch.setattr(gc, "scan_package", look_then_scan)
+    assert run(requirements("a==1.0", "b==1.0")) == 0
+    assert on_disk == {"a": set(), "b": {"a==1.0@2.9.0"}}
 
 
 def test_an_interrupt_saves_completed_scans_and_exits_130(guarddog, requirements, monkeypatch):
@@ -401,8 +670,6 @@ def test_an_interrupt_saves_completed_scans_and_exits_130(guarddog, requirements
 
 def test_the_command_runs_as_installed(guarddog, requirements):
     """The `guarddog-cached` entry point, run as a process, gives the same exit."""
-    import subprocess
-    import sys
     guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
     path = requirements("bad==1.0")
     proc = subprocess.run([sys.executable, "-m", "supply_chain_guards.guarddog_cached",

@@ -6,6 +6,7 @@ changes a verdict; a review covers exactly the findings that were seen.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 
 import pytest
 
@@ -58,6 +59,7 @@ def test_a_located_finding_is_described_by_where_and_what_matched():
     lambda r: r["risks"][0].update(severity="medium"),
     lambda r: r["risks"][0].update(threat_location="pkg/other.py:1"),
     lambda r: r["results"].update({"threat-network-exfiltration": [{"match": "get("}]}),
+    lambda r: r["results"]["threat-network-exfiltration"].append({"match": "get("}),
     lambda r: r["risks"].append(risk("low", rule="another")),
 ])
 def test_any_change_to_what_was_seen_changes_the_digest(change):
@@ -122,6 +124,13 @@ def test_unreadable_reports_are_returned_not_skipped(isolated_cache):
     assert reasons["anonymous.json"] == f"no {gc.REPORT_PROVENANCE_KEY}.cache_key"
 
 
+def test_the_key_comes_from_the_report_not_its_filename():
+    """A filename is sanitised, so it can differ from the key it was made from."""
+    path = store("evil", "1.0/x", finding_report("evil", risk("high")))
+    assert path.name.startswith("evil==1.0_x@2.9.0.")
+    assert [r.key for r in gr.stored_reports()[0]] == ["evil==1.0/x@2.9.0"]
+
+
 # --- recording a decision -----------------------------------------------------
 
 def test_a_review_needs_a_known_outcome_and_a_note():
@@ -133,6 +142,21 @@ def test_a_review_needs_a_known_outcome_and_a_note():
     with pytest.raises(ValueError, match="note"):
         gr.record_review(ledger, report, "waived", "   ")
     assert ledger["reviewed"] == {}
+
+
+def test_the_ledger_keeps_the_findings_a_decision_was_about_and_when():
+    """A row has to be legible without opening the report again."""
+    store("p", "1.0", finding_report("p", risk("high"), risk("low", rule="z-rule"), results={
+        "threat-network-exfiltration": [{"match": "post("}]}))
+    ledger = gr.load_reviewed()
+    before = datetime.now(timezone.utc).replace(microsecond=0)
+    gr.record_review(ledger, gr.stored_reports()[0][0], "rejected", "real exfiltration")
+    gr.save_reviewed(ledger)
+    entry = gr.load_reviewed()["reviewed"]["p==1.0@2.9.0"]
+    assert entry["findings"] == [
+        "threat-network-exfiltration [high] at pkg/net.py:12 matched 'post('",
+        "z-rule [low] at pkg/net.py:12"]
+    assert before <= datetime.fromisoformat(entry["reviewed_at"]) <= datetime.now(timezone.utc)
 
 
 @pytest.mark.parametrize("content", [
