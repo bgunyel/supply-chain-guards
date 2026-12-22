@@ -6,9 +6,16 @@ Run from the repository root, in its environment:
     uv run --group test python scripts/mutate.py
 
 Each mutant gets its own copy of src/, placed first on PYTHONPATH, so the
-working tree is never modified and mutants run in parallel. Exit 0 when
-every mutant is caught; 1 when one is missed or its text is not found
-exactly once.
+working tree is never modified and mutants run in parallel. A mutant is
+caught only when the tests ran on it and some failed. Exit 0 when every
+mutant is caught; 1 when
+
+* the suite does not pass on an unmodified copy, which is checked first: no
+  mutant is run, because a suite that cannot pass cannot catch anything;
+* a mutant is MISSED: the suite still passes;
+* a mutant's text is NOT FOUND exactly once;
+* a mutant is BROKEN: a module of the package can no longer be imported;
+* PYTEST FAILED on a mutant in any other way than by a failing test.
 """
 from __future__ import annotations
 
@@ -24,6 +31,46 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
 from mutants import MUTANTS  # noqa: E402
 
+# The last line is how the parent knows that every import returned: a module
+# that ends the process while it is imported can still exit 0.
+IMPORT_EVERY_MODULE = """\
+import importlib, pkgutil
+import supply_chain_guards as package
+for module in pkgutil.walk_packages(package.__path__, package.__name__ + "."):
+    importlib.import_module(module.name)
+print("every module imported")
+"""
+
+
+def python(src: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run this Python from the repository root, with the package imported from `src`."""
+    env = dict(os.environ, PYTHONPATH=str(src), PYTHONDONTWRITEBYTECODE="1")
+    return subprocess.run([sys.executable, *args], cwd=ROOT, env=env, capture_output=True, text=True)
+
+
+def pytest(src: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return python(src, "-m", "pytest", "-q", *args, "-p", "no:cacheprovider", "tests")
+
+
+def import_problem(src: Path) -> str | None:
+    """Why the package cannot be imported from `src`, or None when it can."""
+    proc = python(src, "-c", IMPORT_EVERY_MODULE)
+    if proc.stdout.endswith("every module imported\n"):
+        return None
+    return (proc.stderr.strip().splitlines() or [f"the import exited {proc.returncode}"])[-1]
+
+
+def check_unmodified() -> str | None:
+    """Why the suite does not pass on an unmodified copy, or None when it does."""
+    with tempfile.TemporaryDirectory(prefix="unmodified-") as tmp:
+        src = Path(tmp) / "src"
+        shutil.copytree(ROOT / "src", src)
+        proc = pytest(src, "-x")
+    if proc.returncode == 0:
+        return None
+    output = (proc.stdout + proc.stderr).strip()
+    return f"pytest exited {proc.returncode}:\n\n{output}"
+
 
 def check(mutant: tuple[str, str, str, str]) -> tuple[str, str]:
     mid, filename, old, new = mutant
@@ -35,15 +82,27 @@ def check(mutant: tuple[str, str, str, str]) -> tuple[str, str]:
         if text.count(old) != 1:
             return mid, f"NOT FOUND ({text.count(old)} matches in {filename})"
         target.write_text(text.replace(old, new))
-        env = dict(os.environ, PYTHONPATH=str(src), PYTHONDONTWRITEBYTECODE="1")
-        proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", "tests"],
-            cwd=ROOT, env=env, capture_output=True, text=True,
-        )
-        return mid, "caught" if proc.returncode != 0 else "MISSED"
+        problem = import_problem(src)
+        if problem:
+            return mid, f"BROKEN (the package cannot be imported: {problem})"
+        code = pytest(src, "-x").returncode
+        if code == 0:
+            return mid, "MISSED"
+        if code != 1:
+            return mid, f"PYTEST FAILED (exited {code})"
+        # -x turns an error while collecting the tests, when none has run, into
+        # a failed test's exit 1. Collecting without it tells the two apart.
+        code = pytest(src, "--collect-only").returncode
+        if code != 0:
+            return mid, f"PYTEST FAILED (exited {code} collecting the tests)"
+        return mid, "caught"
 
 
 def main() -> int:
+    problem = check_unmodified()
+    if problem:
+        print(f"The suite does not pass on the unmodified code, so no mutant was run.\n{problem}")
+        return 1
     with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
         results = list(pool.map(check, MUTANTS))
     for mid, outcome in results:
