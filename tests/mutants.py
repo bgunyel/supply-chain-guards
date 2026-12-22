@@ -618,3 +618,65 @@ MUTANTS += [
      '        if problem:\n            report["risks"] = [r for r in report.get("risks") or []\n'
      "                               if isinstance(r, dict)]\n        if False:\n"),
 ]
+
+MUTANTS += [
+    # --- the heading over each failing package, and the skipped packages ---
+    ("blocked-heading-not-shown", "guarddog_cached.py",
+     """lines.append(f"  ✗ BLOCKED — {label} matched {', '.join(rules)}")""", "pass"),
+    ("blocked-heading-names-one-rule", "guarddog_cached.py",
+     """{label} matched {', '.join(rules)}")""", """{label} matched {rules[0]}")"""),
+    ("incomplete-heading-loses-its-mark", "guarddog_cached.py",
+     'f"  ⚠ INCOMPLETE — {label}', 'f"  INCOMPLETE — {label}'),
+    ("skipped-packages-not-named", "guarddog_cached.py",
+     '            print(f"  {label}")\n', "            pass\n"),
+    ("only-the-first-skipped-package-named", "guarddog_cached.py",
+     "for label in skipped[:10]:", "for label in skipped[:1]:"),
+    ("unnamed-skipped-packages-not-counted", "guarddog_cached.py",
+     """            print(f"  … and {len(skipped) - 10} more")\n""", "            pass\n"),
+    ("unnamed-skipped-packages-miscounted", "guarddog_cached.py",
+     "{len(skipped) - 10} more", "{len(skipped)} more"),
+    ("more-announced-when-none-are-left", "guarddog_cached.py",
+     "if len(skipped) > 10:", "if len(skipped) >= 10:"),
+]
+
+MUTANTS += [
+    # --- the matched code of every failing package ---
+    ("only-the-first-failure-points-at-its-report", "guarddog_cached.py",
+     "            if report.exists():",
+     "            if report.exists() and label == problems[0][0]:"),
+    ("only-the-last-failure-points-at-its-report", "guarddog_cached.py",
+     "            if report.exists():",
+     "            if report.exists() and label == problems[-1][0]:"),
+]
+
+MUTANTS += [
+    # --- what GuardDog said when its output is not JSON ---
+    ("unparseable-output-loses-guarddogs-message", "guarddog_cached.py",
+     "{detail[-1] if detail else '(no output)'}", "{'' if detail else '(no output)'}"),
+    ("unparseable-output-message-not-read-from-stderr", "guarddog_cached.py",
+     '(proc.stderr or proc.stdout or "")', '(proc.stdout or "")'),
+    ("unparseable-output-message-not-read-from-stdout", "guarddog_cached.py",
+     '(proc.stderr or proc.stdout or "")', '(proc.stderr or "")'),
+    ("unparseable-output-shows-the-first-line", "guarddog_cached.py",
+     "{detail[-1] if detail", "{detail[0] if detail"),
+]
+
+MUTANTS += [
+    # --- everything guarddog-review has to show ---
+    ("only-the-first-unreadable-report-listed", "guarddog_review.py",
+     "        for path, why in unreadable:", "        for path, why in unreadable[:1]:"),
+    ("only-the-first-pending-report-listed", "guarddog_review.py",
+     "key=lambda r: (not r.blocking, r.key)):\n", "key=lambda r: (not r.blocking, r.key))[:1]:\n"),
+    ("only-the-first-matched-text-shown", "guarddog_review.py",
+     "for m in finding['matched'])}", "for m in finding['matched'][:1])}"),
+    ("only-the-first-finding-shown-for-review", "guarddog_review.py",
+     "for line in describe(report.subject))", "for line in describe(report.subject)[:1])"),
+]
+
+MUTANTS += [
+    # --- where the temporary file is, and who waits for the lock ---
+    ("temp-file-outside-the-cache-directory", "guarddog_cached.py",
+     "tempfile.mkstemp(dir=path.parent, ", "tempfile.mkstemp("),
+    ("cache-lock-does-not-wait", "guarddog_cached.py",
+     "fcntl.flock(handle, fcntl.LOCK_EX)", "fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)"),
+]

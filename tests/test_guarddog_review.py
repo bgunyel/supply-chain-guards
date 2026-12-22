@@ -213,6 +213,33 @@ def test_listing_reports_counts_and_unreadable_files(isolated_cache, capsys):
     assert "p==1.0@2.9.0  ← fails the gate" in out
 
 
+def test_every_unreadable_file_is_listed_with_its_reason(isolated_cache, capsys):
+    reports_dir = isolated_cache / "reports"
+    reports_dir.mkdir(parents=True)
+    for name in ("a.json", "b.json", "c.json"):
+        (reports_dir / name).write_text("[]")
+    assert gr.main(["guarddog-review"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.strip() for line in lines if line.endswith(": not a JSON object")] == [
+        "a.json: not a JSON object", "b.json: not a JSON object", "c.json: not a JSON object"]
+
+
+@pytest.mark.parametrize("flags", [(), ("--all",)])
+def test_every_report_is_listed_with_everything_it_matched(capsys, flags):
+    """Each finding of each report, and each text a rule matched."""
+    for name in ("p", "q", "r"):
+        store(name, "1.0", finding_report(
+            name, risk("high"), risk("low", rule="z-rule"),
+            results={"threat-network-exfiltration": [{"match": "post("}, {"match": "send("}]}))
+    assert gr.main(["guarddog-review", *flags]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    for name in ("p", "q", "r"):
+        at = lines.index(f"  {name}==1.0@2.9.0  ← fails the gate")
+        assert lines[at + 1:at + 3] == [
+            "      threat-network-exfiltration [high] at pkg/net.py:12 matched 'post(', 'send('",
+            "      z-rule [low] at pkg/net.py:12"]
+
+
 def test_recording_a_waiver_does_not_write_one(isolated_cache, capsys):
     store("p", "1.0", finding_report("p", risk("high")))
     assert gr.main(["guarddog-review", "--record", "p==1.0@2.9.0",
