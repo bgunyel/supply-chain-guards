@@ -1,0 +1,404 @@
+"""What each line of a requirements export is, and the identity it is known by.
+
+`uv export` writes a registry package as `name==version` and everything else
+in some other form: a git URL, an archive URL, a path. Every line is one of
+
+* a **registry pin**, which GuardDog fetches from PyPI;
+* a **git source**, which is fetched at its locked commit and scanned;
+* a **source that cannot be read**: an archive, or a path;
+* the repository's **own code** (the project and its workspace members);
+* or a line that is **not understood**.
+
+Only own code is left out of what `parse_requirements` returns. Nothing else
+is dropped: a line that was dropped is code nobody checked, passed in silence.
+
+One identity
+------------
+A source's identity is used for the cache, the stored report, the waiver and
+`--changed-since`. A version is not enough for anything but a registry pin: it
+can stay the same while a git commit moves.
+
+    registry         name==version
+    git              name @ git+https://host/path@<commit>[#subdirectory=<dir>]
+    URL archive      name @ https://host/path/file#sha256=<hash from uv.lock>
+    local archive    name @ path:<path as in uv.lock>#sha256=<hash from uv.lock>
+    local directory  name @ path:<path as in uv.lock>
+
+`uv.lock` and the export spell one git source differently, so both are reduced
+to these parts before the identity is built. No user, password, token or query
+is part of one, or of anything else here that is shown: see `scrub`.
+
+Which local lines are the repository's own is read from `uv.lock`: the root
+package and the manifest's members, and only where they resolve inside the
+repository. A leading `-` or `-e` proves nothing. Without a lock no local line
+can be told apart, so every one of them is reported.
+"""
+from __future__ import annotations
+
+import os
+import re
+import tomllib
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from packaging.utils import canonicalize_name
+
+# What `Source.kind` can be.
+REGISTRY = "registry"
+GIT = "git"
+ARCHIVE = "archive"
+DIRECTORY = "directory"
+UNKNOWN = "unknown"
+
+# Why a source is not scanned, named as the rule that did not run. The first
+# can be waived for that exact source; the others cannot, because there is no
+# exact source to waive or because fetching it would be unsafe.
+UNREADABLE = "source-unreadable"
+UNIDENTIFIED = "source-unidentified"
+NOT_UNDERSTOOD = "line-not-understood"
+REFUSED = "git-source-refused"
+
+#: The only protocols a git source is fetched over.
+GIT_SCHEMES = ("https", "ssh")
+
+#: A full SHA-1 commit hash: no branch, tag or abbreviation.
+COMMIT_RE = re.compile(r"[0-9a-fA-F]{40}")
+
+_NAME = r"([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*"
+_REGISTRY_RE = re.compile(_NAME + r"==\s*([^\s;]+)\s*(?:;.*?)?(?:\s+--hash[= ]\S+)*")
+_REFERENCE_RE = re.compile(_NAME + r"@\s*(\S+)")
+_EDITABLE_RE = re.compile(r"(?:-e|--editable)(?:\s+|=)")
+
+
+@dataclass(frozen=True)
+class GitRef:
+    """What to fetch for a git source."""
+
+    url: str  # as fetched: an ssh URL keeps its user name, which ssh needs
+    commit: str
+    secrets: tuple[str, ...] = ()  # to be taken out of anything git says
+
+
+@dataclass(frozen=True)
+class Source:
+    """One requirement that is not the repository's own code."""
+
+    kind: str
+    key: str  # the identity, safe to show
+    line: str  # the line to write when the requirements are cut down
+    name: str = ""
+    version: str = ""  # registry only
+    problem: tuple[str, str] | None = None  # (rule, message) when not scanned
+    git: GitRef | None = None
+
+    @property
+    def path_only(self) -> bool:
+        """Whether a waiver for it covers a path and not any content."""
+        return self.kind == DIRECTORY
+
+    @property
+    def exact(self) -> bool:
+        """Whether `key` identifies it, so that it can be found in another lock."""
+        return self.problem is None or self.problem[0] == UNREADABLE
+
+
+@dataclass(frozen=True)
+class Baseline:
+    """What one `uv.lock` pins, to tell what another adds to it."""
+
+    registry: frozenset[tuple[str, str]]
+    keys: frozenset[str]
+
+    def pins(self, source: Source) -> bool:
+        if source.kind == REGISTRY:
+            return (canonicalize_name(source.name), source.version) in self.registry
+        return source.exact and source.key in self.keys
+
+
+def scrub(text: str, secrets: Iterable[str] = ()) -> str:
+    """`text` without any user, password, token or query, for showing.
+
+    Text quoted from git or from a line nobody understood can hold anything, so
+    control characters go too.
+    """
+    for secret in sorted(secrets, key=len, reverse=True):
+        text = text.replace(secret, "***")
+    # The user information of a URL, then its query, then `user@host:path`.
+    text = re.sub(r"(?<=://)[^/\s'\"]*@", "", text)
+    text = re.sub(r"(://[^\s'\"?#]*)\?[^\s'\"#]*", r"\1", text)
+    text = re.sub(r"[^\s'\"/@=:]+(?::[^\s'\"/@]*)?@(?=[A-Za-z0-9.\-\[\]]+[:/])", "", text)
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def printable(text: str) -> str:
+    """`text` with nothing in it that a terminal would act on."""
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+# --- git ------------------------------------------------------------------------
+
+def _secrets(parts) -> tuple[str, ...]:
+    """What must not be repeated from this URL, as written and as decoded."""
+    found = [parts.password, parts.query]
+    user = parts.username
+    pairs = []
+    if user:
+        pairs.append(f"{user}@")
+        # `git` is what ssh logs in as, and part of `git-upload-pack` besides.
+        if user != "git":
+            found.append(user)
+    values = [value for value in found if value]
+    return tuple(sorted({*pairs, *values, *map(unquote, values)}))
+
+
+def _git_source(name: str, url: str, commit: str, subdirectory: str, line: str) -> Source:
+    """The git source these parts name, refused if it must not be fetched."""
+    name = canonicalize_name(name)
+    refused = None
+    secrets: tuple[str, ...] = ()
+    try:
+        parts = urlsplit(url)
+        host, port, secrets = parts.hostname, parts.port, _secrets(parts)
+    except ValueError:
+        parts, host, port, refused = None, None, None, "its URL cannot be read"
+
+    if refused is None:
+        if url.startswith("-") or parts.scheme not in GIT_SCHEMES:
+            refused = f"only {' and '.join(GIT_SCHEMES)} are fetched"
+        elif not host or host.startswith("-") or (parts.username or "").startswith("-"):
+            refused = "its URL has no host, or a host or user that starts with '-'"
+        elif not url.isprintable():
+            refused = "its URL holds a control character"
+        elif not COMMIT_RE.fullmatch(commit):
+            refused = "it is not locked to a full 40-character commit hash"
+
+    if refused is not None:
+        shown = scrub(f"{url}@{commit}" if commit else url, secrets)
+        return Source(GIT, f"{name} @ git+{shown}", line, name,
+                      problem=(REFUSED, f"not fetched: {refused}"))
+
+    commit = commit.lower()
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc += f":{port}"
+    public = f"{parts.scheme}://{netloc}{parts.path}"
+    fetched = public
+    if parts.scheme == "ssh" and parts.username:
+        fetched = f"ssh://{parts.username}@{netloc}{parts.path}"
+    key = f"{name} @ git+{public}@{commit}"
+    if subdirectory:
+        key += f"#subdirectory={printable(subdirectory)}"
+    return Source(GIT, key, line, name, git=GitRef(fetched, commit, secrets))
+
+
+def _git_line(name: str, reference: str, line: str) -> Source:
+    """`git+<url>@<commit>[#subdirectory=<dir>]`, as the export writes it."""
+    base, _, fragment = reference.removeprefix("git+").partition("#")
+    # The '@' before the commit is after the host: the one in `user@host` is not it.
+    head = re.match(r"[^:/]*://[^/]*", base)
+    start = head.end() if head else 0
+    path, separator, commit = base[start:].rpartition("@")
+    if not separator:
+        path, commit = commit, ""
+    subdirectory = ""
+    for item in fragment.split("&"):
+        key, _, value = item.partition("=")
+        if key == "subdirectory":
+            subdirectory = unquote(value)
+    return _git_source(name, base[:start] + path, commit, subdirectory, line)
+
+
+def _locked_git(name: str, locked: str) -> Source:
+    """`<url>?subdirectory=<dir>&tag=<tag>#<commit>`, as `uv.lock` writes it.
+
+    A `rev`, `tag` or `branch` is not part of the identity: the commit is.
+    """
+    base, _, commit = locked.partition("#")
+    url, _, query = base.partition("?")
+    subdirectory = parse_qs(query).get("subdirectory", [""])[0]
+    return _git_source(name, url, commit, subdirectory, "")
+
+
+# --- archives and paths --------------------------------------------------------
+
+def _public_url(url: str) -> str:
+    """A URL without its user information, query or fragment."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return scrub(url)
+    return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"
+
+
+def _locked_hash(package: dict) -> str | None:
+    """The one hash `uv.lock` records for an archive, as `sha256=<hex>`."""
+    items = [package.get("sdist"), *package.get("wheels", [])]
+    hashes = {item["hash"] for item in items if isinstance(item, dict) and item.get("hash")}
+    return hashes.pop().replace(":", "=", 1) if len(hashes) == 1 else None
+
+
+def _archive(name: str, where: str, digest: str | None, line: str) -> Source:
+    """An archive is named by its place and its hash, or cannot be named exactly."""
+    if digest is None:
+        return Source(ARCHIVE, f"{name} @ {where}", line, name, problem=(
+            UNIDENTIFIED, "not scanned: an archive with no hash in uv.lock"))
+    return Source(ARCHIVE, f"{name} @ {where}#{digest}", line, name, problem=(
+        UNREADABLE, "not scanned: GuardDog is not run on an archive from here"))
+
+
+def _local(name: str, source: dict, package: dict, line: str) -> Source:
+    """A path dependency: an archive, or a directory."""
+    if "path" in source:
+        return _archive(name, f"path:{source['path']}", _locked_hash(package), line)
+    path = next(source[kind] for kind in ("directory", "editable", "virtual") if kind in source)
+    return Source(DIRECTORY, f"{name} @ path:{printable(path)}", line, name, problem=(
+        UNREADABLE, "not scanned: a directory that is not the project or a workspace member"))
+
+
+# --- uv.lock ----------------------------------------------------------------------
+
+_LOCAL_KINDS = ("path", "directory", "editable", "virtual")
+
+
+def _packages(data: dict) -> list[tuple[str, dict, dict]]:
+    """(canonical name, source, package) for every package in a lock."""
+    found = []
+    for package in data.get("package", []):
+        if isinstance(package, dict) and "name" in package:
+            source = package.get("source")
+            found.append((canonicalize_name(package["name"]),
+                          source if isinstance(source, dict) else {}, package))
+    return found
+
+
+class _Lock:
+    """What the current `uv.lock` says about the lines of its export."""
+
+    def __init__(self, data: dict, root: Path):
+        root = root.resolve()
+        manifest = data.get("manifest")
+        members = {canonicalize_name(member)
+                   for member in (manifest or {}).get("members", [])}
+        self.own: set[str] = set()
+        self.local: dict[str, tuple[str, dict, dict]] = {}
+        self.urls: dict[tuple[str, str], tuple[str, dict]] = {}
+        for name, source, package in _packages(data):
+            if "url" in source:
+                self.urls[name, source["url"]] = (name, package)
+                continue
+            kind = next((kind for kind in _LOCAL_KINDS if kind in source), None)
+            if kind is None:
+                continue
+            path = os.path.normpath(source[kind])
+            resolved = (root / path).resolve()
+            inside = resolved == root or root in resolved.parents
+            if kind != "path" and inside and (path == "." or name in members):
+                self.own.add(path)
+            else:
+                self.local[path] = (name, source, package)
+
+
+def baseline(data: dict) -> Baseline:
+    """Every identity a lock pins."""
+    registry, keys = set(), set()
+    for name, source, package in _packages(data):
+        if "git" in source:
+            found = _locked_git(name, source["git"])
+        elif "url" in source:
+            found = _archive(name, _public_url(source["url"]), _locked_hash(package), "")
+        elif any(kind in source for kind in _LOCAL_KINDS):
+            found = _local(name, source, package, "")
+        else:
+            if "version" in package:
+                registry.add((name, str(package["version"])))
+            continue
+        if found.exact:
+            keys.add(found.key)
+    return Baseline(frozenset(registry), frozenset(keys))
+
+
+def _read_lock(path: Path | None) -> _Lock | None:
+    if path is None:
+        return None
+    try:
+        return _Lock(tomllib.loads(path.read_text()), path.parent)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, AttributeError,
+            TypeError, KeyError) as exc:
+        print(f"⚠ {path} could not be read ({type(exc).__name__}), so the repository's own "
+              f"packages cannot be told from other local lines", flush=True)
+        return None
+
+
+# --- the requirements file --------------------------------------------------------
+
+def _local_path(text: str) -> str:
+    """The normalised path a line or a `file:` URL names, or "" for none.
+
+    Not `.` for nothing, as `normpath` has it: that is where the project is.
+    """
+    if text.startswith("file:"):
+        try:
+            text = unquote(urlsplit(text).path)
+        except ValueError:
+            return ""
+    return os.path.normpath(text) if text else ""
+
+
+def _classify(raw: str, lock: _Lock | None) -> Source | None:
+    """What one line is. None for what is not an entry, and for own code."""
+    line = raw.strip().removesuffix("\\").rstrip()
+    if not line or line.startswith(("#", "--hash")):
+        return None
+
+    pin = _REGISTRY_RE.fullmatch(line.split("#", 1)[0].strip())
+    if pin:
+        name, version = pin.group(1).lower(), pin.group(2)
+        return Source(REGISTRY, f"{name}=={version}", f"{name}=={version}", name, version)
+
+    body = _EDITABLE_RE.sub("", line, count=1) if _EDITABLE_RE.match(line) else line
+    editable = body != line
+    # A path is written as it is, so `#` in one is not a comment: look for the
+    # path in the lock before taking any part of the line for one.
+    uncommented = re.sub(r"(^|\s)#.*$", "", body).rstrip()
+    unmarked = re.split(r"\s;\s", uncommented)[0].strip()
+    if lock is not None:
+        for candidate in (body, re.split(r"\s;\s", body)[0], unmarked):
+            path = _local_path(candidate)
+            if path in lock.own:
+                return None
+            if path in lock.local:
+                return _local(*lock.local[path], line)
+
+    reference = _REFERENCE_RE.fullmatch(unmarked)
+    if reference:
+        name, url = reference.group(1), reference.group(2)
+        if url.startswith("git+"):
+            return _git_line(name, url, line)
+        if url.startswith(("https://", "http://")):
+            written = url.partition("#")[0]
+            locked = lock.urls.get((canonicalize_name(name), written)) if lock else None
+            return _archive(canonicalize_name(name), _public_url(url),
+                            _locked_hash(locked[1]) if locked else None, line)
+        if url.startswith("file:"):
+            path = _local_path(url)
+            if lock is not None and path in lock.own:
+                return None
+            if lock is not None and path in lock.local:
+                return _local(*lock.local[path], line)
+
+    local = (unmarked == "." or unmarked.startswith(("./", "../", "/", "file:"))
+             or (editable and "://" not in unmarked))
+    if local:
+        return Source(UNKNOWN, scrub(line), line, problem=(
+            UNIDENTIFIED, "not scanned: a local path that no uv.lock accounts for"))
+    return Source(UNKNOWN, scrub(line), line, problem=(
+        NOT_UNDERSTOOD, "not scanned: not a line this gate understands"))
+
+
+def parse_requirements(path: Path, lock: Path | None = None) -> list[Source]:
+    """Every entry of a requirements file that is not the repository's own code."""
+    read = _read_lock(lock)
+    found = (_classify(line, read) for line in path.read_text().splitlines())
+    return [source for source in found if source is not None]

@@ -1,0 +1,293 @@
+"""Fetch a git source at its locked commit, ready to be scanned.
+
+The URL can come from a pull request, so it is hostile input. What it names is
+only fetched and checked out. Nothing in it is built, installed, imported or
+run, and uv is not asked to do any of that either.
+
+* Exactly the locked commit is fetched, and `HEAD` must then be that commit.
+  No branch or tag is resolved, not even when the server refuses the commit.
+* Only https and ssh, held to by `GIT_ALLOW_PROTOCOL` as well as by
+  `sources`, which refuses anything else before it gets here.
+* Nothing can prompt: git has no terminal or askpass, ssh runs in batch mode,
+  and each git call is in a session of its own, with no terminal to open.
+* No hooks, and every git call has a timeout that kills the whole group.
+* The machine's git configuration is otherwise left in place, so that a
+  credential helper or an ssh key that serves uv serves this too.
+
+What a checkout does not hold
+-----------------------------
+A submodule, a file kept in Git LFS and a symbolic link that leads out of the
+checkout are all code, or can be, that is not here to be read. Each is
+reported as not scanned. Links that lead out are removed first, because
+GuardDog follows a link to a file and would read this machine's files.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+from supply_chain_guards.sources import GIT_SCHEMES, GitRef, printable, scrub
+
+#: The longest any one git call may take, whatever `--scan-timeout` says.
+GIT_TIMEOUT_SECONDS = 600.0
+
+# Rules that did not run. The first cannot be waived: nothing is known about
+# the source, so run it again. The rest can, for the exact source.
+FETCH_FAILED = "git-fetch-failed"
+ACCESS_REFUSED = "git-access-refused"
+SUBMODULE = "git-submodule"
+LFS = "git-lfs"
+OUTWARD_LINK = "git-outward-link"
+
+#: Facts about what a commit holds. They stay true, so a scan whose only errors
+#: are these is cached like any other.
+CONTENT_NOT_SCANNED = (SUBMODULE, LFS, OUTWARD_LINK)
+
+#: What git and ssh say when a server will not let us in, or says there is no
+#: such repository, which for a private one is the same answer. Anything not
+#: listed here is taken to be a failure that running again may mend.
+ACCESS_REFUSED_MESSAGES = tuple(re.compile(message) for message in (
+    r"could not read (Username|Password) for",
+    r"Authentication failed for",
+    r"Permission denied \((publickey|password|keyboard-interactive)",
+    r"repository '.*' not found",
+    r"ERROR: Repository not found",
+    r"you don't have permission to view it",
+))
+
+#: What says that the server does not have, or will not give, the commit.
+MISSING_COMMIT_MESSAGES = ("not our ref", "unadvertised object")
+
+_CONFIG = (
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "core.symlinks=true",
+    "credential.interactive=false",
+    "submodule.recurse=false",
+    "fetch.recurseSubmodules=false",
+    # An LFS pointer stays a pointer: its content is not fetched, and is
+    # reported as not scanned.
+    "filter.lfs.smudge=",
+    "filter.lfs.process=",
+    "filter.lfs.required=false",
+)
+
+#: Set by a git hook or a caller, and naming some other repository.
+_REPOSITORY_VARIABLES = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+)
+
+_LFS_HEADERS = (b"version https://git-lfs.github.com/spec/",
+                b"version https://hawser.github.com/spec/")
+#: An LFS pointer is smaller than this.
+_LFS_POINTER_BYTES = 1024
+
+
+class FetchError(Exception):
+    """The source could not be fetched; `rule` says whether that can be waived."""
+
+    def __init__(self, rule: str, message: str):
+        super().__init__(message)
+        self.rule = rule
+        self.message = message
+
+
+def _kill(proc: subprocess.Popen) -> None:
+    """End git and whatever it started: ssh or a helper holds its pipes."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.communicate(timeout=10)
+    except subprocess.TimeoutExpired:  # pragma: no cover - something left the group
+        pass
+
+
+class _Git:
+    """git in one directory, with nothing able to prompt and every call limited."""
+
+    def __init__(self, directory: Path, deadline: float | None):
+        self.directory = directory
+        self.deadline = deadline
+        self.env = {key: value for key, value in os.environ.items()
+                    if key not in _REPOSITORY_VARIABLES}
+        self.env.update(
+            GIT_ALLOW_PROTOCOL=":".join(GIT_SCHEMES),
+            GIT_TERMINAL_PROMPT="0",
+            GIT_ASKPASS="",
+            SSH_ASKPASS="",
+            SSH_ASKPASS_REQUIRE="never",
+            GCM_INTERACTIVE="never",
+            GIT_LFS_SKIP_SMUDGE="1",
+            # Git's messages are read to tell a refusal from a failure.
+            LC_ALL="C",
+            LANGUAGE="C",
+        )
+
+    def run(self, *args: str, stdin: bytes | None = None) -> tuple[int, bytes, str]:
+        limit = GIT_TIMEOUT_SECONDS
+        if self.deadline is not None:
+            limit = min(limit, max(self.deadline - time.monotonic(), 0.0))
+        argv = ["git", *(word for setting in _CONFIG for word in ("-c", setting)), *args]
+        proc = subprocess.Popen(
+            argv, cwd=self.directory, env=self.env, start_new_session=True,
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            out, err = proc.communicate(stdin, timeout=limit)
+        except subprocess.TimeoutExpired:
+            _kill(proc)
+            raise FetchError(FETCH_FAILED,
+                             f"no result after {limit:.3g}s; git killed. Run it again")
+        except BaseException:
+            # Ctrl-C does not reach a child in another session, so end it here.
+            _kill(proc)
+            raise
+        return proc.returncode, out, err.decode("utf-8", errors="replace")
+
+    def output(self, *args: str, stdin: bytes | None = None) -> bytes:
+        status, out, err = self.run(*args, stdin=stdin)
+        if status != 0:
+            raise FetchError(FETCH_FAILED, f"git {args[0]} failed: {_last_said(err)}")
+        return out
+
+    def use_batch_mode_ssh(self) -> None:
+        """Keep the ssh command the machine uses, and stop it asking anything."""
+        command = self.env.get("GIT_SSH_COMMAND")
+        if not command:
+            configured = self.run("config", "--get", "core.sshCommand")[1]
+            command = configured.decode("utf-8", errors="replace").strip()
+        if not command:
+            command = shlex.quote(self.env.get("GIT_SSH") or "ssh")
+        try:
+            program = shlex.split(command)[0]
+        except (ValueError, IndexError):
+            program = ""
+        if Path(program).name == "ssh":
+            command += " -o BatchMode=yes"
+        self.env["GIT_SSH_COMMAND"] = command
+
+
+def _last_said(stderr: str, secrets: tuple[str, ...] = ()) -> str:
+    """The line of git's output that names what went wrong."""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    named = [line for line in lines if line.startswith(("fatal:", "error:", "ERROR:"))]
+    chosen = (named or lines or ["(no output)"])[0]
+    # Git ends an ssh failure the same way whatever ssh said before it.
+    if chosen == "fatal: Could not read from remote repository." and lines[0] != chosen:
+        chosen = next((line for line in lines if not line.startswith("Warning:")), chosen)
+    return scrub(chosen, secrets)[:300]
+
+
+def _fetch_error(stderr: str, secrets: tuple[str, ...]) -> FetchError:
+    """Why a fetch failed, as a rule that can or cannot be waived."""
+    if any(message in stderr for message in MISSING_COMMIT_MESSAGES):
+        return FetchError(FETCH_FAILED, "the server does not have the locked commit")
+    # Not what the server printed through git, which is marked `remote:`.
+    own = [line for line in stderr.splitlines() if not line.startswith("remote:")]
+    for line in own:
+        if any(message.search(line) for message in ACCESS_REFUSED_MESSAGES):
+            return FetchError(ACCESS_REFUSED, (
+                "access refused, or the repository does not exist or is private: "
+                f"{scrub(line.strip(), secrets)[:300]}"))
+    return FetchError(FETCH_FAILED,
+                      f"git fetch failed: {_last_said(stderr, secrets)}. Run it again")
+
+
+def _listing(paths: list[str]) -> str:
+    shown = ", ".join(printable(path) for path in sorted(paths)[:5])
+    return shown + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
+
+
+def _tree(git: _Git) -> tuple[list[str], list[str]]:
+    """The paths of the commit's submodules, and of its LFS pointers."""
+    submodules, small = [], []
+    for record in git.output("ls-tree", "-r", "-z", "-l", "HEAD").split(b"\0"):
+        if not record:
+            continue
+        about, _, path = record.partition(b"\t")
+        mode, _, oid, size = about.split()
+        name = path.decode("utf-8", errors="replace")
+        if mode == b"160000":
+            submodules.append(name)
+        elif mode != b"120000" and int(size) < _LFS_POINTER_BYTES:
+            small.append((oid, name))
+
+    pointers = []
+    if small:
+        out = git.output("cat-file", "--batch", stdin=b"".join(oid + b"\n" for oid, _ in small))
+        at = 0
+        for _, name in small:
+            header_end = out.index(b"\n", at)
+            size = int(out[at:header_end].split()[-1])
+            if out[header_end + 1:header_end + 1 + size].startswith(_LFS_HEADERS):
+                pointers.append(name)
+            at = header_end + size + 2
+    return submodules, pointers
+
+
+def _remove_links(checkout: Path) -> list[str]:
+    """Remove every link that leads out or nowhere; name those that led out.
+
+    All are judged before any is removed, since one can lead through another.
+    A link to something inside stays: what it leads to is scanned either way.
+    """
+    root = os.path.realpath(checkout)
+    links = [os.path.join(folder, name)
+             for folder, folders, files in os.walk(checkout)
+             for name in [*folders, *files]
+             if os.path.islink(os.path.join(folder, name))]
+    outward = [link for link in links
+               if not os.path.realpath(link).startswith(root + os.sep)
+               and os.path.realpath(link) != root]
+    # A dangling link fails every rule that walks over it.
+    for link in {*outward, *(link for link in links if not os.path.exists(link))}:
+        os.unlink(link)
+    return [os.path.relpath(link, checkout) for link in outward]
+
+
+def checkout(source: GitRef, into: Path, deadline: float | None) -> dict[str, str]:
+    """Put the locked commit's files in `into`, and say what is not among them.
+
+    Returns {rule: message} for content that cannot be scanned. Raises
+    FetchError when there is nothing to scan.
+    """
+    into.mkdir(parents=True)
+    git = _Git(into, deadline)
+    # An empty template: none of the machine's hooks are copied in.
+    git.output("init", "-q", "--template=")
+    git.use_batch_mode_ssh()
+    status, _, err = git.run("fetch", "-q", "--depth", "1", "--no-tags",
+                             "--no-recurse-submodules", "--", source.url, source.commit)
+    if status != 0:
+        raise _fetch_error(err, source.secrets)
+    git.output("checkout", "-q", "--detach", "FETCH_HEAD")
+    head = git.output("rev-parse", "--verify", "HEAD").decode().strip()
+    if head != source.commit:
+        raise FetchError(FETCH_FAILED,
+                         f"what was fetched is {head[:40]}, not the locked commit")
+
+    submodules, pointers = _tree(git)
+    # GuardDog reads hidden directories too, and this one is git's own.
+    shutil.rmtree(into / ".git")
+    outward = _remove_links(into)
+
+    not_scanned = {}
+    if submodules:
+        not_scanned[SUBMODULE] = (f"submodules are not fetched, so not scanned: "
+                                  f"{_listing(submodules)}")
+    if pointers:
+        not_scanned[LFS] = f"Git LFS content is not fetched, so not scanned: {_listing(pointers)}"
+    if outward:
+        not_scanned[OUTWARD_LINK] = (f"symbolic links that lead out of the checkout are not "
+                                     f"followed: {_listing(outward)}")
+    return not_scanned

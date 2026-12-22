@@ -1,0 +1,282 @@
+"""What each requirements line is, and the identity it is known by.
+
+The rule under test: every line is a registry pin, a git source, a source that
+cannot be read, or the repository's own code. Nothing is dropped, and no
+identity carries a user, a password, a token or a query.
+
+The lock entries and export lines are what uv 0.12.5 wrote.
+"""
+from __future__ import annotations
+
+import tomllib
+
+import pytest
+
+from supply_chain_guards import guarddog_cached as gc
+from supply_chain_guards import sources
+
+SHA = "cbf6598e5cbce3ba9097023c5bf783001ebbcbcb"
+OTHER = "93f5930e668c0d1ddf4597e38dd0dea4e2665e7a"
+HASH = "3f8804571ebe159c380ac6de37643bb4685970655d3bba243530d6558b799aa0"
+ARCHIVE = "files.pythonhosted.org/packages/bd/11/293d/PySocks-1.7.1.tar.gz"
+
+
+def package(name: str, source: str, *more: str) -> str:
+    return "\n".join(["[[package]]", f'name = "{name}"', 'version = "1.0"',
+                      f"source = {source}", *more, ""])
+
+
+def lock_text(*packages: str, members: tuple[str, ...] = ()) -> str:
+    manifest = ""
+    if members:
+        manifest = "[manifest]\nmembers = [" + ", ".join(f'"{m}"' for m in members) + "]\n\n"
+    return "version = 1\n\n" + manifest + "\n".join(packages)
+
+
+@pytest.fixture
+def parse(tmp_path):
+    """Parse these lines as a requirements file, beside a lock if one is given."""
+    def run(*lines: str, lock: str | None = None):
+        requirements = tmp_path / "requirements.txt"
+        requirements.write_text("".join(f"{line}\n" for line in lines))
+        path = None
+        if lock is not None:
+            path = tmp_path / "uv.lock"
+            path.write_text(lock)
+        return gc.parse_requirements(requirements, path)
+    return run
+
+
+def seen(found) -> list[tuple[str, str | None]]:
+    return [(s.key, s.problem and s.problem[0]) for s in found]
+
+
+# --- git: the lock and the export write one source differently -----------------
+
+@pytest.mark.parametrize("name, locked, exported, key", [
+    pytest.param(
+        "hatchling",
+        f"https://github.com/pypa/hatch?subdirectory=backend&tag=hatchling-v1.27.0#{SHA}",
+        f"git+https://github.com/pypa/hatch@{SHA}#subdirectory=backend",
+        f"hatchling @ git+https://github.com/pypa/hatch@{SHA}#subdirectory=backend",
+        id="tag-and-subdirectory"),
+    pytest.param(
+        "iniconfig",
+        f"https://github.com/pytest-dev/iniconfig?rev=v2.0.0#{SHA}",
+        f"git+https://github.com/pytest-dev/iniconfig@{SHA}",
+        f"iniconfig @ git+https://github.com/pytest-dev/iniconfig@{SHA}",
+        id="rev"),
+    pytest.param(
+        "pluggy",
+        f"https://github.com/pytest-dev/pluggy?branch=main#{SHA}",
+        f"git+https://github.com/pytest-dev/pluggy@{SHA}",
+        f"pluggy @ git+https://github.com/pytest-dev/pluggy@{SHA}",
+        id="branch"),
+    pytest.param(
+        "sshpkg",
+        f"ssh://git@example.test/org/sshpkg.git?tag=v1.0#{SHA}",
+        f"git+ssh://git@example.test/org/sshpkg.git@{SHA}",
+        f"sshpkg @ git+ssh://example.test/org/sshpkg.git@{SHA}",
+        id="ssh"),
+    pytest.param(
+        "nested",
+        f"ssh://git@Example.TEST:2222/org/n.git?subdirectory=a+b%2Fc&rev=main#{SHA}",
+        f"git+ssh://git@Example.TEST:2222/org/n.git@{SHA}#subdirectory=a%20b/c",
+        f"nested @ git+ssh://example.test:2222/org/n.git@{SHA}#subdirectory=a b/c",
+        id="port-host-case-and-encoded-subdirectory"),
+])
+def test_the_lock_and_the_export_give_a_git_source_one_key(parse, name, locked, exported, key):
+    lock = lock_text(package(name, f'{{ git = "{locked}" }}'))
+    [source] = parse(f"{name} @ {exported}", lock=lock)
+    assert (source.key, source.problem) == (key, None)
+    assert key in sources.baseline(tomllib.loads(lock)).keys
+    # The export alone is enough to know a git source.
+    assert [s.key for s in parse(f"{name} @ {exported}")] == [key]
+
+
+def test_a_git_name_is_canonical_and_a_marker_is_not_part_of_the_key(parse):
+    [source] = parse(f"Some_Pkg.name @ git+https://GitHub.com/o/r@{SHA.upper()} "
+                     f"; sys_platform == 'linux'  # trailing comment")
+    assert source.key == f"some-pkg-name @ git+https://github.com/o/r@{SHA}"
+
+
+@pytest.mark.parametrize("one, other", [
+    (f"git+https://h/r@{SHA}", f"git+https://h/r@{OTHER}"),
+    (f"git+https://h/r@{SHA}", f"git+https://h/r@{SHA}#subdirectory=a"),
+    (f"git+https://h/r@{SHA}#subdirectory=a", f"git+https://h/r@{SHA}#subdirectory=b"),
+    (f"git+https://h/r@{SHA}", f"git+https://h/r2@{SHA}"),
+])
+def test_another_commit_or_subdirectory_is_another_source(parse, one, other):
+    first, second = parse(f"p @ {one}", f"p @ {other}")
+    assert first.key != second.key
+
+
+def test_the_user_of_an_ssh_url_is_kept_for_the_fetch_alone(parse):
+    [source] = parse(f"p @ git+ssh://deploy:hunter2@h/r@{SHA}")
+    assert source.key == f"p @ git+ssh://h/r@{SHA}"
+    assert source.git.url == "ssh://deploy@h/r"
+
+
+def test_an_https_url_is_fetched_without_its_user_and_query(parse):
+    [source] = parse(f"p @ git+https://user:tok3n@h/r?key=s3cret@{SHA}")
+    assert source.key == f"p @ git+https://h/r@{SHA}"
+    assert source.git.url == "https://h/r"
+
+
+# --- what cannot be fetched -------------------------------------------------------
+
+@pytest.mark.parametrize("line", [
+    f"p @ git+file:///srv/repo@{SHA}",
+    f"p @ git+http://h/r@{SHA}",
+    f"p @ git+ext::sh@{SHA}",
+    f"p @ git+git://h/r@{SHA}",
+    f"p @ git+-oProxyCommand=x@{SHA}",
+    f"p @ git+ssh://-oProxyCommand=x/r@{SHA}",
+    f"p @ git+ssh://-oProxyCommand=x@h/r@{SHA}",
+    f"p @ git+https:///r@{SHA}",
+    f"p @ git+https://h:port/r@{SHA}",
+    "p @ git+https://h/r@-uupload-pack",
+    "p @ git+https://h/r@main",
+    "p @ git+https://h/r@cbf6598",
+    f"p @ git+https://h/r@{SHA[:-1]}g",
+    "p @ git+https://h/r",
+    "p @ git+ssh://git@h/r",
+])
+def test_a_git_source_that_must_not_be_fetched_is_refused(parse, line):
+    [source] = parse(line)
+    assert source.problem[0] == "git-source-refused"
+    assert source.git is None
+    assert "git@" not in source.key
+
+
+# --- archives and paths ------------------------------------------------------------
+
+LOCKED = lock_text(
+    package("proj", '{ editable = "." }'),
+    package("mem", '{ editable = "members/mem" }'),
+    package("spaced", '{ editable = "members/a b#+%é" }'),
+    package("pathdep", '{ directory = "pathdep" }'),
+    package("hashdir", '{ directory = "path dir#x" }'),
+    package("eddep", '{ editable = "../eddep" }'),
+    package("absdep", '{ directory = "/srv/abs dep" }'),
+    package("whldep", '{ path = "dist/whldep-1.0-py3-none-any.whl" }',
+            f'wheels = [{{ filename = "whldep-1.0-py3-none-any.whl", hash = "sha256:{HASH}" }}]'),
+    package("pysocks", f'{{ url = "https://user:pw9@{ARCHIVE}?token=s3cr3t" }}',
+            f'sdist = {{ hash = "sha256:{HASH}" }}'),
+    package("nohash", '{ url = "https://h/nohash.tar.gz" }'),
+    package("nopath", '{ path = "dist/nopath.tar.gz" }'),
+    members=("mem", "proj", "spaced"),
+)
+
+
+def test_every_export_line_is_accounted_for(parse):
+    found = parse(
+        "# This file was autogenerated by uv",
+        "-e .",
+        "    # via proj",
+        "",
+        "-e ./members/mem",
+        "-e ./members/a b#+%é",
+        "./pathdep",
+        "./path dir#x ; sys_platform == 'linux'",
+        "-e ../eddep",
+        "file:///srv/abs%20dep",
+        "./dist/whldep-1.0-py3-none-any.whl",
+        f"pysocks @ https://user:pw9@{ARCHIVE}?token=s3cr3t",
+        "    --hash=sha256:abc",
+        "nohash @ https://h/nohash.tar.gz",
+        "./dist/nopath.tar.gz",
+        "idna==3.22",
+        lock=LOCKED,
+    )
+    assert seen(found) == [
+        ("pathdep @ path:pathdep", "source-unreadable"),
+        ("hashdir @ path:path dir#x", "source-unreadable"),
+        ("eddep @ path:../eddep", "source-unreadable"),
+        ("absdep @ path:/srv/abs dep", "source-unreadable"),
+        (f"whldep @ path:dist/whldep-1.0-py3-none-any.whl#sha256={HASH}", "source-unreadable"),
+        (f"pysocks @ https://{ARCHIVE}#sha256={HASH}", "source-unreadable"),
+        ("nohash @ https://h/nohash.tar.gz", "source-unidentified"),
+        ("nopath @ path:dist/nopath.tar.gz", "source-unidentified"),
+        ("idna==3.22", None),
+    ]
+    covered = sources.baseline(tomllib.loads(LOCKED)).keys
+    assert {s.key for s in found if s.problem and s.problem[0] == "source-unreadable"} <= covered
+
+
+def test_only_a_directory_is_waived_by_its_path_alone(parse):
+    found = parse("./pathdep", "./dist/whldep-1.0-py3-none-any.whl", lock=LOCKED)
+    assert [s.path_only for s in found] == [True, False]
+
+
+def test_without_a_lock_no_local_line_is_quiet(parse):
+    assert seen(parse("-e .", "-e ./members/mem", "./pathdep", "../x.whl", "/srv/x")) == [
+        ("-e .", "source-unidentified"),
+        ("-e ./members/mem", "source-unidentified"),
+        ("./pathdep", "source-unidentified"),
+        ("../x.whl", "source-unidentified"),
+        ("/srv/x", "source-unidentified"),
+    ]
+
+
+def test_without_a_lock_a_url_archive_has_no_exact_identity(parse):
+    assert seen(parse(f"pysocks @ https://user:pw9@{ARCHIVE}?token=s3cr3t")) == [
+        (f"pysocks @ https://{ARCHIVE}", "source-unidentified")]
+
+
+@pytest.mark.parametrize("path, members", [
+    ("../eddep", ("eddep",)),  # claims to be a member
+    ("..", ()),                # a parent of the repository
+])
+def test_a_package_outside_the_repository_is_never_its_own(parse, path, members):
+    lock = lock_text(package("eddep", f'{{ editable = "{path}" }}'), members=members)
+    [source] = parse(f"-e {path}", lock=lock)
+    assert source.problem[0] == "source-unreadable"
+
+
+def test_a_member_that_links_out_of_the_repository_is_not_quiet(tmp_path, parse):
+    (tmp_path / "members").mkdir()
+    (tmp_path / "members" / "out").symlink_to(tmp_path.parent)
+    lock = lock_text(package("out", '{ editable = "members/out" }'), members=("out",))
+    [source] = parse("-e ./members/out", lock=lock)
+    assert source.key == "out @ path:members/out"
+
+
+def test_a_directory_in_the_repository_that_is_no_member_is_not_quiet(parse):
+    lock = lock_text(package("sub", '{ editable = "sub" }'), members=("other",))
+    assert [s.key for s in parse("-e ./sub", lock=lock)] == ["sub @ path:sub"]
+
+
+@pytest.mark.parametrize("line", ["-e # nothing named", "--editable=", "file://["])
+def test_a_line_that_names_no_path_is_not_taken_for_the_project(parse, line):
+    """An empty path normalises to `.`, which is where the project is."""
+    lock = lock_text(package("proj", '{ editable = "." }'))
+    assert [s.problem[0] for s in parse(line, lock=lock)] == ["source-unidentified"]
+
+
+# --- anything else -------------------------------------------------------------
+
+@pytest.mark.parametrize("line", [
+    "unpinned>=1.0", "-r other.txt", "--index-url https://example.org",
+    "git+https://h/r@" + SHA, "https://h/x.tar.gz", "p @ ssh://h/r",
+    "p @ git+ext::sh -c id", "a==1.0 and-more",
+])
+def test_a_line_that_is_not_understood_is_kept(parse, line):
+    [source] = parse(line)
+    assert source.problem[0] == "line-not-understood"
+
+
+@pytest.mark.parametrize("line", [
+    "--index-url https://tok3n:pw9@h/simple?key=s3cr3t",
+    "git+https://tok3n:pw9@h/r?key=s3cr3t@" + SHA,
+    "p @ git+ext::sh https://tok3n@h/r?key=s3cr3t",
+    "nonsense tok3n@h:org/repo pw9 https://u:pw9@h/?s3cr3t",
+])
+def test_a_line_that_is_not_understood_is_named_without_its_secrets(parse, line):
+    [source] = parse(line)
+    for secret in ("tok3n", ":pw9@", "s3cr3t"):
+        assert secret not in source.key and secret not in source.problem[1]
+
+
+def test_scrub_takes_out_what_it_is_told_is_secret():
+    assert sources.scrub("no such user tok3n\x1b[31m", ("tok3n",)) == "no such user ***?[31m"
