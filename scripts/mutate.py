@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -41,31 +42,52 @@ for module in pkgutil.walk_packages(package.__path__, package.__name__ + "."):
 print("every module imported")
 """
 
+REPORT = "report.xml"
+
 
 def python(src: Path, *args: str) -> subprocess.CompletedProcess[str]:
     """Run this Python from the repository root, with the package imported from `src`."""
     env = dict(os.environ, PYTHONPATH=str(src), PYTHONDONTWRITEBYTECODE="1")
-    return subprocess.run([sys.executable, *args], cwd=ROOT, env=env, capture_output=True, text=True)
+    return subprocess.run(
+        [sys.executable, *args], cwd=ROOT, env=env, capture_output=True, text=True,
+    )
 
 
-def pytest(src: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return python(src, "-m", "pytest", "-q", *args, "-p", "no:cacheprovider", "tests")
+def pytest(src: Path) -> subprocess.CompletedProcess[str]:
+    """Run the tests until one fails, with pytest's report written beside `src`."""
+    return python(src, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
+                  f"--junitxml={src.parent / REPORT}", "tests")
+
+
+def a_test_failed(src: Path) -> bool:
+    """Whether pytest's report names a failed test.
+
+    Its exit 1 does not say so: a process that ends itself can exit 1 too, and
+    so does -x when a test file cannot be collected and no test has run. An
+    error in a fixture counts, since a test did run into the defect.
+    """
+    report = src.parent / REPORT
+    if not report.exists():
+        return False
+    tests = ET.parse(report)
+    return tests.find(".//failure") is not None or any(
+        error.get("message") != "collection failure" for error in tests.iter("error"))
 
 
 def import_problem(src: Path) -> str | None:
     """Why the package cannot be imported from `src`, or None when it can."""
     proc = python(src, "-c", IMPORT_EVERY_MODULE)
-    if proc.stdout.endswith("every module imported\n"):
+    if "every module imported" in proc.stdout.splitlines():
         return None
     return (proc.stderr.strip().splitlines() or [f"the import exited {proc.returncode}"])[-1]
 
 
-def check_unmodified() -> str | None:
+def unmodified_problem() -> str | None:
     """Why the suite does not pass on an unmodified copy, or None when it does."""
     with tempfile.TemporaryDirectory(prefix="unmodified-") as tmp:
         src = Path(tmp) / "src"
         shutil.copytree(ROOT / "src", src)
-        proc = pytest(src, "-x")
+        proc = pytest(src)
     if proc.returncode == 0:
         return None
     output = (proc.stdout + proc.stderr).strip()
@@ -85,21 +107,18 @@ def check(mutant: tuple[str, str, str, str]) -> tuple[str, str]:
         problem = import_problem(src)
         if problem:
             return mid, f"BROKEN (the package cannot be imported: {problem})"
-        code = pytest(src, "-x").returncode
+        code = pytest(src).returncode
         if code == 0:
             return mid, "MISSED"
         if code != 1:
             return mid, f"PYTEST FAILED (exited {code})"
-        # -x turns an error while collecting the tests, when none has run, into
-        # a failed test's exit 1. Collecting without it tells the two apart.
-        code = pytest(src, "--collect-only").returncode
-        if code != 0:
-            return mid, f"PYTEST FAILED (exited {code} collecting the tests)"
+        if not a_test_failed(src):
+            return mid, "PYTEST FAILED (exited 1, and no test failed)"
         return mid, "caught"
 
 
 def main() -> int:
-    problem = check_unmodified()
+    problem = unmodified_problem()
     if problem:
         print(f"The suite does not pass on the unmodified code, so no mutant was run.\n{problem}")
         return 1

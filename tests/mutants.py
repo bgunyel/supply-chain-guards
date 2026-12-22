@@ -4,7 +4,8 @@ Each is (id, file under src/supply_chain_guards/, exact text, replacement).
 `scripts/mutate.py` plants each one in a copy of the package, runs the suite,
 and fails if the suite still passes. The text must occur exactly once in its
 file, so a mutant whose code has moved fails loudly instead of testing
-nothing.
+nothing. Every module must still import with the replacement in place, and the
+tests must run and fail on it: a row that only stops them running is no catch.
 
 Add a row with every fix: the defect the fix removes is the first mutant.
 """

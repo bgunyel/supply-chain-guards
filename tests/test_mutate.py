@@ -107,25 +107,32 @@ def test_a_row_that_breaks_an_import_is_broken_not_caught(mutate, filename, new,
 @pytest.mark.parametrize("old, new, why", [
     ("return a + b", "__import__('os')._exit(3)", "exited 3"),
     ("return a + b", "__import__('os').kill(__import__('os').getpid(), 9)", "exited -9"),
+    # These exit 1, as a failing test does.
+    ("return a + b", "__import__('os')._exit(1)", "exited 1, and no test failed"),
+    ("return a + b", "__import__('pytest').exit('planted', returncode=1)",
+     "exited 1, and no test failed"),
     # The package imports, but the test file does not find what it imports from it.
-    ("def add", "def plus", "exited 2"),
+    ("def add", "def plus", "exited 1, and no test failed"),
 ])
 def test_a_pytest_that_ends_without_a_failed_test_is_not_a_catch(mutate, old, new, why):
+    # With another test file after the one that cannot be collected, pytest -x
+    # exits 1 rather than 2, and still no test has run.
+    (mutate.root / "tests" / "test_other.py").write_text("def test_other():\n    pass\n")
     code, out = mutate(CAUGHT, ("ends-pytest", "calc.py", old, new))
     assert code == 1
-    [line] = [line for line in out.splitlines() if "ends-pytest" in line]
-    assert "PYTEST FAILED" in line and why in line
+    assert f"ends-pytest: PYTEST FAILED ({why})" in out.splitlines()
     assert "1 of 2 mutants caught" in out
 
 
-def test_a_collection_error_that_exits_as_a_failed_test_is_not_a_catch(mutate):
-    # With another test file after the one that cannot be collected, pytest -x
-    # exits 1, and still no test has run.
-    (mutate.root / "tests" / "test_other.py").write_text("def test_other():\n    pass\n")
-    code, out = mutate(CAUGHT, ("renamed", "calc.py", "def add", "def plus"))
-    assert code == 1
-    assert "renamed: PYTEST FAILED (exited 2 collecting the tests)" in out.splitlines()
-    assert "1 of 2 mutants caught" in out
+def test_a_defect_that_fails_a_fixture_is_caught(mutate):
+    # pytest calls it an error and not a failure, but a test did run into it.
+    (mutate.root / "tests" / "test_calc.py").write_text(
+        "import pytest\nfrom supply_chain_guards.calc import add\n\n"
+        "@pytest.fixture\ndef five():\n    assert add(2, 3) == 5\n\n"
+        "def test_add(five):\n    pass\n")
+    code, out = mutate(CAUGHT)
+    assert code == 0
+    assert "1 of 1 mutants caught" in out
 
 
 # --- the outcomes that were there before ------------------------------------
