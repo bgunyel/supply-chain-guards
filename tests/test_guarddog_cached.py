@@ -16,7 +16,7 @@ from itertools import count
 
 import pytest
 
-from conftest import FAILURES, clean_report, risk
+from conftest import FAILURES, NOT_RISKS, clean_report, risk
 from supply_chain_guards import guarddog_cached as gc
 
 
@@ -96,6 +96,41 @@ def test_low_and_medium_risks_are_advisory():
 
 def test_no_errors_and_no_risks_is_clean():
     assert gc.verdict_for({"errors": {}, "risks": []}, set()) == (gc.CLEAN, [])
+
+
+#: Entries the wrapper never writes, so a damaged or hand-edited cache.
+DAMAGED = [
+    "an entry", ["an entry"], 1, {},
+    {"risks": []}, *({"errors": bad, "risks": []} for bad in (None, [], ["a"], "a")),
+    {"errors": {}}, *({"errors": {}, "risks": bad} for bad in (None, {}, "threat-x")),
+    *({"errors": {}, "risks": [item]} for item in NOT_RISKS),
+    {"errors": {}, "risks": [risk("low"), "threat-x"]},
+    {"errors": {"a": "boom"}, "risks": ["threat-x"]},
+]
+
+
+@pytest.mark.parametrize("waived", [
+    set(), {"a"}, {"a", "guarddog-cached", "threat-x", "threat-network-exfiltration"}])
+@pytest.mark.parametrize("entry", [None, *DAMAGED])
+def test_a_damaged_entry_is_incomplete_whatever_is_waived(entry, waived):
+    verdict, rules = gc.verdict_for(entry, waived)
+    assert verdict == gc.INCOMPLETE
+    assert "guarddog-cached" in rules
+    shown = gc.render("pkg==1.0", entry, verdict, rules)
+    assert "INCOMPLETE — pkg==1.0 was not fully checked" in shown
+    assert "guarddog-cached: unusable cache entry" in shown
+
+
+def test_a_damaged_entry_still_names_the_rules_that_did_not_run():
+    entry = {"errors": {"a": "boom", "b": "bang"}, "risks": None}
+    verdict, rules = gc.verdict_for(entry, {"b"})
+    assert (verdict, rules) == (gc.INCOMPLETE, ["a", "guarddog-cached"])
+    assert "a: boom" in gc.render("pkg==1.0", entry, verdict, rules)
+
+
+def test_an_incomplete_verdict_is_shown_when_its_rule_has_no_message():
+    shown = gc.render("pkg==1.0", {"errors": {}, "risks": []}, gc.INCOMPLETE, ["a"])
+    assert "a: no message recorded" in shown
 
 
 # --- reading the requirements file -----------------------------------------
@@ -189,6 +224,17 @@ def test_on_conflict_this_run_wins(isolated_cache):
     gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"k": {"v": "old"}}})
     gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"k": {"v": "new"}}})
     assert gc.load_cache()["entries"]["k"] == {"v": "new"}
+
+
+@pytest.mark.parametrize("entry", [None, *DAMAGED])
+def test_a_damaged_entry_does_not_overwrite_another_projects_good_one(entry):
+    """Not even for a package this run never looks at."""
+    key, good = "x==1.0@2.9.0", {"errors": {}, "risks": []}
+    gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {key: entry}})
+    this_run = gc.load_cache()
+    gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {key: good}})
+    gc.save_cache(this_run)
+    assert gc.load_cache()["entries"] == {key: good}
 
 
 def test_the_cache_is_replaced_whole_and_leaves_no_temp_file(isolated_cache):
@@ -375,6 +421,68 @@ def test_output_the_wrapper_cannot_read_is_a_failed_scan(guarddog, raw, fragment
     assert not gc.reports_dir().exists()
 
 
+#: Every shape of `risks` that is there and cannot be judged.
+BAD_RISKS = [None, {}, "threat-x", *([item] for item in NOT_RISKS),
+             [risk("low"), "threat-x"], ["threat-x", risk("low")],
+             [risk("low"), "threat-x", risk("low")]]
+
+
+def without(key: str, report: dict) -> dict:
+    return {k: v for k, v in report.items() if k != key}
+
+
+@pytest.mark.parametrize("errors", [{}, {"a": "boom", "b": "bang"}])
+@pytest.mark.parametrize("bad", BAD_RISKS)
+def test_risks_that_cannot_be_judged_refuse_the_report(guarddog, errors, bad):
+    """Whatever else went wrong, and with GuardDog's own errors kept."""
+    guarddog.answer("pkg", "1.0.1", clean_report("pkg", errors=errors, risks=bad))
+    entry = gc.scan_package("pkg", "1.0.1", "2.9.0")
+    refusal = entry["errors"].pop("guarddog-cached")
+    assert "unrecognised report shape" in refusal and "'risks'" in refusal
+    assert entry["errors"] == errors
+    assert not gc.reports_dir().exists()
+
+
+@pytest.mark.parametrize("bad", BAD_RISKS)
+def test_risks_that_cannot_be_judged_are_refused_without_results_too(guarddog, bad):
+    """Only a report with neither key is a failed download."""
+    guarddog.answer("pkg", "1.0.1", without(
+        "results", clean_report("pkg", errors={"a": "boom"}, risks=bad)))
+    entry = gc.scan_package("pkg", "1.0.1", "2.9.0")
+    assert entry["errors"].pop("a") == "boom"
+    assert "unrecognised report shape — 'risks'" in entry["errors"].pop("guarddog-cached")
+    assert entry["errors"] == {}
+
+
+@pytest.mark.parametrize("exit", FAILURES)
+def test_a_refusal_is_still_explained_when_guarddog_also_fails(guarddog, exit):
+    guarddog.answer("pkg", "1.0.1", clean_report("pkg", risks=["threat-x"]), exit=exit)
+    entry = gc.scan_package("pkg", "1.0.1", "2.9.0")
+    assert "'risks' holds something" in entry["errors"]["guarddog-cached"]
+
+
+@pytest.mark.parametrize("results", [{}, None, []])
+def test_missing_risks_beside_results_refuse_the_report(guarddog, results):
+    """GuardDog leaves both out when a scan fails, so one alone is a changed format."""
+    guarddog.answer("pkg", "1.0.1", {"issues": 0, "errors": {"a": "boom"}, "results": results})
+    entry = gc.scan_package("pkg", "1.0.1", "2.9.0")
+    assert set(entry["errors"]) == {"a", "guarddog-cached"}
+    assert "'risks' is missing" in entry["errors"]["guarddog-cached"]
+
+
+def test_a_refused_report_still_shows_the_risks_that_can_be_read(guarddog):
+    """Else a waiver for the refusal would clear a high risk nobody was shown."""
+    guarddog.answer("pkg", "1.0.1", clean_report("pkg", risks=["threat-x", risk("high")]))
+    entry = gc.scan_package("pkg", "1.0.1", "2.9.0")
+    verdict, rules = gc.verdict_for(entry, set())
+    assert (verdict, rules) == (gc.INCOMPLETE, ["guarddog-cached"])
+    shown = gc.render("pkg==1.0.1", entry, verdict, rules)
+    assert "threat-network-exfiltration [high]" in shown
+    assert "pkg/net.py:12 sends data out" in shown
+    assert gc.verdict_for(entry, {"guarddog-cached"}) == (
+        gc.BLOCKED, ["threat-network-exfiltration"])
+
+
 @pytest.mark.parametrize("exit", FAILURES)
 def test_a_nonzero_exit_with_a_readable_report_is_still_a_failure(guarddog, exit):
     guarddog.answer("pkg", "1.0", clean_report("pkg"), exit=exit)
@@ -399,18 +507,43 @@ def test_a_lock_spelling_pypi_does_not_use_is_retried_canonically(guarddog):
     assert stored[gc.REPORT_PROVENANCE_KEY]["scanned_version"] == "13.0.3"
 
 
-@pytest.mark.parametrize("retry", [
-    None,                                              # PyPI does not have it either
-    {"report": clean_report("cuda-toolkit"), "exit": 1},
-    {"raw": "Traceback: boom\n"},
+@pytest.mark.parametrize("retry, beside", [
+    (None, {}),                                        # PyPI does not have it either
+    ({"report": clean_report("cuda-toolkit"), "exit": 1},
+     {"guarddog-cached": "retried as 13.0.3: guarddog exited 1"}),
+    ({"raw": "Traceback: boom\n"},
+     {"guarddog-cached": "retried as 13.0.3: exit 0, unparseable output: Traceback: boom"}),
 ])
-def test_a_failed_retry_keeps_the_first_error(guarddog, retry):
+def test_a_failed_retry_keeps_the_first_error(guarddog, retry, beside):
     if retry:
         guarddog.answer("cuda-toolkit", "13.0.3", **retry)
     entry = gc.scan_package("cuda-toolkit", "13.0.3.0", "2.9.0")
     assert guarddog.scans() == ["cuda-toolkit==13.0.3.0", "cuda-toolkit==13.0.3"]
-    assert entry["errors"] == {"fetch": "no release 13.0.3.0"}
+    assert entry["errors"] == {"fetch": "no release 13.0.3.0", **beside}
     assert "scanned_version" not in entry
+
+
+@pytest.mark.parametrize("first, second, message", [
+    ("boom", "boom", "boom"),
+    ("boom", "bang", "boom; retried as 1: bang"),
+])
+def test_two_attempts_that_fail_the_same_rule_are_both_explained(
+        guarddog, first, second, message):
+    """And a risk that both of them show is listed once."""
+    low, high = risk("low", rule="threat-a"), risk("high", rule="threat-b")
+    guarddog.answer("pkg", "1.0", clean_report("pkg", errors={"a": first}, risks=[low]))
+    guarddog.answer("pkg", "1", clean_report("pkg", errors={"a": second}, risks=[low, high]))
+    entry = gc.scan_package("pkg", "1.0", "2.9.0")
+    assert entry["errors"] == {"a": message}
+    assert [r["threat_rule"] for r in entry["risks"]] == ["threat-a", "threat-b"]
+
+
+def test_a_retry_that_finds_nothing_keeps_what_the_first_attempt_showed(guarddog):
+    guarddog.answer("pkg", "1.0", clean_report("pkg", errors={"a": "boom"}, risks=[risk("high")]))
+    entry = gc.scan_package("pkg", "1.0", "2.9.0")
+    assert guarddog.scans() == ["pkg==1.0", "pkg==1"]
+    assert entry["errors"] == {"a": "boom"}
+    assert [r["severity"] for r in entry["risks"]] == ["high"]
 
 
 def test_a_canonical_version_is_not_retried(guarddog):
@@ -652,6 +785,103 @@ def test_an_incomplete_scan_fails_and_is_not_cached(guarddog, requirements):
     assert gc.load_cache()["entries"] == {}
     assert run(path) == 1
     assert guarddog.scans() == ["gone==1.2.3", "gone==1.2.3"]
+
+
+@pytest.mark.parametrize("report", [
+    *(clean_report("odd", risks=bad) for bad in BAD_RISKS),
+    *(clean_report("odd", errors={"a": "boom"}, risks=bad) for bad in BAD_RISKS),
+    *(without("results", clean_report("odd", errors={"a": "boom"}, risks=bad))
+      for bad in BAD_RISKS),
+    {"issues": 0, "errors": {"a": "boom"}, "results": {}},
+])
+def test_a_refused_report_fails_the_sweep_and_is_not_kept(
+        guarddog, requirements, isolated_cache, capsys, report):
+    """A waiver for GuardDog's own error does not clear the refusal."""
+    guarddog.answer("odd", "1.0.1", report)
+    waive(isolated_cache, {"odd==1.0.1": ["a"]})
+    path = requirements("odd==1.0.1")
+    for _ in range(2):
+        assert run(path) == 1
+        assert "INCOMPLETE odd==1.0.1  (guarddog-cached)" in capsys.readouterr().out
+    assert guarddog.scans() == ["odd==1.0.1"] * 2
+    assert gc.load_cache()["entries"] == {}
+    assert not gc.reports_dir().exists()
+
+
+HIGH = clean_report("odd", risks=[risk("high")])
+
+
+@pytest.mark.parametrize("retry, failed, shown", [
+    *(({"report": clean_report("odd", risks=bad)}, {"guarddog-cached"}, False)
+      for bad in BAD_RISKS),
+    ({"report": without("risks", HIGH)}, {"guarddog-cached"}, False),
+    ({"report": without("errors", HIGH)}, {"guarddog-cached"}, False),
+    ({"report": without("results", HIGH)}, {"guarddog-cached"}, False),
+    ({"raw": "Traceback: boom\n"}, {"guarddog-cached"}, False),
+    ({"report": HIGH, "sleep": 5}, {"guarddog-cached"}, False),
+    ({"report": HIGH, "exit": 1}, {"guarddog-cached"}, True),
+    ({"report": clean_report("odd", risks=["threat-x", risk("high")])},
+     {"guarddog-cached"}, True),
+    ({"report": clean_report("odd", errors={"a": "boom"}, risks=[risk("high")])}, {"a"}, True),
+    ({"report": clean_report("odd", errors={"a": "boom"}, risks=["threat-x", risk("high")])},
+     {"a", "guarddog-cached"}, True),
+])
+def test_waiving_the_first_attempts_error_does_not_clear_a_failed_retry(
+        guarddog, requirements, isolated_cache, capsys, retry, failed, shown):
+    """Nor does waiving every error clear a high risk that the retry showed."""
+    guarddog.answer("odd", "1", **retry)
+    path = requirements("odd==1.0")
+    waive(isolated_cache, {"odd==1.0": ["fetch"]})
+    assert run(path, *(("--scan-timeout", "2") if "sleep" in retry else ())) == 1
+    out = capsys.readouterr().out
+    assert f"INCOMPLETE odd==1.0  ({', '.join(sorted(failed))})" in out
+    assert "retried as 1: " in out
+    assert ("threat-network-exfiltration [high]" in out) is shown
+    assert gc.load_cache()["entries"] == {}
+    assert not gc.reports_dir().exists()
+    if shown:
+        waive(isolated_cache, {"odd==1.0": ["fetch", *failed]})
+        assert run(path) == 1
+        assert "BLOCKED    odd==1.0  (threat-network-exfiltration)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad", BAD_RISKS)
+def test_a_refused_report_is_not_cleared_by_asking_again(guarddog, requirements, bad):
+    """PyPI had the release, so its other spelling has nothing to add."""
+    guarddog.answer("odd", "1.0", clean_report("odd", risks=bad))
+    guarddog.answer("odd", "1", clean_report("odd"))
+    assert run(requirements("odd==1.0")) == 1
+    assert guarddog.scans() == ["odd==1.0"]
+
+
+def test_an_empty_risk_blocks(guarddog, requirements, capsys):
+    """An object with nothing in it is a risk of no known severity."""
+    guarddog.answer("odd", "1.0", clean_report("odd", risks=[{}]))
+    assert run(requirements("odd==1.0")) == 1
+    assert "BLOCKED    odd==1.0  (unnamed-risk)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("entry", [None, *DAMAGED])
+def test_a_damaged_cached_entry_is_rescanned_and_replaced(guarddog, requirements, capsys, entry):
+    gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"a==1.0@2.9.0": entry}})
+    guarddog.answer("a", "1.0", clean_report("a", risks=[risk("low")]))
+    path = requirements("a==1.0")
+    # With no time to scan it, it is as unscanned as any other package.
+    assert run(path, "--time-budget", "0") == gc.EXIT_UNFINISHED
+    assert "[skipped] a==1.0" in capsys.readouterr().out
+    assert guarddog.scans() == []
+    assert run(path) == 0
+    assert "Summary: 0 cached, 1 scanned" in capsys.readouterr().out
+    assert gc.load_cache()["entries"]["a==1.0@2.9.0"]["risks"][0]["severity"] == "low"
+    assert run(path) == 0
+    assert guarddog.scans() == ["a==1.0"]
+
+
+def test_a_damaged_cached_entry_does_not_pass_when_its_rescan_fails(guarddog, requirements):
+    gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"gone==1.2.3@2.9.0": {"errors": {}}}})
+    path = requirements("gone==1.2.3")
+    assert [run(path), run(path)] == [1, 1]
+    assert guarddog.scans() == ["gone==1.2.3"] * 2
 
 
 def test_a_trailing_zero_is_retried_without_it(guarddog):
