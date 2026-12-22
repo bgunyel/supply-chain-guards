@@ -30,17 +30,18 @@ is part of one, or of anything else here that is shown: see `scrub`.
 
 Which local lines are the repository's own is read from `uv.lock`: the root
 package and the manifest's members, and only where they resolve inside the
-repository. A leading `-` or `-e` proves nothing. Without a lock no local line
+repository. A leading `-` or `-e` proves nothing. Only a line that is a path is
+looked up as one, and a `..` in it is left for the file system to apply: taken
+as text, it can turn a URL, or a path through a link, into `.`. Without a lock no local line
 can be told apart, so every one of them is reported.
 """
 from __future__ import annotations
 
-import os
 import re
 import tomllib
 from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from packaging.utils import canonicalize_name
@@ -70,6 +71,7 @@ _NAME = r"([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*"
 _REGISTRY_RE = re.compile(_NAME + r"==\s*([^\s;]+)\s*(?:;.*?)?(?:\s+--hash[= ]\S+)*")
 _REFERENCE_RE = re.compile(_NAME + r"@\s*(\S+)")
 _EDITABLE_RE = re.compile(r"(?:-e|--editable)(?:\s+|=)")
+_HASHES_RE = re.compile(r"(?:--hash[= ]\S+\s*)+")
 
 
 @dataclass(frozen=True)
@@ -124,12 +126,13 @@ def scrub(text: str, secrets: Iterable[str] = ()) -> str:
     control characters go too.
     """
     for secret in sorted(secrets, key=len, reverse=True):
-        text = text.replace(secret, "***")
+        # A `user@` goes as a whole, so that a URL it stood in still reads as one.
+        text = text.replace(secret, "" if secret.endswith("@") else "***")
     # The user information of a URL, then its query, then `user@host:path`.
     text = re.sub(r"(?<=://)[^/\s'\"]*@", "", text)
     text = re.sub(r"(://[^\s'\"?#]*)\?[^\s'\"#]*", r"\1", text)
     text = re.sub(r"[^\s'\"/@=:]+(?::[^\s'\"/@]*)?@(?=[A-Za-z0-9.\-\[\]]+[:/])", "", text)
-    return "".join(c if c.isprintable() else "?" for c in text)
+    return printable(text)
 
 
 def printable(text: str) -> str:
@@ -202,6 +205,7 @@ def _git_line(name: str, reference: str, line: str) -> Source:
     path, separator, commit = base[start:].rpartition("@")
     if not separator:
         path, commit = commit, ""
+    # Percent-encoded here, where `uv.lock` has it form-encoded: `+` is itself.
     subdirectory = ""
     for item in fragment.split("&"):
         key, _, value = item.partition("=")
@@ -291,7 +295,7 @@ class _Lock:
             kind = next((kind for kind in _LOCAL_KINDS if kind in source), None)
             if kind is None:
                 continue
-            path = os.path.normpath(source[kind])
+            path = str(PurePosixPath(source[kind]))
             resolved = (root / path).resolve()
             inside = resolved == root or root in resolved.parents
             if kind != "path" and inside and (path == "." or name in members):
@@ -333,23 +337,30 @@ def _read_lock(path: Path | None) -> _Lock | None:
 
 # --- the requirements file --------------------------------------------------------
 
-def _local_path(text: str) -> str:
-    """The normalised path a line or a `file:` URL names, or "" for none.
+def _is_path(text: str) -> bool:
+    """Whether a line is a path, as the export writes one."""
+    return text == "." or text.startswith(("./", "../", "/", "file:"))
 
-    Not `.` for nothing, as `normpath` has it: that is where the project is.
+
+def _local_path(text: str) -> str:
+    """The path a line or a `file:` URL names, or "" for none.
+
+    Only `.` parts and doubled slashes are taken out. `..` stays: after a link
+    it is not what it looks like, so only the file system can apply it.
     """
     if text.startswith("file:"):
         try:
             text = unquote(urlsplit(text).path)
         except ValueError:
             return ""
-    return os.path.normpath(text) if text else ""
+    # Not `.` for nothing: that is where the project is.
+    return str(PurePosixPath(text)) if text else ""
 
 
 def _classify(raw: str, lock: _Lock | None) -> Source | None:
     """What one line is. None for what is not an entry, and for own code."""
     line = raw.strip().removesuffix("\\").rstrip()
-    if not line or line.startswith(("#", "--hash")):
+    if not line or line.startswith("#") or _HASHES_RE.fullmatch(line):
         return None
 
     pin = _REGISTRY_RE.fullmatch(line.split("#", 1)[0].strip())
@@ -359,11 +370,13 @@ def _classify(raw: str, lock: _Lock | None) -> Source | None:
 
     body = _EDITABLE_RE.sub("", line, count=1) if _EDITABLE_RE.match(line) else line
     editable = body != line
-    # A path is written as it is, so `#` in one is not a comment: look for the
-    # path in the lock before taking any part of the line for one.
     uncommented = re.sub(r"(^|\s)#.*$", "", body).rstrip()
     unmarked = re.split(r"\s;\s", uncommented)[0].strip()
-    if lock is not None:
+    is_path = _is_path(body) or (editable and "://" not in body)
+    # A path is written as it is, so `#` in one is not a comment: look for the
+    # path in the lock before taking any part of the line for one. A line that
+    # names a URL is never looked up, whatever its text would normalise to.
+    if lock is not None and is_path:
         for candidate in (body, re.split(r"\s;\s", body)[0], unmarked):
             path = _local_path(candidate)
             if path in lock.own:
@@ -388,9 +401,7 @@ def _classify(raw: str, lock: _Lock | None) -> Source | None:
             if lock is not None and path in lock.local:
                 return _local(*lock.local[path], line)
 
-    local = (unmarked == "." or unmarked.startswith(("./", "../", "/", "file:"))
-             or (editable and "://" not in unmarked))
-    if local:
+    if is_path:
         return Source(UNKNOWN, scrub(line), line, problem=(
             UNIDENTIFIED, "not scanned: a local path that no uv.lock accounts for"))
     return Source(UNKNOWN, scrub(line), line, problem=(

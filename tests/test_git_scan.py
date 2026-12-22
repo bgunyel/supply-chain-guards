@@ -118,7 +118,8 @@ def test_another_commit_or_subdirectory_is_scanned_again(server, guarddog, requi
 def test_the_report_of_a_git_source_is_kept_and_reviewable(
         server, guarddog, requirements, capsys):
     commit = server.commit("pkg", FILES)
-    guarddog.answer_tree("pkg", commit, clean_report("pkg", risks=[risk("high")]))
+    # GuardDog calls a directory by its path, which is gone when this is read.
+    guarddog.answer_tree("pkg", commit, clean_report("/tmp/gone/tree", risks=[risk("high")]))
     run(requirements(line(server, commit)))
     report = gc.report_path(key(commit), None, "2.9.0")
     assert f"matched code: {report}" in capsys.readouterr().out
@@ -146,6 +147,37 @@ def test_a_waiver_is_for_one_commit_and_subdirectory(
     assert run(requirements(line(server, first))) == 0
     assert run(requirements(line(server, second))) == 1
     assert run(requirements(line(server, first, fragment="#subdirectory=a"))) == 1
+
+
+UNREAD = {
+    "URL archive": ("pysocks @ https://h/p.tar.gz", '{ url = "https://h/p.tar.gz" }',
+                    'sdist = { hash = "sha256:abc" }', "pysocks @ https://h/p.tar.gz#sha256=abc"),
+    "local archive": ("./dist/w.whl", '{ path = "dist/w.whl" }',
+                      'wheels = [{ hash = "sha256:abc" }]', "w @ path:dist/w.whl#sha256=abc"),
+    "outside": ("-e ../dep", '{ editable = "../dep" }', "", "dep @ path:../dep"),
+    "not a member": ("./dep", '{ directory = "dep" }', "", "dep @ path:dep"),
+}
+
+
+@pytest.mark.parametrize("case", UNREAD)
+def test_a_source_that_cannot_be_read_can_be_accepted_and_is_not_clean(
+        guarddog, requirements, isolated_cache, tmp_path, capsys, case):
+    written, source, more, identity = UNREAD[case]
+    lock = tmp_path / "uv.lock"
+    name = identity.split()[0]
+    lock.write_text(f'[[package]]\nname = "{name}"\nversion = "1.0"\nsource = {source}\n{more}\n')
+    path = requirements(written)
+    flags = ("--lock", str(lock))
+    assert run(path, *flags) == 1
+    assert f"INCOMPLETE {identity}  (source-unreadable)" in capsys.readouterr().out
+    waive(isolated_cache, {identity: ["guarddog-cached"]})
+    assert run(path, *flags) == 1
+    capsys.readouterr()
+    waive(isolated_cache, {identity: ["source-unreadable"]})
+    assert run(path, *flags) == 0
+    out = capsys.readouterr().out
+    assert f"ACCEPTED without being scanned — {identity}: source-unreadable: " in out
+    assert "clean 0 · advisory findings 0 · BLOCKED 0 · INCOMPLETE 0 · accepted unscanned 1" in out
 
 
 def test_a_very_long_key_still_has_a_report(isolated_cache):

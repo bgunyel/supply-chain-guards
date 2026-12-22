@@ -64,8 +64,9 @@ project gets the wrapper without copying a script into its own `scripts/`
 and without depending on a library whose upgrades the wrapper vets.
 
 Being shared is what makes the cache worth having and is also the source
-of everything careful about it: entries are keyed on all three of
-(name, version, guarddog_version); a save re-reads and merges under an
+of everything careful about it: entries are keyed on the identity of what was
+scanned and on the GuardDog version (for a PyPI release: name, version,
+guarddog_version); a save re-reads and merges under an
 exclusive lock; and the file is replaced by rename.
 
 **Only complete scans are cached.** A scan that reported `errors` is
@@ -790,7 +791,9 @@ def scan_git(source: sources.Source, guarddog_version: str | None = None,
     """Fetch one git source, scan its checkout, and return the facts.
 
     The same entry as `scan_package` returns, and like it never a judgement.
-    `timeout` covers the fetch and the scan together; a git call is limited by
+    `timeout` limits the fetch and the scan each. One deadline over both would
+    let a slow fetch leave the scan no time, and a scan that ran out of time
+    can be waived where a fetch cannot. A git call is limited by
     `gitsource.GIT_TIMEOUT_SECONDS` even when `timeout` is None.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
@@ -803,8 +806,7 @@ def scan_git(source: sources.Source, guarddog_version: str | None = None,
                 source.git, tree / f"{source.name}-{source.git.commit[:12]}", deadline)
         except gitsource.FetchError as exc:
             return {"issues": 0, "errors": {exc.rule: exc.message}, "risks": []}
-        left = None if deadline is None else round(max(deadline - time.monotonic(), 0.0), 1)
-        entry, report = _scan_once(str(tree), None, left)
+        entry, report = _scan_once(str(tree), None, timeout)
 
     if guarddog_version is not None and not entry["errors"] and report is not None:
         save_report(source.key, None, guarddog_version, {**report, "package": source.name},
@@ -934,7 +936,7 @@ def render(label: str, entry: dict, verdict: str, rules: list[str]) -> str:
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog=Path(argv[0]).name,
-        description="Scan every pinned package in a requirements file, reusing a "
+        description="Scan everything a requirements file names, reusing a "
                     "machine-wide cache of previous scans.",
     )
     parser.add_argument("requirements", help="a requirements file, as `uv export` writes one")
@@ -956,7 +958,9 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help=f"kill any single scan still running after SECONDS (default "
              f"{SCAN_TIMEOUT_SECONDS:g}). A killed scan is INCOMPLETE rather than a "
              f"pass, and is not cached, so the next run tries it again. 0 waits "
-             f"forever, which risks a sweep that never returns.",
+             f"forever, which risks a sweep that never returns. For a git source "
+             f"the fetch and the scan each get SECONDS, and no one git call gets "
+             f"more than {gitsource.GIT_TIMEOUT_SECONDS:g} whatever is given.",
     )
     return parser.parse_args(argv[1:])
 
@@ -1054,7 +1058,8 @@ def _sweep(argv: list[str]) -> int:
                     entry = scan_package(name, version, guarddog_version, scan_timeout)
                 # Only complete scans are cached. An incomplete one is a
                 # non-result; freezing it would be the very bug this
-                # wrapper exists to avoid.
+                # wrapper exists to avoid. Content a commit does not hold is
+                # the exception: that stays true of the commit.
                 if not set(entry["errors"]) - set(gitsource.CONTENT_NOT_SCANNED):
                     entries[key] = entry
                     save_cache(cache)

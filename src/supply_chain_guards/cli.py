@@ -148,8 +148,9 @@ def guarddog_sweep(budget: float | None, scan_timeout: float | None,
     a read-only command would edit the lock and then scan a resolution nobody
     chose, and `verify` would audit one lock and scan another.
 
-    With `changed_since`, only the packages that uv.lock did not already pin
-    at that ref are scanned: what a pull request adds. That is what makes the
+    With `changed_since`, only what uv.lock did not already pin at that ref is
+    scanned, and whatever cannot be told apart from it: what a pull request
+    adds. That is what makes the
     scan affordable in CI, which starts with no cache.
     """
     with tempfile.TemporaryDirectory(prefix="supply-chain-guards-") as workdir:
@@ -297,13 +298,14 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
                      "completed scans are cached, so running it again continues")
             sub.add_argument(
                 "--scan-timeout", type=float, metavar="SECONDS",
-                help="kill any one GuardDog scan after SECONDS (default "
-                     f"{guarddog_cached.SCAN_TIMEOUT_SECONDS:g}; 0 waits forever)")
+                help="kill any one GuardDog scan, or git fetch, after SECONDS (default "
+                     f"{guarddog_cached.SCAN_TIMEOUT_SECONDS:g}; 0 waits forever, though "
+                     "no one git call ever does)")
         if name == "scan":
             sub.add_argument(
                 "--changed-since", metavar="REF",
-                help="scan only the packages uv.lock did not pin at REF, such as a "
-                     "pull request's base branch; all of them if REF has no uv.lock")
+                help="scan only what uv.lock did not pin at REF, such as a "
+                     "pull request's base branch; all of it if REF has no uv.lock")
     return parser.parse_args(argv)
 
 

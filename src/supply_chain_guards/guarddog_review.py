@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The review ledger: which stored reports a human has already adjudicated.
 
-`guarddog-cached` keeps a full GuardDog report for every package version it
-has scanned. Most carry nothing to decide. A few carry a finding that has to
+`guarddog-cached` keeps a full GuardDog report for every package version and
+git commit it has scanned. Most carry nothing to decide. A few carry a finding that has to
 be read by a person and either waived or acted on, and that reading is the
 expensive part — it means opening the rule, finding the matched text, and
 judging whether the detection is a defect or a real behaviour.
@@ -25,8 +25,8 @@ What makes a review stale
 -------------------------
 A review is of a *report*, not of a package. The same code scanned by a
 newer GuardDog can produce findings nobody has seen, so entries are keyed on
-the full cache key — (name, version, guarddog_version) — exactly like the
-report they describe.
+the full cache key — what was scanned and the GuardDog version — exactly like
+the report they describe.
 
 Within one key, the ledger stores a digest of the findings that were
 actually adjudicated: for each risk, its rule, severity and location, plus

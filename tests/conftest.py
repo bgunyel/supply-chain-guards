@@ -86,7 +86,7 @@ leave(item.get("exit", 0))
 # working directory's uv.lock and the file that --lockfile names, then does what
 # the plan says for the first plan key that prefixes its arguments.
 FAKE_TOOL = LEAVE + """\
-import json, shutil
+import json, shutil, time
 tool = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
 lock = os.path.join(os.getcwd(), "uv.lock")
@@ -106,6 +106,7 @@ for prefix, action in plan.items():
             open(out, "w").write(action["write_output"])
         if "stdout" in action:
             sys.stdout.write(action["stdout"])
+        time.sleep(action.get("sleep", 0))
         leave(action.get("exit", 0))
 sys.exit(0)
 """

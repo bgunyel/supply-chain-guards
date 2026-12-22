@@ -47,7 +47,8 @@ In the root of a repository with a `uv.lock`:
 `scan`, `verify` and `upgrade-safe` take `--time-budget SECONDS`, which stops
 starting new GuardDog scans after that long and exits 75 (unfinished is not
 a pass: run it again, and the cache carries it on), and `--scan-timeout
-SECONDS` for one scan. `scan --changed-since REF` scans only what `uv.lock`
+SECONDS` for one scan (for a git source, the fetch and the scan each get that
+long). `scan --changed-since REF` scans only what `uv.lock`
 did not pin at `REF`.
 
 Exit codes: 0 passed; 1 the gate failed; 2 the command cannot run here; 75
@@ -250,9 +251,9 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-623 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+643 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
-network and no access to the real cache. A mutation check plants 330
+network and no access to the real cache. A mutation check plants 336
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch,
 and the gate itself runs on this repository's own lock.

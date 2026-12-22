@@ -149,6 +149,14 @@ def test_a_git_source_that_must_not_be_fetched_is_refused(parse, line):
     assert "git@" not in source.key
 
 
+def test_a_url_with_a_user_and_no_commit_is_refused_for_the_commit(parse):
+    """The '@' of `user@host` is not the one before a commit."""
+    [source] = parse("p @ git+ssh://deploy:hunter2@h/r")
+    assert source.key == "p @ git+ssh://h/r"
+    assert source.problem == ("git-source-refused",
+                              "not fetched: it is not locked to a full 40-character commit hash")
+
+
 # --- archives and paths ------------------------------------------------------------
 
 LOCKED = lock_text(
@@ -165,6 +173,8 @@ LOCKED = lock_text(
             f'sdist = {{ hash = "sha256:{HASH}" }}'),
     package("nohash", '{ url = "https://h/nohash.tar.gz" }'),
     package("nopath", '{ path = "dist/nopath.tar.gz" }'),
+    package("twohash", '{ url = "https://h/twohash.tar.gz" }',
+            'sdist = { hash = "sha256:1" }', 'wheels = [{ hash = "sha256:2" }]'),
     members=("mem", "proj", "spaced"),
 )
 
@@ -254,6 +264,52 @@ def test_a_line_that_names_no_path_is_not_taken_for_the_project(parse, line):
     assert [s.problem[0] for s in parse(line, lock=lock)] == ["source-unidentified"]
 
 
+def test_an_archive_with_two_hashes_has_no_exact_identity(parse):
+    assert seen(parse("twohash @ https://h/twohash.tar.gz", lock=LOCKED)) == [
+        ("twohash @ https://h/twohash.tar.gz", "source-unidentified")]
+
+
+def test_a_hash_in_a_members_path_is_not_a_comment(parse):
+    lock = lock_text(package("odd", '{ editable = "members/a #b" }'), members=("odd",))
+    assert parse("-e ./members/a #b", lock=lock) == []
+
+
+# --- a line is not the project because it ends up there -------------------------------
+
+#: A lock whose root is the project, with a directory that is not a member.
+ROOTED = lock_text(package("proj", '{ editable = "." }'),
+                   package("vend", '{ directory = "vendor/vend" }'))
+
+
+@pytest.mark.parametrize("line, found", [
+    # uv writes these as they are: `..` in a query or a fragment is part of a URL.
+    ("evil @ http://h/e-1.0-py3-none-any.whl?a=/../../..",
+     ("evil @ http://h/e-1.0-py3-none-any.whl", "source-unidentified")),
+    ("evil @ https://h/e.tar.gz?a=/../../../vendor/vend",
+     ("evil @ https://h/e.tar.gz", "source-unidentified")),
+    (f"evil @ git+https://h/r@{SHA}#subdirectory=x/../../..",
+     (f"evil @ git+https://h/r@{SHA}#subdirectory=x/../../..", None)),
+    ("junk not a requirement/..", ("junk not a requirement/..", "line-not-understood")),
+    ("evil>=1/..", ("evil>=1/..", "line-not-understood")),
+])
+def test_only_a_path_line_is_looked_up_as_a_path(parse, line, found):
+    assert seen(parse(line, lock=ROOTED)) == [found]
+
+
+@pytest.mark.parametrize("claim", [(), ("evil",)])
+def test_dot_dot_after_a_link_is_not_the_project(tmp_path, parse, claim):
+    """`link/..` is the parent of where the link leads, not of where it stands."""
+    (tmp_path / "link").symlink_to(tmp_path.parent)
+    lock = lock_text(package("proj", '{ editable = "." }'),
+                     package("evil", '{ directory = "link/.." }'), members=claim)
+    assert seen(parse("./link/..", lock=lock)) == [("evil @ path:link/..", "source-unreadable")]
+
+
+@pytest.mark.parametrize("line", ["--hash=sha256:abc evil==1.0", "--hashes /srv/x"])
+def test_only_a_hash_and_nothing_more_is_a_continuation(parse, line):
+    assert [s.problem[0] for s in parse(line)] == ["line-not-understood"]
+
+
 # --- anything else -------------------------------------------------------------
 
 @pytest.mark.parametrize("line", [
@@ -271,6 +327,7 @@ def test_a_line_that_is_not_understood_is_kept(parse, line):
     "git+https://tok3n:pw9@h/r?key=s3cr3t@" + SHA,
     "p @ git+ext::sh https://tok3n@h/r?key=s3cr3t",
     "nonsense tok3n@h:org/repo pw9 https://u:pw9@h/?s3cr3t",
+    "--index-url https://tok3n@host",
 ])
 def test_a_line_that_is_not_understood_is_named_without_its_secrets(parse, line):
     [source] = parse(line)

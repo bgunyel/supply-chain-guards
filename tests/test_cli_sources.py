@@ -5,6 +5,11 @@ result, both ways, and only the repository's own packages are quiet.
 """
 from __future__ import annotations
 
+import signal
+import subprocess
+import sys
+import time
+
 import pytest
 
 from conftest import clean_report, git_in, risk
@@ -206,3 +211,22 @@ def test_a_release_that_was_a_git_source_at_the_base_is_new(pull_request, guardd
     guarddog.answer("idna", "1.0", clean_report("idna"))
     assert pull_request(base, head, "idna==1.0") == 0
     assert guarddog.scans() == ["idna==1.0"]
+
+
+def test_a_termination_between_the_scans_restores_the_lock(repo, tools, guarddog):
+    """The sweep handles its own; outside it only the command's handler does."""
+    (repo / "uv.lock").write_text("old\n")
+    tools.on("uv", "lock --upgrade", write_lock="new\n")
+    tools.on("osv-scanner", "--lockfile", sleep=20)
+    proc = subprocess.Popen([sys.executable, "-m", "supply_chain_guards.cli", "upgrade-safe"],
+                            cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True)
+    for _ in range(200):
+        if tools.calls("osv-scanner"):
+            break
+        time.sleep(0.05)
+    proc.send_signal(signal.SIGTERM)
+    out = proc.communicate(timeout=15)[0]
+    assert proc.returncode == 143, out
+    assert (repo / "uv.lock").read_text() == "old\n"
+    assert not (repo / "uv.lock.preupgrade").exists()

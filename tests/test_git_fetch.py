@@ -179,7 +179,7 @@ def secret(tmp_path):
 
 
 @pytest.mark.parametrize("kind", [
-    "submodule", "lfs", "file-link", "directory-link", "absolute-link", "chain",
+    "submodule", "lfs", "file-link", "directory-link", "relative-link", "chain",
 ])
 def test_content_that_is_not_in_the_checkout_is_not_clean(
         server, guarddog, requirements, isolated_cache, secret, capsys, kind):
@@ -190,12 +190,11 @@ def test_content_that_is_not_in_the_checkout_is_not_clean(
         rule, named, files["data/big.bin"] = "git-lfs", "data/big.bin", POINTER
     else:
         rule = "git-outward-link"
-        outside = os.path.relpath(secret, server.work / "pkg")
         links = {
-            "file-link": {"leak.py": outside},
-            "directory-link": {"leak": os.path.dirname(outside)},
-            "absolute-link": {"leak.py": "/etc/hostname"},
-            "chain": {"first.py": "leak.py", "leak.py": outside},
+            "file-link": {"leak.py": str(secret)},
+            "directory-link": {"leak": str(secret.parent)},
+            "relative-link": {"leak.py": "../../../../../../../../etc/hostname"},
+            "chain": {"first.py": "leak.py", "leak.py": str(secret)},
         }[kind]
         named = "leak" if kind == "directory-link" else "leak.py"
     commit = server.commit("pkg", files, links=links, gitlinks=gitlinks)
@@ -293,8 +292,9 @@ def test_the_machines_own_ssh_command_is_kept(
     assert server.fetches()[0]["args"][:2] == ["-o", "BatchMode=yes"]
 
 
+@pytest.mark.parametrize("long_running", [False, True])
 def test_no_hook_and_no_lfs_filter_runs(
-        server, guarddog, requirements, tmp_path, monkeypatch, capsys):
+        server, guarddog, requirements, tmp_path, monkeypatch, capsys, long_running):
     commit = server.commit("pkg", {"big.bin": POINTER, ".gitattributes": "*.bin filter=lfs\n"})
     ran = tmp_path / "ran"
     hooks = tmp_path / "hooks"
@@ -302,10 +302,12 @@ def test_no_hook_and_no_lfs_filter_runs(
     for name in ("post-checkout", "reference-transaction"):
         (hooks / name).write_text(f"#!/bin/sh\ntouch {ran}\n")
         (hooks / name).chmod(0o755)
+    # git-lfs installs a long-running `process` filter beside `smudge`.
+    process = f'\tprocess = "touch {ran}"\n' if long_running else ""
     config = tmp_path / "gitconfig"
     config.write_text(f"[core]\n\thooksPath = {hooks}\n"
                       f'[filter "lfs"]\n\tsmudge = "touch {ran}; echo real content"\n'
-                      f"\trequired = true\n")
+                      f"{process}\trequired = true\n")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     guarddog.answer_tree("pkg", commit, clean_report("pkg"))
     assert run(requirements(line(server, commit))) == 1
@@ -352,6 +354,25 @@ def test_a_fetch_that_hangs_is_killed_with_what_it_started(
     assert "git-fetch-failed: no result after " in capsys.readouterr().out
     assert ended(server.fetches()[0]["pid"])
     assert list(workspace.iterdir()) == []
+
+
+def test_the_fetch_and_the_scan_are_each_given_the_scan_timeout(
+        server, guarddog, requirements, monkeypatch):
+    """The fetch never leaves the scan too little time to read anything: a scan
+    cut short like that could be waived, and a fetch that was slow cannot."""
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    server.answer(sleep=1)
+    limits = []
+    real = subprocess.run
+
+    def record(cmd, **kwargs):
+        if cmd[1:3] == ["pypi", "scan"]:
+            limits.append(kwargs["timeout"])
+        return real(cmd, **kwargs)
+    monkeypatch.setattr(gc.subprocess, "run", record)
+    assert run(requirements(line(server, commit)), "--scan-timeout", "30") == 0
+    assert limits == [30.0]
 
 
 def test_the_scan_timeout_covers_the_scan_of_a_checkout(
