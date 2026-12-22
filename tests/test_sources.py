@@ -15,6 +15,7 @@ from pathlib import PurePosixPath
 
 import pytest
 
+from conftest import within
 from supply_chain_guards import guarddog_cached as gc
 from supply_chain_guards import sources
 
@@ -469,3 +470,34 @@ def test_nothing_in_a_key_is_acted_on_by_a_terminal(parse, source, more):
 def test_what_was_never_judged_is_not_pinned(name, source, members):
     lock = lock_text(package(name, source), members=members)
     assert sources.baseline(tomllib.loads(lock)).keys == frozenset()
+
+
+# --- hostile lengths, and what scrubbing keeps -----------------------------------
+
+@pytest.mark.parametrize("line", [
+    pytest.param("a" + " " * 400_000 + "x", id="spaces-after-a-name"),
+    pytest.param("a[" * 200_000, id="brackets"),
+    pytest.param("a==1" + " " * 400_000 + "x", id="spaces-after-a-pin"),
+    pytest.param("a==1;" + " --hash=x" * 45_000 + " y", id="hashes-after-a-marker"),
+    # A marker may hold a newline, so a lock can write a line that starts so.
+    pytest.param("--hash=" * 60 + "x y", id="hashes-run-together"),
+    pytest.param("a" * 400_000, id="long-word"),
+    pytest.param("://" * 130_000, id="schemes"),
+    pytest.param("a:" * 200_000, id="colons"),
+    pytest.param("a @ git+https://h/" + "a" * 400_000, id="git-url"),
+])
+def test_no_line_costs_more_than_its_length(parse, line):
+    with within(10):
+        parse(line)
+
+
+@pytest.mark.parametrize("text, shown", [
+    ("--index-url=tok3n@host:80/s", "--index-url=host:80/s"),
+    ("--token=u:pw@host/s", "--token=host/s"),
+    ("u:pw=9@host:path", "host:path"),
+    ("see deploy@h/r and a@b@host/r", "see h/r and a@host/r"),
+    ("https://h/r?a=1#f?b=2 http://x://y?c=3", "https://h/r#f?b=2 http://x://y"),
+    ("https://h/go?u=http://x?t=4", "https://h/go"),
+])
+def test_scrubbing_keeps_what_is_not_secret(text, shown):
+    assert sources.scrub(text) == shown

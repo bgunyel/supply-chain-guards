@@ -122,7 +122,8 @@ changed; a *new* version or commit is never covered by an old waiver.
 A rule can also say that something was not scanned. Waiving one does not make
 it clean: it is named on every run as accepted without being scanned. Where
 there is no exact thing to accept, or fetching it is unsafe, or running again
-may fetch it, the rule cannot be waived at all (`NOT_WAIVABLE`).
+may read it (a failed fetch, a git scan that did not finish), the rule cannot
+be waived at all (`NOT_WAIVABLE`).
 """
 from __future__ import annotations
 
@@ -191,6 +192,7 @@ ACCEPTED = "accepted"
 #: Rules that did not run which no waiver clears.
 NOT_WAIVABLE = frozenset({
     sources.UNIDENTIFIED, sources.NOT_UNDERSTOOD, sources.REFUSED, gitsource.FETCH_FAILED,
+    gitsource.SCAN_INCOMPLETE,
 })
 
 #: Rules that say some code was not read at all.
@@ -792,9 +794,12 @@ def scan_git(source: sources.Source, guarddog_version: str | None = None,
 
     The same entry as `scan_package` returns, and like it never a judgement.
     `timeout` limits the fetch and the scan each. One deadline over both would
-    let a slow fetch leave the scan no time, and a scan that ran out of time
-    can be waived where a fetch cannot. A git call is limited by
+    let a slow fetch leave the scan no time. A git call is limited by
     `gitsource.GIT_TIMEOUT_SECONDS` even when `timeout` is None.
+
+    A scan that did not finish is `gitsource.SCAN_INCOMPLETE`, which no waiver
+    clears: nobody can say how much of the checkout it read. A single rule that
+    failed in a scan that did finish keeps its own name, as for a package.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
     with tempfile.TemporaryDirectory(prefix="guarddog-cached-git-") as work:
@@ -806,7 +811,17 @@ def scan_git(source: sources.Source, guarddog_version: str | None = None,
                 source.git, tree / f"{source.name}-{source.git.commit[:12]}", deadline)
         except gitsource.FetchError as exc:
             return {"issues": 0, "errors": {exc.rule: exc.message}, "risks": []}
+        except OSError as exc:  # no git here, or no room for what it writes
+            return {"issues": 0, "risks": [], "errors": {
+                gitsource.FETCH_FAILED: sources.printable(f"could not be fetched: {exc}")}}
         entry, report = _scan_once(str(tree), None, timeout)
+
+    unfinished = entry["errors"].pop("guarddog-cached", None)
+    # What GuardDog prints for a scan that failed has errors and no results.
+    if not unfinished and report is not None and not isinstance(report.get(RESULTS_KEY), dict):
+        unfinished = "GuardDog reported no results"
+    if unfinished:
+        entry["errors"][gitsource.SCAN_INCOMPLETE] = f"{unfinished}. Run it again"
 
     if guarddog_version is not None and not entry["errors"] and report is not None:
         save_report(source.key, None, guarddog_version, {**report, "package": source.name},

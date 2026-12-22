@@ -81,9 +81,11 @@ list; the decision is whether to use code nobody scanned.
 | `git-access-refused` | the repository could not be read at all. Check first whether the user should have access |
 | `git-submodule`, `git-lfs`, `git-outward-link` | which paths were not read. The rest of the checkout was scanned and its findings still count |
 
-`git-fetch-failed`, `git-source-refused`, `source-unidentified` and
-`line-not-understood` cannot be waived, whatever `accepted.json` says. Run
-again for the first; fix the dependency for the others. A
+`git-fetch-failed`, `git-scan-incomplete`, `git-source-refused`,
+`source-unidentified` and `line-not-understood` cannot be waived, whatever
+`accepted.json` says. Run again for the first two, with a longer
+`--scan-timeout` if the scan ran out of time; fix the dependency for the others.
+A
 `source-unidentified` that says the export cannot carry a path is mended by
 renaming the folder.
 

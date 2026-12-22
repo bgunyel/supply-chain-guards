@@ -73,11 +73,15 @@ GIT_SCHEMES = ("https", "ssh")
 #: A full SHA-1 commit hash: no branch, tag or abbreviation.
 COMMIT_RE = re.compile(r"[0-9a-fA-F]{40}")
 
-_NAME = r"([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*"
-_REGISTRY_RE = re.compile(_NAME + r"==\s*([^\s;]+)\s*(?:;.*?)?(?:\s+--hash[= ]\S+)*")
+# A line comes from a lock that a pull request can write, so no pattern here may
+# cost more than the line's length: two neighbours that could share the same
+# characters between them make it cost the square, or double with each repeat.
+_NAME = r"([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\]\s*)?"
+# Whatever follows a marker's `;` is the marker's.
+_REGISTRY_RE = re.compile(_NAME + r"==\s*([^\s;]+)(?:\s*;.*|(?:\s+--hash[= ]\S+)*)")
 _REFERENCE_RE = re.compile(_NAME + r"@\s*(\S+)")
 _EDITABLE_RE = re.compile(r"(?:-e|--editable)(?:\s+|=)")
-_HASHES_RE = re.compile(r"(?:--hash[= ]\S+\s*)+")
+_HASHES_RE = re.compile(r"--hash[= ]\S+(?:\s+--hash[= ]\S+)*")
 
 
 @dataclass(frozen=True)
@@ -135,10 +139,20 @@ def scrub(text: str, secrets: Iterable[str] = ()) -> str:
         # A `user@` goes as a whole, so that a URL it stood in still reads as one.
         text = text.replace(secret, "" if secret.endswith("@") else "***")
     # The user information of a URL, then its query, then `user@host:path`.
+    # A server's words can come here, at any length: each pattern stops where
+    # the next match of it could start.
     text = re.sub(r"(?<=://)[^/\s'\"]*@", "", text)
-    text = re.sub(r"(://[^\s'\"?#]*)\?[^\s'\"#]*", r"\1", text)
-    text = re.sub(r"[^\s'\"/@=:]+(?::[^\s'\"/@]*)?@(?=[A-Za-z0-9.\-\[\]]+[:/])", "", text)
+    text = re.sub(r"(://(?:(?!://)[^\s'\"?#])*)\?[^\s'\"#]*", r"\1", text)
+    text = re.sub(r"(?<![^\s'\"/@])([^\s'\"/@]+)@(?=[A-Za-z0-9.\-\[\]]+[:/])",
+                  _without_user, text)
     return printable(text)
+
+
+def _without_user(match: re.Match) -> str:
+    """What stays of `user:password@` before a host: a `key=` that led to it."""
+    led = match[1]
+    colon = led.find(":")
+    return led[:led.rfind("=", 0, colon if colon >= 0 else len(led)) + 1]
 
 
 def printable(text: str) -> str:

@@ -130,7 +130,9 @@ PyPI release: it can stay the same while a commit moves. These are the keys in
 No user name, password, token or query of a URL is part of a key, or is shown.
 A directory has no hash, so its waiver covers the path and not what is in it.
 
-**Which of these can be waived.** A waiver names the rule. Where it accepts
+**Which of these can be waived.** A waiver names the rule. A single GuardDog
+rule that failed in a scan of a checkout that did finish is waived by its name,
+as for a package. Where a waiver accepts
 that something is not scanned, every run still names it, and the summary counts
 it as `accepted unscanned`, not as clean.
 
@@ -140,6 +142,7 @@ it as `accepted unscanned`, not as clean.
 | `git-access-refused` | access refused, or the repository is private or does not exist | yes |
 | `git-submodule`, `git-lfs`, `git-outward-link` | content the checkout does not hold | yes |
 | `git-fetch-failed` | timeout, network, a commit the server does not have, anything else | no: run it again |
+| `git-scan-incomplete` | GuardDog ran out of time on the checkout, or failed | no: run it again, with a longer `--scan-timeout` if need be |
 | `git-source-refused` | not https or ssh, or not a full commit hash | no |
 | `source-unidentified` | no hash in `uv.lock`, no lock to say what a path is, or a path the export cannot carry | no |
 | `line-not-understood` | not a line the gate understands | no |
@@ -258,9 +261,9 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-730 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+759 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
-network and no access to the real cache. A mutation check plants 372
+network and no access to the real cache. A mutation check plants 386
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch,
 and the gate itself runs on this repository's own lock.

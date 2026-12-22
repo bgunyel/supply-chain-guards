@@ -814,9 +814,9 @@ MUTANTS += [
     ("userinfo-not-scrubbed", "sources.py",
      r'''    text = re.sub(r"(?<=://)[^/\s'\"]*@", "", text)''', "    pass"),
     ("query-not-scrubbed", "sources.py",
-     r'''    text = re.sub(r"(://[^\s'\"?#]*)\?[^\s'\"#]*", r"\1", text)''', "    pass"),
+     r'''    text = re.sub(r"(://(?:(?!://)[^\s'\"?#])*)\?[^\s'\"#]*", r"\1", text)''', "    pass"),
     ("scp-user-not-scrubbed", "sources.py",
-     r'''    text = re.sub(r"[^\s'\"/@=:]+(?::[^\s'\"/@]*)?@(?=[A-Za-z0-9.\-\[\]]+[:/])", "", text)''', "    pass"),
+     "                  _without_user, text)", r'                  r"\g<0>", text)'),
     ("secrets-not-replaced", "sources.py",
      '        text = text.replace(secret, "" if secret.endswith("@") else "***")', "        pass"),
     ("password-not-a-secret", "sources.py",
@@ -1046,7 +1046,7 @@ MUTANTS += [
     ("forbidden-not-a-refusal", "gitsource.py",
      '    r"The requested URL returned error: 403",\n', ""),
     ("a-servers-empty-line-reported", "gitsource.py",
-     r'if not re.fullmatch(r"\s*(remote:)?[\s=*#-]*", line)]', "if line.strip()]"),
+     r'if not re.fullmatch(r"(?:\s*remote:)?[\s=*#-]*", line)]', "if line.strip()]"),
 
     # --- the rest of the fetch ---
     ("links-written-as-files", "gitsource.py", '    "core.symlinks=true",\n', ""),
@@ -1074,4 +1074,43 @@ MUTANTS += [
      "return self.kind == DIRECTORY and self.exact", "return self.kind == DIRECTORY"),
     ("control-character-url-fetched", "sources.py",
      "elif not url.isprintable():", "elif False:"),
+]
+
+MUTANTS += [
+    # --- what newer git says ---
+    ("newer-gits-refusal-unknown", "gitsource.py",
+     '    r"unable to get password from user",\n', ""),
+
+    # --- a scan that did not finish, and a git that cannot be run ---
+    ("unfinished-git-scan-waivable-as-guarddogs", "guarddog_cached.py",
+     'unfinished = entry["errors"].pop("guarddog-cached", None)', "unfinished = None"),
+    ("unfinished-git-scan-can-be-waived", "guarddog_cached.py",
+     "    gitsource.SCAN_INCOMPLETE,\n", ""),
+    ("a-scan-with-no-results-finished", "guarddog_cached.py",
+     "    if not unfinished and report is not None and not isinstance(report.get(RESULTS_KEY), dict):",
+     "    if False:"),
+    ("no-git-ends-the-sweep", "guarddog_cached.py",
+     "except OSError as exc:  # no git here", "except FileExistsError as exc:  # no git here"),
+
+    # --- no pattern costs more than the text's length ---
+    ("name-pattern-squares", "sources.py",
+     r'\s*(?:\[[^\]]*\]\s*)?"', r'\s*(?:\[[^\]]*\])?\s*"'),
+    ("pin-tail-squares", "sources.py",
+     r'(?:\s*;.*|(?:\s+--hash[= ]\S+)*)")', r'\s*(?:;.*?)?(?:\s+--hash[= ]\S+)*")'),
+    ("hash-lines-cost-doubles", "sources.py",
+     r'r"--hash[= ]\S+(?:\s+--hash[= ]\S+)*"', r'r"(?:--hash[= ]\S+\s*)+"'),
+    ("query-pattern-squares", "sources.py",
+     r'''(?:(?!://)[^\s'\"?#])*''', r'''[^\s'\"?#]*'''),
+    ("user-pattern-squares", "sources.py",
+     r'''(?<![^\s'\"/@])''', ""),
+    ("server-frame-pattern-squares", "gitsource.py",
+     r"(?:\s*remote:)?", r"\s*(remote:)?"),
+    ("repository-pattern-squares", "gitsource.py", "repository '[^']*' not found",
+     "repository '.*' not found"),
+
+    # --- what scrubbing keeps and takes ---
+    ("a-key-before-a-user-scrubbed-too", "sources.py",
+     'return led[:led.rfind("=", 0, colon if colon >= 0 else len(led)) + 1]', 'return ""'),
+    ("a-password-with-an-equals-kept", "sources.py",
+     "colon if colon >= 0 else len(led)) + 1]", "len(led)) + 1]"),
 ]

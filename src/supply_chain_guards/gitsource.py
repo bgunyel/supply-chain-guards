@@ -45,6 +45,8 @@ ACCESS_REFUSED = "git-access-refused"
 SUBMODULE = "git-submodule"
 LFS = "git-lfs"
 OUTWARD_LINK = "git-outward-link"
+# The checkout was not read to the end, so it cannot be waived either.
+SCAN_INCOMPLETE = "git-scan-incomplete"
 
 #: Facts about what a commit holds. They stay true, so a scan whose only errors
 #: are these is cached like any other.
@@ -55,9 +57,11 @@ CONTENT_NOT_SCANNED = (SUBMODULE, LFS, OUTWARD_LINK)
 #: listed here is taken to be a failure that running again may mend.
 ACCESS_REFUSED_MESSAGES = tuple(re.compile(message) for message in (
     r"could not read (Username|Password) for",
+    # What newer git says instead, `credential.interactive` being false.
+    r"unable to get password from user",
     r"Authentication failed for",
     r"Permission denied \((publickey|password|keyboard-interactive)",
-    r"repository '.*' not found",
+    r"repository '[^']*' not found",
     r"ERROR: Repository not found",
     r"you don't have permission to view it",
     r"The requested URL returned error: 403",
@@ -187,7 +191,7 @@ def _last_said(stderr: str, secrets: tuple[str, ...] = ()) -> str:
     """The line of git's output that names what went wrong."""
     # A server frames what it says in empty and ruled `remote:` lines.
     lines = [line.strip() for line in stderr.splitlines()
-             if not re.fullmatch(r"\s*(remote:)?[\s=*#-]*", line)]
+             if not re.fullmatch(r"(?:\s*remote:)?[\s=*#-]*", line)]
     named = [line for line in lines if line.startswith(("fatal:", "error:", "ERROR:"))]
     chosen = (named or lines or ["(no output)"])[0]
     # Git ends an ssh failure the same way whatever ssh said before it.

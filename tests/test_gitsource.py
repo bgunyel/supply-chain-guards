@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import clean_report, git_in, risk
+from conftest import clean_report, git_in, risk, within
 from supply_chain_guards import gitsource
 from supply_chain_guards import guarddog_cached as gc
 
@@ -75,10 +75,12 @@ def refusal(text: str) -> dict:
 
 # --- the verdict table ----------------------------------------------------------
 
-#: What the server says, and the rule it becomes. The first three are measured.
-#: The rest are git's, GitHub's and GitLab's words as remembered.
+#: What the server says, and the rule it becomes. The first four are measured,
+#: the second with git 2.56. The rest are git's, GitHub's and GitLab's words as
+#: remembered.
 REFUSALS = [
     "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+    "fatal: unable to get password from user",
     "git@example.test: Permission denied (publickey).",
     "fatal: repository 'https://codeberg.org/a/b.git/' not found",
     "fatal: Authentication failed for 'https://example.test/a.git/'",
@@ -360,8 +362,7 @@ def test_a_fetch_that_hangs_is_killed_with_what_it_started(
 
 def test_the_fetch_and_the_scan_are_each_given_the_scan_timeout(
         server, guarddog, requirements, monkeypatch):
-    """The fetch never leaves the scan too little time to read anything: a scan
-    cut short like that could be waived, and a fetch that was slow cannot."""
+    """The fetch never leaves the scan too little time to read anything."""
     commit = server.commit("pkg", {"a.py": "a\n"})
     guarddog.answer_tree("pkg", commit, clean_report("pkg"))
     server.answer(sleep=1)
@@ -384,7 +385,7 @@ def test_the_scan_timeout_covers_the_scan_of_a_checkout(
     started = time.monotonic()
     assert run(requirements(line(server, commit)), "--scan-timeout", "2") == 1
     assert time.monotonic() - started < 6
-    assert "guarddog-cached: no result after " in capsys.readouterr().out
+    assert "git-scan-incomplete: no result after " in capsys.readouterr().out
     assert gc.load_cache()["entries"] == {}
 
 
@@ -639,7 +640,7 @@ def test_every_variable_that_names_a_repository_is_taken_out():
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
-def test_a_signal_set_to_be_ignored_stays_ignored(server, requirements, signum):
+def test_a_signal_set_to_be_ignored_stays_ignored(server, guarddog, requirements, signum):
     """As `nohup` sets SIGHUP."""
     server.answer(sleep=1)
     proc = subprocess.Popen(
@@ -672,3 +673,78 @@ def test_a_url_holding_a_control_character_is_refused(requirements, guarddog, ca
     assert run(requirements(f"pkg @ git+https://h/r\x1b[2K@{SHA}")) == 1
     out = capsys.readouterr().out
     assert "(git-source-refused)" in out and "\x1b" not in out
+
+
+# --- a scan that did not finish -------------------------------------------------
+
+FAILED_SCAN = json.dumps({"package": "x", "issues": 0, "errors": {"download-package": "x"}})
+
+#: What GuardDog does, and what the gate then says.
+UNFINISHED = {
+    "out of time": ({"sleep": 8}, "no result after 2s"),
+    "crashed": ({"raw": "boom", "exit": 1}, "unparseable output"),
+    "exited non-zero": ({"report": clean_report("pkg"), "exit": 2}, "guarddog exited 2"),
+    "no results": ({"raw": FAILED_SCAN}, "GuardDog reported no results"),
+    "risks unreadable": ({"report": clean_report("pkg", risks="?")}, "'risks'"),
+}
+
+
+@pytest.mark.parametrize("case", UNFINISHED)
+def test_a_git_scan_that_did_not_finish_cannot_be_waived(
+        server, guarddog, requirements, isolated_cache, capsys, case):
+    """Nobody can say how much of the checkout it read."""
+    does, said = UNFINISHED[case]
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    guarddog.answer_tree("pkg", commit, **does)
+    waive(isolated_cache, key(commit), "guarddog-cached", "git-scan-incomplete",
+          "download-package")
+    path = requirements(line(server, commit))
+    assert run(path, "--scan-timeout", "2") == 1
+    out = capsys.readouterr().out
+    assert "git-scan-incomplete: " in out and said in out and "cannot be waived" in out
+    assert "clean 0 " in out and gc.load_cache()["entries"] == {}
+
+
+def test_a_rule_that_failed_in_a_finished_scan_is_waived_by_its_name(
+        server, guarddog, requirements, isolated_cache):
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    guarddog.answer_tree("pkg", commit, clean_report(
+        "pkg", errors={"threat-x": "failed to run rule: boom"}))
+    path = requirements(line(server, commit))
+    assert run(path) == 1
+    waive(isolated_cache, key(commit), "threat-x")
+    assert run(path) == 0
+
+
+# --- no git ----------------------------------------------------------------------
+
+def test_with_no_git_the_source_is_not_read_and_the_rest_still_is(
+        guarddog, requirements, monkeypatch, capsys):
+    monkeypatch.setenv("PATH", str(guarddog.bin))
+    guarddog.answer("idna", "1.0", clean_report("idna"))
+    assert run(requirements(f"pkg @ git+ssh://example.test/pkg.git@{SHA}", "idna==1.0")) == 1
+    out = capsys.readouterr().out
+    assert "git-fetch-failed: could not be fetched: " in out and "'git'" in out
+    assert guarddog.scans() == ["idna==1.0"]
+
+
+# --- a tool nobody faked ----------------------------------------------------------
+
+def test_a_tool_no_test_faked_is_noticed(unfaked):
+    assert subprocess.run(["guarddog", "--version"]).returncode == 97
+    assert unfaked.read_text() == "guarddog\n"
+    unfaked.unlink()
+
+
+# --- what a server says, at any length -----------------------------------------------
+
+@pytest.mark.parametrize("said", [
+    pytest.param(" " * 400_000 + "x", id="spaces"),
+    pytest.param("repository '" * 90_000, id="quoted"),
+    pytest.param("remote: ERROR: Repository not found " + "a" * 400_000, id="long-word"),
+    pytest.param("fatal: " + "://" * 130_000, id="schemes"),
+    pytest.param("fatal: " + "a:" * 200_000, id="colons"),
+])
+def test_what_a_server_says_costs_no_more_than_its_length(said):
+    with within(10):
+        gitsource._fetch_error(said, ())

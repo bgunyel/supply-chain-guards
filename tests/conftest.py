@@ -2,7 +2,9 @@
 
 Nothing here touches the network or the real machine-wide cache. Every test
 gets its own XDG_CACHE_HOME and reads no git configuration of the machine's,
-and `guarddog`, `osv-scanner` and `uv` are replaced on PATH by small scripts
+a test that runs a `guarddog`, `osv-scanner`, `uv` or `ssh` it did not fake
+fails, whether or not the machine has one, and the first three are replaced on
+PATH by small scripts
 that do what a test's plan tells them to and log every call, so a test can
 assert what was run as well as what came out. `git` is the real one: a git
 server is a directory of bare repositories behind a fake `ssh`.
@@ -11,12 +13,16 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+
+from supply_chain_guards import gitsource
 
 #: Exits that all mean "failed": what a tool returns for a finding, for a wrong
 #: call or an error of its own, and -9, which is `subprocess`'s way of saying
@@ -117,6 +123,48 @@ def _script(path: Path, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
 
+#: What a test may only meet as a fake: a machine may have its own, or none.
+GUARDED = ("guarddog", "osv-scanner", "uv", "ssh")
+
+
+@pytest.fixture(scope="session")
+def guard_bin(tmp_path_factory):
+    """Stand-ins that say they were run."""
+    root = tmp_path_factory.mktemp("guard")
+    for name in GUARDED:
+        path = root / name
+        path.write_text(f'#!/bin/sh\necho {name} >> "$UNFAKED_LOG"\nexit 97\n')
+        path.chmod(0o755)
+    return root
+
+
+@pytest.fixture(autouse=True)
+def unfaked(guard_bin, tmp_path, monkeypatch):
+    """Put the stand-ins ahead of the machine's tools, and fail if one was run.
+
+    Autouse, so it comes before the fixtures that put their fakes ahead of it.
+    """
+    log = tmp_path / "unfaked.log"
+    monkeypatch.setenv("UNFAKED_LOG", str(log))
+    monkeypatch.setenv("PATH", f"{guard_bin}{os.pathsep}{os.environ['PATH']}")
+    yield log
+    assert not log.exists(), f"ran the real thing, not a fake: {log.read_text()}"
+
+
+@contextmanager
+def within(seconds: int):
+    """Fail if the block is still running after `seconds`, rather than wait."""
+    def late(*_):
+        raise AssertionError(f"still running after {seconds}s")
+    previous = signal.signal(signal.SIGALRM, late)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 @pytest.fixture(autouse=True)
 def isolated_cache(tmp_path, monkeypatch):
     """Every test gets its own machine-wide cache directory."""
@@ -204,11 +252,18 @@ os.execvp(command, [command, os.path.join(plan["repositories"], path.lstrip("/")
 
 
 @pytest.fixture(autouse=True)
-def isolated_git(monkeypatch):
-    """No test reads the machine's git configuration, keys or helpers."""
+def isolated_git(tmp_path, monkeypatch):
+    """No test reads the machine's git configuration, keys or helpers.
+
+    Nor, run from inside a git hook, writes to the repository it is run for.
+    """
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    for variable in ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_DIR", "GIT_WORK_TREE"):
+    # git reads ignore and attributes files that no configuration names.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setenv("GIT_ATTR_NOSYSTEM", "1")
+    for variable in (*gitsource._REPOSITORY_VARIABLES, "GIT_CONFIG_PARAMETERS",
+                     "GIT_CONFIG_COUNT", "GIT_SSH", "GIT_SSH_COMMAND"):
         monkeypatch.delenv(variable, raising=False)
 
 
