@@ -355,10 +355,15 @@ def save_cache(cache: dict) -> None:
     `cache` in place so that a long run picks up what other projects
     finish while it is still going. In place, not by rebinding: the
     caller holds a reference to `cache["entries"]`.
+
+    A damaged entry is the exception. This run only loaded it, so it gives
+    way to a good one that another project has saved since.
     """
     with _cache_lock():
         for key, entry in load_cache()["entries"].items():
             cache["entries"].setdefault(key, entry)
+            if entry_problem(cache["entries"][key]) and not entry_problem(entry):
+                cache["entries"][key] = entry
         _write_json_atomically(cache_path(), cache)
 
 

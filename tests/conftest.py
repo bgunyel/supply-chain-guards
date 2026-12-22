@@ -21,6 +21,9 @@ import pytest
 #: that it was killed (by the kernel, when memory runs out).
 FAILURES = (1, 2, 127, -9)
 
+#: What a report's `risks` can hold that is not a risk.
+NOT_RISKS = ("threat-x", None, ["x"], 1)
+
 # Shared by both fakes: a negative exit is a death by that signal, as it is in
 # `subprocess`.
 LEAVE = """\

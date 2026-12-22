@@ -56,8 +56,8 @@ MUTANTS = [
      "                if True:\n                    entries[key] = entry"),
     ("no-merge-on-save", "guarddog_cached.py",
      '        for key, entry in load_cache()["entries"].items():\n'
-     '            cache["entries"].setdefault(key, entry)',
-     "        pass"),
+     '            cache["entries"].setdefault(key, entry)\n',
+     '        for key, entry in cache["entries"].items():\n'),
     ("schema-not-checked", "guarddog_cached.py",
      '    if not isinstance(data, dict) or data.get("schema") != CACHE_SCHEMA:\n'
      "        return _empty_cache()",
@@ -534,6 +534,11 @@ MUTANTS += [
     ("damaged-entry-not-replaced", "guarddog_cached.py",
      "                    entries[key] = entry\n",
      "                    entries.setdefault(key, entry)\n"),
+    ("damaged-entry-overwrites-a-good-one", "guarddog_cached.py",
+     '            if entry_problem(cache["entries"][key]) and', "            if False and"),
+    ("good-entry-gives-way-to-a-damaged-one", "guarddog_cached.py",
+     '            if entry_problem(cache["entries"][key]) and not entry_problem(entry):',
+     "            if True:"),
     ("damaged-entry-scanned-past-the-budget", "guarddog_cached.py",
      "            if entry is None and budget is not None",
      "            if key not in entries and budget is not None"),

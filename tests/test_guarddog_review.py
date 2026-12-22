@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from conftest import clean_report, risk
+from conftest import NOT_RISKS, clean_report, risk
 from supply_chain_guards import guarddog_cached as gc
 from supply_chain_guards import guarddog_review as gr
 
@@ -130,10 +130,10 @@ def test_unreadable_reports_are_returned_not_skipped(isolated_cache):
 @pytest.mark.parametrize("bad, reason", [
     *((bad, "'risks' is missing or not a list") for bad in (None, {}, "threat-x")),
     *((bad, "'risks' holds something that is not an object")
-      for bad in (["threat-x"], [None], [["x"]], [1], [risk("low"), "threat-x"])),
+      for bad in (*([item] for item in NOT_RISKS), [risk("low"), "threat-x"])),
 ])
 def test_a_report_whose_risks_cannot_be_judged_is_unreadable(bad, reason):
-    """It can come from outside the wrapper, which would not have stored it."""
+    """It can come from outside the wrapper, or from a version that stored it."""
     path = store("odd", "1.0", clean_report("odd", risks=bad))
     store("p", "1.0", finding_report("p", risk("high")))
     reports, unreadable = gr.stored_reports()

@@ -16,7 +16,7 @@ from itertools import count
 
 import pytest
 
-from conftest import FAILURES, clean_report, risk
+from conftest import FAILURES, NOT_RISKS, clean_report, risk
 from supply_chain_guards import guarddog_cached as gc
 
 
@@ -97,9 +97,6 @@ def test_low_and_medium_risks_are_advisory():
 def test_no_errors_and_no_risks_is_clean():
     assert gc.verdict_for({"errors": {}, "risks": []}, set()) == (gc.CLEAN, [])
 
-
-#: What `risks` can hold that is not a risk.
-NOT_RISKS = ("threat-x", None, ["x"], 1)
 
 #: Entries the wrapper never writes, so a damaged or hand-edited cache.
 DAMAGED = [
@@ -227,6 +224,16 @@ def test_on_conflict_this_run_wins(isolated_cache):
     gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"k": {"v": "old"}}})
     gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"k": {"v": "new"}}})
     assert gc.load_cache()["entries"]["k"] == {"v": "new"}
+
+
+def test_a_damaged_entry_does_not_overwrite_another_projects_good_one():
+    """Not even for a package this run never looks at."""
+    key, good = "x==1.0@2.9.0", {"errors": {}, "risks": []}
+    gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {key: {"errors": {}}}})
+    this_run = gc.load_cache()
+    gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {key: good}})
+    gc.save_cache(this_run)
+    assert gc.load_cache()["entries"] == {key: good}
 
 
 def test_the_cache_is_replaced_whole_and_leaves_no_temp_file(isolated_cache):

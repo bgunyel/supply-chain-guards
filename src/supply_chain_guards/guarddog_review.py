@@ -202,7 +202,8 @@ def stored_reports() -> tuple[list[Report], list[tuple[Path, str]]]:
             continue
         problem = risks_problem(report)
         if problem:
-            # The wrapper stores no such report, but one can be imported.
+            # The wrapper no longer stores such a report, but an earlier
+            # version could, and one can be imported.
             unreadable.append((path, problem))
             continue
         readable.append(Report(path, str(key), report))
