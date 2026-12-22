@@ -32,14 +32,18 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
 from mutants import MUTANTS  # noqa: E402
 
-# The last line is how the parent knows that every import returned: a module
-# that ends the process while it is imported can still exit 0.
-IMPORT_EVERY_MODULE = """\
+# It says itself how the imports went. The exit code cannot: a module that ends
+# the process while it is imported can still exit 0. Nor can stderr, where a
+# traceback may be coloured, or end in a note or in another line of the message.
+IMPORT_EVERY_MODULE = r"""
 import importlib, pkgutil
-import supply_chain_guards as package
-for module in pkgutil.walk_packages(package.__path__, package.__name__ + "."):
-    importlib.import_module(module.name)
-print("every module imported")
+try:
+    import supply_chain_guards as package
+    for module in pkgutil.walk_packages(package.__path__, package.__name__ + "."):
+        importlib.import_module(module.name)
+    print("\nevery module imported")
+except BaseException as error:
+    print("\nimport failed:", *f"{type(error).__name__}: {error}".split())
 """
 
 REPORT = "report.xml"
@@ -77,9 +81,12 @@ def a_test_failed(src: Path) -> bool:
 def import_problem(src: Path) -> str | None:
     """Why the package cannot be imported from `src`, or None when it can."""
     proc = python(src, "-c", IMPORT_EVERY_MODULE)
-    if "every module imported" in proc.stdout.splitlines():
-        return None
-    return (proc.stderr.strip().splitlines() or [f"the import exited {proc.returncode}"])[-1]
+    for line in proc.stdout.splitlines():
+        if line == "every module imported":
+            return None
+        if line.startswith("import failed: "):
+            return line.removeprefix("import failed: ")
+    return f"the import exited {proc.returncode}"
 
 
 def unmodified_problem() -> str | None:

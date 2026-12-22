@@ -187,7 +187,7 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-466 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+472 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 with no network and no access to the real cache. A mutation check plants 202
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch,

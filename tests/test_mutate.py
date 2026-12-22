@@ -89,7 +89,9 @@ def test_a_test_that_already_fails_catches_nothing(mutate):
 @pytest.mark.parametrize("new, why", [
     ("a +", "SyntaxError"),
     ("a + b\n\nraise RuntimeError('planted')", "RuntimeError: planted"),
-    ("a + b\n\nraise SystemExit(0)", "exited 0"),    # an import that ends as a success does
+    # These two end the import as a success does.
+    ("a + b\n\nraise SystemExit(0)", "SystemExit: 0"),
+    ("a + b\n\n__import__('os')._exit(0)", "the import exited 0"),
 ])
 @pytest.mark.parametrize("filename", ["calc.py", "untested.py"])
 def test_a_row_that_breaks_an_import_is_broken_not_caught(mutate, filename, new, why):
@@ -100,6 +102,20 @@ def test_a_row_that_breaks_an_import_is_broken_not_caught(mutate, filename, new,
     [line] = [line for line in out.splitlines() if "breaks-it" in line]
     assert "BROKEN" in line and why in line
     assert "1 of 2 mutants caught" in out
+
+
+@pytest.mark.parametrize("variable", [None, "FORCE_COLOR", "PYTHON_COLORS", "PYTHONVERBOSE"])
+def test_a_broken_row_shows_its_whole_error_and_nothing_else(mutate, monkeypatch, variable):
+    # Each variable changes what Python writes to stderr, and so do the note and
+    # the second line of the message.
+    if variable:
+        monkeypatch.setenv(variable, "1")
+    code, out = mutate(CAUGHT, ("breaks-it", "calc.py", "a + b", (
+        "a + b\n\nerror = RuntimeError('planted\\n  on two lines')\n"
+        "error.add_note('a note')\nraise error")))
+    assert code == 1
+    assert ("breaks-it: BROKEN (the package cannot be imported: "
+            "RuntimeError: planted on two lines)") in out.splitlines()
 
 
 # --- a pytest that fails without a failing test ------------------------------
@@ -157,8 +173,9 @@ def test_a_row_that_is_not_caught_fails_the_check(mutate, row, line):
 
 def test_the_working_tree_is_not_modified(mutate):
     def contents():
-        return {path: path.read_bytes() for path in (mutate.root / "src").rglob("*")
-                if path.is_file()}
+        # Without the rows, which `mutate` writes, and Python's cache of them.
+        return {path: path.read_bytes() for path in mutate.root.rglob("*")
+                if path.is_file() and path.stem.split(".")[0] != "mutants"}
 
     before = contents()
     mutate(CAUGHT, ("breaks-it", "calc.py", "a + b", "a +"))
