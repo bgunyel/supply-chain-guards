@@ -1,0 +1,182 @@
+"""The mutation check: what counts as caught, and what must never count.
+
+The rule under test: a mutant is caught only when the tests ran on it and some
+failed. Each test runs the real script in a small repository of its own, with
+one module, one test file and the rows the test plants.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import venv
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "mutate.py"
+
+CAUGHT = ("wrong-sum", "calc.py", "a + b", "a - b")
+
+
+@pytest.fixture
+def mutate(tmp_path, monkeypatch):
+    """Run the script on `rows`; `addopts` reaches every pytest it starts."""
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    root = tmp_path / "repo"
+    package = root / "src" / "supply_chain_guards"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (package / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    (root / "scripts").mkdir()
+    shutil.copy(SCRIPT, root / "scripts")
+    (root / "tests").mkdir()
+    (root / "tests" / "test_calc.py").write_text(
+        "from supply_chain_guards.calc import add\n\n"
+        "def test_add():\n    assert add(2, 3) == 5\n")
+
+    def run(*rows, addopts: str = "", python: str | Path = sys.executable):
+        (root / "tests" / "mutants.py").write_text(f"MUTANTS = {list(rows)!r}\n")
+        proc = subprocess.run(
+            [python, "scripts/mutate.py"], cwd=root,
+            env=dict(os.environ, PYTEST_ADDOPTS=addopts), capture_output=True, text=True,
+        )
+        return proc.returncode, proc.stdout + proc.stderr
+
+    run.root = root
+    return run
+
+
+def assert_refused(code: int, out: str) -> None:
+    assert code == 1
+    assert "does not pass on the unmodified code" in out
+    assert "caught" not in out
+
+
+# --- the unmodified code comes first ----------------------------------------
+
+# The ids are given because pytest would build them from the values, and -k
+# selects by id: `-k matches_nothing_at_all` would then find this very test.
+@pytest.mark.parametrize("addopts, why", [
+    pytest.param("--no-such-option", "exited 4", id="usage-error"),
+    pytest.param("-k matches_nothing_at_all", "exited 5", id="no-tests-run"),
+])
+def test_a_pytest_that_cannot_run_the_tests_catches_nothing(mutate, addopts, why):
+    code, out = mutate(CAUGHT, addopts=addopts)
+    assert_refused(code, out)
+    assert why in out
+
+
+def test_a_python_without_pytest_catches_nothing(mutate, tmp_path):
+    # It exits 1, as a failing test does.
+    venv.create(tmp_path / "bare")
+    code, out = mutate(CAUGHT, python=tmp_path / "bare" / "bin" / "python")
+    assert_refused(code, out)
+    assert "No module named pytest" in out
+
+
+def test_a_test_that_already_fails_catches_nothing(mutate):
+    tests = mutate.root / "tests" / "test_calc.py"
+    tests.write_text(tests.read_text() + "\ndef test_broken():\n    assert add(1, 1) == 3\n")
+    code, out = mutate(CAUGHT)
+    assert_refused(code, out)
+    assert "test_broken" in out
+
+
+# --- a row that breaks the package ------------------------------------------
+
+@pytest.mark.parametrize("new, why", [
+    ("a +", "SyntaxError"),
+    ("a + b\n\nraise RuntimeError('planted')", "RuntimeError: planted"),
+    # These two end the import as a success does.
+    ("a + b\n\nraise SystemExit(0)", "SystemExit: 0"),
+    ("a + b\n\n__import__('os')._exit(0)", "the import exited 0"),
+])
+@pytest.mark.parametrize("filename", ["calc.py", "untested.py"])
+def test_a_row_that_breaks_an_import_is_broken_not_caught(mutate, filename, new, why):
+    package = mutate.root / "src" / "supply_chain_guards"
+    shutil.copy(package / "calc.py", package / "untested.py")
+    code, out = mutate(CAUGHT, ("breaks-it", filename, "a + b", new))
+    assert code == 1
+    [line] = [line for line in out.splitlines() if "breaks-it" in line]
+    assert "BROKEN" in line and why in line
+    assert "1 of 2 mutants caught" in out
+
+
+@pytest.mark.parametrize("variable", [None, "FORCE_COLOR", "PYTHON_COLORS", "PYTHONVERBOSE"])
+def test_a_broken_row_shows_its_whole_error_and_nothing_else(mutate, monkeypatch, variable):
+    # Each variable changes what Python writes to stderr, and so do the note and
+    # the second line of the message.
+    if variable:
+        monkeypatch.setenv(variable, "1")
+    code, out = mutate(CAUGHT, ("breaks-it", "calc.py", "a + b", (
+        "a + b\n\nerror = RuntimeError('planted\\n  on two lines')\n"
+        "error.add_note('a note')\nraise error")))
+    assert code == 1
+    assert ("breaks-it: BROKEN (the package cannot be imported: "
+            "RuntimeError: planted on two lines)") in out.splitlines()
+
+
+# --- a pytest that fails without a failing test ------------------------------
+
+@pytest.mark.parametrize("old, new, why", [
+    ("return a + b", "__import__('os')._exit(3)", "exited 3"),
+    ("return a + b", "__import__('os').kill(__import__('os').getpid(), 9)", "exited -9"),
+    # These exit 1, as a failing test does.
+    ("return a + b", "__import__('os')._exit(1)", "exited 1, and no test failed"),
+    ("return a + b", "__import__('pytest').exit('planted', returncode=1)",
+     "exited 1, and no test failed"),
+    # The package imports, but the test file does not find what it imports from it.
+    ("def add", "def plus", "exited 1, and no test failed"),
+])
+def test_a_pytest_that_ends_without_a_failed_test_is_not_a_catch(mutate, old, new, why):
+    # With another test file after the one that cannot be collected, pytest -x
+    # exits 1 rather than 2, and still no test has run.
+    (mutate.root / "tests" / "test_other.py").write_text("def test_other():\n    pass\n")
+    code, out = mutate(CAUGHT, ("ends-pytest", "calc.py", old, new))
+    assert code == 1
+    assert f"ends-pytest: PYTEST FAILED ({why})" in out.splitlines()
+    assert "1 of 2 mutants caught" in out
+
+
+def test_a_defect_that_fails_a_fixture_is_caught(mutate):
+    # pytest calls it an error and not a failure, but a test did run into it.
+    (mutate.root / "tests" / "test_calc.py").write_text(
+        "import pytest\nfrom supply_chain_guards.calc import add\n\n"
+        "@pytest.fixture\ndef five():\n    assert add(2, 3) == 5\n\n"
+        "def test_add(five):\n    pass\n")
+    code, out = mutate(CAUGHT)
+    assert code == 0
+    assert "1 of 1 mutants caught" in out
+
+
+# --- the outcomes that were there before ------------------------------------
+
+def test_every_row_caught_is_the_only_pass(mutate):
+    code, out = mutate(CAUGHT, ("wrong-product", "calc.py", "a + b", "a * b"))
+    assert code == 0
+    assert "2 of 2 mutants caught" in out
+
+
+@pytest.mark.parametrize("row, line", [
+    (("no-change", "calc.py", "a + b", "a + b"), "MISSED   no-change"),
+    (("absent", "calc.py", "a / b", "a - b"), "absent: NOT FOUND (0 matches in calc.py)"),
+    (("twice", "calc.py", "a", "c"), "twice: NOT FOUND (3 matches in calc.py)"),
+])
+def test_a_row_that_is_not_caught_fails_the_check(mutate, row, line):
+    code, out = mutate(CAUGHT, row)
+    assert code == 1
+    assert line in out.splitlines()
+    assert "1 of 2 mutants caught" in out
+
+
+def test_the_working_tree_is_not_modified(mutate):
+    def contents():
+        # Without the rows, which `mutate` writes, and Python's cache of them.
+        return {path: path.read_bytes() for path in mutate.root.rglob("*")
+                if path.is_file() and path.stem.split(".")[0] != "mutants"}
+
+    before = contents()
+    mutate(CAUGHT, ("breaks-it", "calc.py", "a + b", "a +"))
+    assert contents() == before
