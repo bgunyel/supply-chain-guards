@@ -500,6 +500,24 @@ def risks_problem(holder: dict) -> str | None:
     return None
 
 
+def _download_failed(report: dict) -> bool:
+    """Whether this is GuardDog's report of a release it could not fetch.
+
+    It holds what went wrong and neither of the keys a scan fills in.
+    """
+    return RESULTS_KEY not in report and RISKS_KEY not in report
+
+
+def _refused_risks(report: dict) -> str | None:
+    """Why a report is refused for its `risks`, if it is.
+
+    A failed download is the one report allowed to lack them.
+    """
+    if _download_failed(report):
+        return None
+    return risks_problem(report)
+
+
 def entry_problem(entry: object) -> str | None:
     """Why a cache entry cannot be judged, or None for one that can.
 
@@ -615,16 +633,14 @@ def _scan_once(name: str, version: str,
 
     # The verdict rests on `risks`, so a report whose `risks` cannot be judged
     # is unreadable rather than reassuring — the gate must not be able to pass
-    # a package by failing to find the field it judges on. The one report
-    # allowed to lack it is the failed scan above, which has errors and
-    # neither key.
+    # a package by failing to find the field it judges on.
     #
     # The refusal goes beside GuardDog's own errors, not in their place: they
     # say what else went wrong, and a waiver for one of them must not clear
     # this. The risks that can be read are kept, so that a waiver for the
     # refusal does not clear a finding along with it.
-    problem = risks_problem(report)
-    if problem and (RISKS_KEY in report or RESULTS_KEY in report):
+    problem = _refused_risks(report)
+    if problem:
         errors.setdefault("guarddog-cached", _refusal(problem))
     risks = report.get(RISKS_KEY)
     if not isinstance(risks, list):
@@ -656,6 +672,24 @@ def _scan_once(name: str, version: str,
     }, report
 
 
+def _with_failed_retry(first: dict, retried: dict, alternative: str) -> dict:
+    """The first attempt's entry, with what a retry that also failed adds to it.
+
+    Not for a retry that could not fetch the release either: that says nothing
+    new. Any other failure does. Dropped, it would leave only the first
+    attempt's error, and a waiver for that one would pass a package whose
+    retry was refused, was killed or showed a high risk.
+    """
+    errors = dict(first["errors"])
+    for rule, message in retried["errors"].items():
+        if rule not in errors:
+            errors[rule] = f"retried as {alternative}: {message}"
+        elif errors[rule] != message:
+            errors[rule] = f"{errors[rule]}; retried as {alternative}: {message}"
+    risks = first["risks"] + [risk for risk in retried["risks"] if risk not in first["risks"]]
+    return {**first, "errors": errors, "risks": risks}
+
+
 def scan_package(name: str, version: str, guarddog_version: str | None = None,
                  timeout: float | None = SCAN_TIMEOUT_SECONDS) -> dict:
     """Scan one package and return the facts, never a judgement.
@@ -683,8 +717,11 @@ def scan_package(name: str, version: str, guarddog_version: str | None = None,
     # no such release, and keeps the error it already had. The retry is
     # accepted only when it completes, so "not checked" still never becomes
     # a pass.
+    #
+    # A report refused for its `risks` is not asked for again: PyPI had the
+    # release, and a second answer must not clear what the first one showed.
     scanned_version = None
-    if entry["errors"]:
+    if entry["errors"] and not _refused_risks(report or {}):
         alternative = _pypi_release_key(version)
         if alternative is not None:
             retried, retried_report = _scan_once(name, alternative, timeout)
@@ -693,6 +730,8 @@ def scan_package(name: str, version: str, guarddog_version: str | None = None,
                 scanned_version = alternative
                 print(f"  · PyPI has this release as {alternative}; scanned that",
                       flush=True)
+            elif retried_report is None or not _download_failed(retried_report):
+                entry = _with_failed_retry(entry, retried, alternative)
 
     if scanned_version is not None:
         # The lock's spelling stays the identity — cache key, report filename
