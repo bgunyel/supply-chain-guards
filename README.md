@@ -6,9 +6,9 @@ uv. Before a dependency upgrade is adopted, every package in the candidate
 read by [GuardDog](https://github.com/DataDog/guarddog)'s static analysis;
 the upgrade is kept only if both pass, and `uv.lock` is restored otherwise.
 
-GuardDog results are cached machine-wide, keyed on the package, its version
-and the GuardDog version, so a package scanned for one repository is not
-scanned again for the next.
+GuardDog results are cached machine-wide, keyed on what was scanned (a
+package version, or a git commit) and the GuardDog version, so what was scanned
+for one repository is not scanned again for the next.
 
 It comes in three parts:
 
@@ -47,8 +47,8 @@ In the root of a repository with a `uv.lock`:
 `scan`, `verify` and `upgrade-safe` take `--time-budget SECONDS`, which stops
 starting new GuardDog scans after that long and exits 75 (unfinished is not
 a pass: run it again, and the cache carries it on), and `--scan-timeout
-SECONDS` for one scan. `scan --changed-since REF` scans only the packages
-`uv.lock` did not pin at `REF`.
+SECONDS` for one scan. `scan --changed-since REF` scans only what `uv.lock`
+did not pin at `REF`.
 
 Exit codes: 0 passed; 1 the gate failed; 2 the command cannot run here; 75
 unfinished; 130 interrupted; 143 terminated. Every ending of `upgrade-safe`
@@ -76,9 +76,72 @@ to scan the package. So the verdict is read from its report:
 
 A blocking finding is decided by a person, with `guarddog-review` and the
 `waiver-review` skill. A waiver goes in `~/.cache/guarddog-cached/accepted.json`,
-for one package version. GuardDog's full report for every completed scan is
+for one package version or one git commit. GuardDog's full report for every completed scan is
 kept in `~/.cache/guarddog-cached/reports/`, because the cache stores where a
 rule fired, not what it matched.
+
+## Dependencies that are not from PyPI
+
+Every line `uv export` writes is accounted for. Only the project itself and its
+workspace members, as `uv.lock` names them and where they lie inside the
+repository, are left out without a word.
+
+| In `uv.lock` | What happens |
+|---|---|
+| registry | scanned as the PyPI release |
+| git | fetched at the locked commit, and the whole checkout scanned |
+| URL archive, local archive | INCOMPLETE: not scanned |
+| path outside the repository, or a directory that is not a member | INCOMPLETE: not scanned |
+| a line that is none of these | INCOMPLETE: named |
+
+**A git source** is fetched over https or ssh only, at exactly the locked
+commit: no branch or tag is resolved. Nothing in it is built, installed or
+imported, nothing can prompt, and GuardDog runs on it inside its sandbox. Your
+git and ssh configuration serves the fetch as it serves uv, except that hooks
+and LFS are off. PyPI's metadata rules (`typosquatting`, `metadata_mismatch`
+and others) need a PyPI release, so they do not run, and every run says so: a
+git scan is not a full scan.
+
+A submodule, a Git LFS pointer and a symbolic link that leads out of the
+checkout are content that is not there to read. Each makes the source
+INCOMPLETE, and the rest of the checkout is still scanned and judged. Links
+that lead out are removed before the scan.
+
+**Identity and waivers.** A version is not an identity for anything but a
+PyPI release: it can stay the same while a commit moves. These are the keys in
+`accepted.json`, the cache and `--changed-since`:
+
+| Source | Key |
+|---|---|
+| registry | `name==version` |
+| git | `name @ git+https://host/path@<commit>`, plus `#subdirectory=<dir>` |
+| URL archive | `name @ https://host/path/file#sha256=<hash from uv.lock>` |
+| local archive | `name @ path:<path as in uv.lock>#sha256=<hash from uv.lock>` |
+| local directory | `name @ path:<path as in uv.lock>` |
+
+No user name, password, token or query of a URL is part of a key, or is shown.
+A directory has no hash, so its waiver covers the path and not what is in it.
+
+**Which of these can be waived.** A waiver names the rule. Where it accepts
+that something is not scanned, every run still names it, and the summary counts
+it as `accepted unscanned`, not as clean.
+
+| Rule | Cause | Waivable |
+|---|---|---|
+| `source-unreadable` | an archive, or a path that is not the repository's own | yes |
+| `git-access-refused` | access refused, or the repository is private or does not exist | yes |
+| `git-submodule`, `git-lfs`, `git-outward-link` | content the checkout does not hold | yes |
+| `git-fetch-failed` | timeout, network, a commit the server does not have, anything else | no: run it again |
+| `git-source-refused` | not https or ssh, or not a full commit hash | no |
+| `source-unidentified` | no hash in `uv.lock`, or no lock to say what a path is | no |
+| `line-not-understood` | not a line the gate understands | no |
+
+`guarddog-cached` on a requirements file takes `--lock uv.lock`. Without it,
+it cannot tell the project's own lines from any other path, and reports every
+local line.
+
+The CI workflow holds no credential for your repositories, so a private git
+dependency is `git-access-refused` there.
 
 ## Check it in CI
 
@@ -89,7 +152,7 @@ jobs:
 ```
 
 OSV reads the whole lock on every run. GuardDog reads, on a pull request,
-only the packages it adds or moves (CI starts with no cache, and a scan can
+only what it adds or moves (CI starts with no cache, and a scan can
 take minutes per package), and on other events the whole lock. The check is
 named `supply-chain`. A waiver written on a laptop does not reach CI, so a
 finding waived there still fails the check.
@@ -187,13 +250,14 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-486 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
-with no network and no access to the real cache. A mutation check plants 233
+623 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+and the real `git` fetching from repositories on the same machine, with no
+network and no access to the real cache. A mutation check plants 330
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch,
 and the gate itself runs on this repository's own lock.
 
 ## Requirements
 
-Linux (macOS has not been tested), Python 3.13 or later, uv, GuardDog and
-osv-scanner.
+Linux (macOS has not been tested), Python 3.13 or later, uv, git, GuardDog and
+osv-scanner. The tests also need `openssl`.
