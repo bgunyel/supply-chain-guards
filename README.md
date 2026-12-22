@@ -251,7 +251,7 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-643 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+644 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
 network and no access to the real cache. A mutation check plants 336
 known defects in the code, one at a time, and requires the tests to catch

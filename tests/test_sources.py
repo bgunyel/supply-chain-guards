@@ -296,6 +296,13 @@ def test_only_a_path_line_is_looked_up_as_a_path(parse, line, found):
     assert seen(parse(line, lock=ROOTED)) == [found]
 
 
+def test_a_member_whose_path_reads_like_a_url_line_does_not_quiet_one(parse):
+    lock = lock_text(package("odd", '{ editable = "evil @ https:/h/e.tar.gz" }'),
+                     members=("odd",))
+    assert seen(parse("evil @ https://h/e.tar.gz", lock=lock)) == [
+        ("evil @ https://h/e.tar.gz", "source-unidentified")]
+
+
 @pytest.mark.parametrize("claim", [(), ("evil",)])
 def test_dot_dot_after_a_link_is_not_the_project(tmp_path, parse, claim):
     """`link/..` is the parent of where the link leads, not of where it stands."""
