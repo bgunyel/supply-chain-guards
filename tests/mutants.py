@@ -688,3 +688,30 @@ MUTANTS += [
     ("unreadable-reason-not-shown", "guarddog_review.py",
      'print(f"    {path.name}: {why}")', 'print(f"    {path.name}")'),
 ]
+
+MUTANTS += [
+    # --- every kind of failing, skipped or unreadable thing, not only one kind ---
+    ("incomplete-package-not-pointed-at-its-report", "guarddog_cached.py",
+     "            if report.exists():",
+     "            if report.exists() and verdict == BLOCKED:"),
+    ("cached-package-not-pointed-at-its-report", "guarddog_cached.py",
+     "            if report.exists():",
+     "            if report.exists() and not cached:"),
+    ("blocked-package-pointed-at-a-missing-report", "guarddog_cached.py",
+     "            if report.exists():",
+     "            if report.exists() or verdict == BLOCKED:"),
+    ("heading-only-over-the-first-of-each-verdict", "guarddog_cached.py",
+     "            if detail:\n",
+     "            if detail and not any(v == verdict for _, v, _, _ in problems):\n"),
+    ("skipped-names-taken-from-every-pin", "guarddog_cached.py",
+     "for label in skipped[:10]:", 'for label in [f"{n}=={v}" for n, v in pairs][:10]:'),
+    ("unreadable-reports-not-listed-with-all", "guarddog_review.py",
+     "    if unreadable:\n", "    if unreadable and not args.all:\n"),
+    ("matched-text-shown-for-the-first-finding-only", "guarddog_review.py",
+     'if finding["matched"] else "")', 'if finding["matched"] and not lines else "")'),
+    ("matched-text-of-an-unlocated-finding-not-shown", "guarddog_review.py",
+     'if finding["matched"] else "")', 'if finding["matched"] and where else "")'),
+    ("report-with-only-low-findings-not-listed", "guarddog_review.py",
+     "for report in sorted(shown, ",
+     'for report in sorted([r for r in shown if any(f["severity"] != "low" for f in r.subject)], '),
+]
