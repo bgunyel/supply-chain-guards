@@ -56,9 +56,11 @@ def assert_refused(code: int, out: str) -> None:
 
 # --- the unmodified code comes first ----------------------------------------
 
+# The ids are given because pytest would build them from the values, and -k
+# selects by id: `-k matches_nothing_at_all` would then find this very test.
 @pytest.mark.parametrize("addopts, why", [
-    ("--no-such-option", "--no-such-option"),     # a usage error: pytest exits 4
-    ("-k matches_nothing_at_all", "exited 5"),    # no tests run: pytest exits 5
+    pytest.param("--no-such-option", "exited 4", id="usage-error"),
+    pytest.param("-k matches_nothing_at_all", "exited 5", id="no-tests-run"),
 ])
 def test_a_pytest_that_cannot_run_the_tests_catches_nothing(mutate, addopts, why):
     code, out = mutate(CAUGHT, addopts=addopts)
