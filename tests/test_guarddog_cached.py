@@ -12,8 +12,6 @@ import json
 import os
 import subprocess
 import sys
-import threading
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from itertools import count
 from pathlib import Path
@@ -322,30 +320,33 @@ def test_a_file_is_replaced_from_its_own_directory(monkeypatch):
     gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"k": {}}})
     assert gc.load_cache()["entries"] == {"k": {}}
     # A report that cannot be stored is only warned about, so look for the file.
-    assert gc.save_report("p", "1.0", "2.9.0", clean_report("p"), "2026-12-22T09:00:00+00:00").exists()
+    stored = gc.save_report("p", "1.0", "2.9.0", clean_report("p"), "2026-12-22T09:00:00+00:00")
+    assert stored.exists()
 
 
 def test_a_save_waits_for_another_project_to_let_go_of_the_lock(isolated_cache, monkeypatch):
+    """Nothing here depends on timing, and nothing can be left waiting.
+
+    The lock is held here, as another project would hold it, and is let go only
+    once the save has asked for it in a way that waits. A save that will not
+    wait is refused, and raises.
+    """
     isolated_cache.mkdir(parents=True)
-    asked = threading.Event()
     real_flock = fcntl.flock
-
-    def flock(handle, operation):
-        asked.set()
-        return real_flock(handle, operation)
-
-    with open(isolated_cache / "cache.json.lock", "w") as theirs, ThreadPoolExecutor(1) as pool:
+    waited = []
+    with open(isolated_cache / "cache.json.lock", "w") as theirs:
         real_flock(theirs, fcntl.LOCK_EX)
+
+        def flock(handle, operation):
+            if operation != fcntl.LOCK_UN and not operation & fcntl.LOCK_NB:
+                with pytest.raises(BlockingIOError):  # it really is held
+                    real_flock(handle, operation | fcntl.LOCK_NB)
+                real_flock(theirs, fcntl.LOCK_UN)
+                waited.append(True)
+            return real_flock(handle, operation)
         monkeypatch.setattr(gc.fcntl, "flock", flock)
-        saving = pool.submit(gc.save_cache, {"schema": gc.CACHE_SCHEMA, "entries": {"k": {}}})
-        try:
-            assert asked.wait(5)
-            # Still waiting: it has neither finished nor raised.
-            with pytest.raises(TimeoutError):
-                saving.result(timeout=0.5)
-        finally:
-            real_flock(theirs, fcntl.LOCK_UN)
-        saving.result(timeout=5)
+        gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"k": {}}})
+    assert waited == [True]
     assert gc.load_cache()["entries"] == {"k": {}}
 
 
@@ -465,15 +466,15 @@ def test_output_the_wrapper_cannot_read_is_a_failed_scan(guarddog, raw, fragment
     assert not gc.reports_dir().exists()
 
 
-@pytest.mark.parametrize("raw, stderr, said", [
-    ("no report\n", "Traceback (most recent call last):\nOSError: disk full\n", "OSError: disk full"),
-    ("Traceback (most recent call last):\nOSError: disk full\n", "", "OSError: disk full"),
-])
-def test_output_that_is_not_json_keeps_the_last_thing_guarddog_said(guarddog, raw, stderr, said):
+TRACEBACK = "Traceback (most recent call last):\nOSError: disk full\n"
+
+
+@pytest.mark.parametrize("raw, stderr", [("no report\n", TRACEBACK), (TRACEBACK, "")])
+def test_output_that_is_not_json_keeps_the_last_thing_guarddog_said(guarddog, raw, stderr):
     """The end of a traceback names the error. stderr has it, when there is any."""
     guarddog.answer("pkg", "1.0.1", raw=raw, stderr=stderr, exit=1)
     entry = gc.scan_package("pkg", "1.0.1", "2.9.0")
-    assert entry["errors"] == {"guarddog-cached": f"exit 1, unparseable output: {said}"}
+    assert entry["errors"] == {"guarddog-cached": "exit 1, unparseable output: OSError: disk full"}
 
 
 #: Every shape of `risks` that is there and cannot be judged.
@@ -748,11 +749,12 @@ def test_each_failing_package_has_a_heading_that_says_how_it_failed(
 
 
 #: The first ten of twelve skipped packages, as the end of a sweep names them.
-TEN_NAMED = [f"  p{n}==1.0" for n in ("00", "01", "02", "03", "04", "05", "06", "07", "08", "09")]
+TEN_NAMED = [f"  p{n:02}==1.0" for n in range(10)]
 
 
 @pytest.mark.parametrize("skipped, named", [
-    (2, TEN_NAMED[:2]), (10, TEN_NAMED), (12, [*TEN_NAMED, "  … and 2 more"])])
+    (2, TEN_NAMED[:2]), (10, TEN_NAMED),
+    (11, [*TEN_NAMED, "  … and 1 more"]), (12, [*TEN_NAMED, "  … and 2 more"])])
 def test_the_packages_never_scanned_are_named(guarddog, requirements, capsys, skipped, named):
     """Ten by name, and how many are left over."""
     path = requirements(*(f"p{n:02}==1.0" for n in range(skipped)))

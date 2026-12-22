@@ -680,3 +680,11 @@ MUTANTS += [
     ("cache-lock-does-not-wait", "guarddog_cached.py",
      "fcntl.flock(handle, fcntl.LOCK_EX)", "fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)"),
 ]
+
+MUTANTS += [
+    # --- a line, or the reason on it, not there at all ---
+    ("incomplete-heading-not-shown", "guarddog_cached.py",
+     'lines.append(f"  ⚠ INCOMPLETE — {label} was not fully checked:")', "pass"),
+    ("unreadable-reason-not-shown", "guarddog_review.py",
+     'print(f"    {path.name}: {why}")', 'print(f"    {path.name}")'),
+]
