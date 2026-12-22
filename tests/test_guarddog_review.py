@@ -213,6 +213,51 @@ def test_listing_reports_counts_and_unreadable_files(isolated_cache, capsys):
     assert "p==1.0@2.9.0  ← fails the gate" in out
 
 
+@pytest.mark.parametrize("flags", [(), ("--all",)])
+def test_every_unreadable_file_is_listed_with_its_own_reason(isolated_cache, capsys, flags):
+    reports_dir = isolated_cache / "reports"
+    reports_dir.mkdir(parents=True)
+    (reports_dir / "a.json").write_text("[]")
+    (reports_dir / "b.json").write_text(json.dumps(clean_report("b")))
+    (reports_dir / "c.json").write_text(json.dumps(
+        clean_report("c", risks=None, **{gc.REPORT_PROVENANCE_KEY: {"cache_key": "c"}})))
+    (reports_dir / "d.json").write_text("{")
+    assert gr.main(["guarddog-review", *flags]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    at = lines.index("⚠ 4 report(s) could not be read:")
+    assert lines[at + 1:at + 4] == [
+        "    a.json: not a JSON object",
+        f"    b.json: no {gc.REPORT_PROVENANCE_KEY}.cache_key",
+        "    c.json: 'risks' is missing or not a list"]
+    assert lines[at + 4].startswith("    d.json: Expecting property name")
+
+
+@pytest.mark.parametrize("flags", [(), ("--all",)])
+def test_every_report_is_listed_with_everything_it_matched(capsys, flags):
+    """Those that fail the gate and those that do not, down to one with only low
+    findings. Each finding, located or not, and each text it matched."""
+    matched = {
+        "threat-network-exfiltration": [
+            {"match": "post("}, {"match": "send("}, {"match": "put("}],
+        "z-rule": [{"match": "eval("}],
+        "m-rule": [{"match": "exec("}]}
+    reports = [("p", "high", "  ← fails the gate"), ("q", "high", "  ← fails the gate"),
+               ("r", "medium", ""), ("s", "medium", ""), ("t", "low", "")]
+    for name, severity, _ in reports:
+        store(name, "1.0", finding_report(
+            name, risk(severity), risk("low", rule="z-rule"),
+            risk("low", rule="m-rule", location=""), results=matched))
+    assert gr.main(["guarddog-review", *flags]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    for name, severity, mark in reports:
+        at = lines.index(f"  {name}==1.0@2.9.0{mark}")
+        assert lines[at + 1:at + 4] == [
+            "      m-rule [low] matched 'exec(' — sends data out",
+            f"      threat-network-exfiltration [{severity}] at pkg/net.py:12 "
+            "matched 'post(', 'put(', 'send('",
+            "      z-rule [low] at pkg/net.py:12 matched 'eval('"]
+
+
 def test_recording_a_waiver_does_not_write_one(isolated_cache, capsys):
     store("p", "1.0", finding_report("p", risk("high")))
     assert gr.main(["guarddog-review", "--record", "p==1.0@2.9.0",

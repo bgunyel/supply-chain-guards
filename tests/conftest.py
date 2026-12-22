@@ -56,6 +56,7 @@ if item is None:
 time.sleep(item.get("sleep", 0))
 if "raw" in item:
     sys.stdout.write(item["raw"])
+    sys.stderr.write(item["stderr"])
 else:
     print("WARNING: not the report", file=sys.stderr)
     print(json.dumps(item["report"]))
@@ -132,10 +133,13 @@ class FakeGuardDog:
         self._save()
 
     def answer(self, name: str, version: str, report: dict | None = None, *,
-               raw: str | None = None, exit: int = 0, sleep: float = 0) -> None:
+               raw: str | None = None, stderr: str = "", exit: int = 0,
+               sleep: float = 0) -> None:
+        """What a scan of one pin does: print `report`, or `raw` with `stderr`."""
         item: dict = {"exit": exit, "sleep": sleep}
         if raw is not None:
             item["raw"] = raw
+            item["stderr"] = stderr
         else:
             item["report"] = report
         self.plan["scans"][f"{name}=={version}"] = item

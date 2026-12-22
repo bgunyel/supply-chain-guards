@@ -6,6 +6,7 @@ anything the wrapper does not understand blocks rather than passes, and
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -13,11 +14,13 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from itertools import count
+from pathlib import Path
 
 import pytest
 
 from conftest import FAILURES, NOT_RISKS, clean_report, risk
 from supply_chain_guards import guarddog_cached as gc
+from supply_chain_guards import guarddog_review as gr
 
 
 # --- the verdict ------------------------------------------------------------
@@ -305,6 +308,51 @@ def test_a_save_holds_the_exclusive_lock_from_its_read_to_its_replace(isolated_c
     assert len(taken) == 1
 
 
+def test_a_file_is_replaced_from_its_own_directory(monkeypatch):
+    """The temporary directory can be another filesystem, where a rename fails."""
+    real_replace = os.replace
+
+    def replace(source, target):
+        # As if every directory were a filesystem of its own.
+        if Path(source).parent != Path(target).parent:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        real_replace(source, target)
+    monkeypatch.setattr(gc.os, "replace", replace)
+    gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"k": {}}})
+    assert gc.load_cache()["entries"] == {"k": {}}
+    # A report that cannot be stored is only warned about, so look for the file.
+    stored = gc.save_report("p", "1.0", "2.9.0", clean_report("p"), "2026-12-22T09:00:00+00:00")
+    assert stored.exists()
+    gr.save_reviewed({"schema": gr.REVIEW_SCHEMA, "reviewed": {"k": {}}})
+    assert gr.load_reviewed()["reviewed"] == {"k": {}}
+
+
+def test_a_save_waits_for_another_project_to_let_go_of_the_lock(isolated_cache, monkeypatch):
+    """Nothing here depends on timing, and nothing can be left waiting.
+
+    The lock is held here, as another project would hold it, and is let go only
+    once the save has asked for it in a way that waits. A save that will not
+    wait is refused, and raises.
+    """
+    isolated_cache.mkdir(parents=True)
+    real_flock = fcntl.flock
+    waited = []
+    with open(isolated_cache / "cache.json.lock", "w") as theirs:
+        real_flock(theirs, fcntl.LOCK_EX)
+
+        def flock(handle, operation):
+            if operation != fcntl.LOCK_UN and not operation & fcntl.LOCK_NB:
+                with pytest.raises(BlockingIOError):  # it really is held
+                    real_flock(handle, operation | fcntl.LOCK_NB)
+                real_flock(theirs, fcntl.LOCK_UN)
+                waited.append(True)
+            return real_flock(handle, operation)
+        monkeypatch.setattr(gc.fcntl, "flock", flock)
+        gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"k": {}}})
+    assert waited == [True]
+    assert gc.load_cache()["entries"] == {"k": {}}
+
+
 def test_a_legacy_cache_in_the_working_directory_is_removed(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     assert gc.discard_legacy_cache() is False
@@ -419,6 +467,17 @@ def test_output_the_wrapper_cannot_read_is_a_failed_scan(guarddog, raw, fragment
     assert fragment in entry["errors"]["guarddog-cached"]
     assert gc.verdict_for(entry, set())[0] == gc.INCOMPLETE
     assert not gc.reports_dir().exists()
+
+
+TRACEBACK = "Traceback (most recent call last):\nOSError: disk full\n"
+
+
+@pytest.mark.parametrize("raw, stderr", [("no report\n", TRACEBACK), (TRACEBACK, "")])
+def test_output_that_is_not_json_keeps_the_last_thing_guarddog_said(guarddog, raw, stderr):
+    """The end of a traceback names the error. stderr has it, when there is any."""
+    guarddog.answer("pkg", "1.0.1", raw=raw, stderr=stderr, exit=1)
+    entry = gc.scan_package("pkg", "1.0.1", "2.9.0")
+    assert entry["errors"] == {"guarddog-cached": "exit 1, unparseable output: OSError: disk full"}
 
 
 #: Every shape of `risks` that is there and cannot be judged.
@@ -680,6 +739,67 @@ def test_every_failing_package_is_listed(guarddog, requirements, capsys):
     assert "BLOCKED    bad==1.0" in listed
     assert "BLOCKED    worse==1.0" in listed
     assert "INCOMPLETE gone==1.2.3" in listed
+
+
+def test_each_failing_package_has_a_heading_that_says_how_it_failed(
+        guarddog, requirements, capsys):
+    for name in ("bad", "worse"):
+        guarddog.answer(name, "1.0", clean_report(
+            name, risks=[risk("high", rule="threat-b"), risk("high", rule="threat-a")]))
+    run(requirements("bad==1.0", "gone==1.2.3", "worse==1.0", "gone-too==1.0"))
+    lines = capsys.readouterr().out.splitlines()
+    for label in ("bad==1.0", "worse==1.0"):
+        assert f"  ✗ BLOCKED — {label} matched threat-a, threat-b" in lines
+    for label in ("gone==1.2.3", "gone-too==1.0"):
+        assert f"  ⚠ INCOMPLETE — {label} was not fully checked:" in lines
+
+
+#: The first ten of twelve skipped packages, as the end of a sweep names them.
+TEN_NAMED = [f"  p{n:02}==1.0" for n in range(10)]
+
+
+@pytest.mark.parametrize("skipped, named", [
+    (2, TEN_NAMED[:2]), (10, TEN_NAMED),
+    (11, [*TEN_NAMED, "  … and 1 more"]), (12, [*TEN_NAMED, "  … and 2 more"])])
+def test_the_packages_never_scanned_are_named(guarddog, requirements, capsys, skipped, named):
+    """Ten by name, and how many are left over. A cached package is not one of them."""
+    guarddog.answer("done", "1.0", clean_report("done"))
+    run(requirements("done==1.0"))
+    path = requirements("done==1.0", *(f"p{n:02}==1.0" for n in range(skipped)))
+    capsys.readouterr()
+    assert run(path, "--time-budget", "0") == gc.EXIT_UNFINISHED
+    listed = capsys.readouterr().out.split(f"{skipped} package(s) never scanned:\n")[1]
+    assert listed.split("\n\n")[0].splitlines() == named
+
+
+def test_every_failing_package_is_pointed_at_its_own_report(
+        guarddog, requirements, isolated_cache, capsys):
+    """Every one that has a report, however it failed: blocked by this run's scan
+    or by a cached one, or not fully checked while an earlier report is still
+    there. One with no report is given no path."""
+    for name in ("bad", "cached", "bare", "lost"):
+        guarddog.answer(name, "1.0", clean_report(name, risks=[risk("high")]))
+    # `lost` keeps its report and loses its cache entry, then fails to scan.
+    run(requirements("lost==1.0"))
+    (isolated_cache / "cache.json").unlink()
+    guarddog.answer("lost", "1.0", clean_report("lost", errors={"a": "boom"}))
+    # `bare` is cached with no report, as entries from before reports were kept.
+    run(requirements("cached==1.0", "bare==1.0"))
+    gc.report_path("bare", "1.0", "2.9.0").unlink()
+    capsys.readouterr()
+
+    assert run(requirements(
+        "bad==1.0", "cached==1.0", "lost==1.0", "bare==1.0", "gone==1.2.3")) == 1
+    listed = capsys.readouterr().out.split("Not passed:\n")[1].split("\n\n")[0]
+
+    def pointer(name):
+        return f"matched code: {gc.report_path(name, '1.0', '2.9.0')}"
+    assert [line.strip() for line in listed.splitlines()] == [
+        "BLOCKED    bad==1.0  (threat-network-exfiltration)", pointer("bad"),
+        "BLOCKED    cached==1.0  (threat-network-exfiltration)", pointer("cached"),
+        "INCOMPLETE lost==1.0  (a)", pointer("lost"),
+        "BLOCKED    bare==1.0  (threat-network-exfiltration)",
+        "INCOMPLETE gone==1.2.3  (fetch)"]
 
 
 def test_an_incomplete_package_is_not_pointed_at_a_report_it_does_not_have(
