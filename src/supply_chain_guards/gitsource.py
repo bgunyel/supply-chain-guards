@@ -29,6 +29,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -59,6 +60,7 @@ ACCESS_REFUSED_MESSAGES = tuple(re.compile(message) for message in (
     r"repository '.*' not found",
     r"ERROR: Repository not found",
     r"you don't have permission to view it",
+    r"The requested URL returned error: 403",
 ))
 
 #: What says that the server does not have, or will not give, the commit.
@@ -70,7 +72,6 @@ _CONFIG = (
     "core.symlinks=true",
     "credential.interactive=false",
     "submodule.recurse=false",
-    "fetch.recurseSubmodules=false",
     # An LFS pointer stays a pointer: its content is not fetched, and is
     # reported as not scanned.
     "filter.lfs.smudge=",
@@ -78,16 +79,20 @@ _CONFIG = (
     "filter.lfs.required=false",
 )
 
-#: Set by a git hook or a caller, and naming some other repository.
+#: Set by a git hook or a caller, and naming some other repository. All that
+#: `git rev-parse --local-env-vars` lists, but for those that only carry
+#: configuration, which is left in place.
 _REPOSITORY_VARIABLES = (
-    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX",
+    "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE",
 )
 
-_LFS_HEADERS = (b"version https://git-lfs.github.com/spec/",
-                b"version https://hawser.github.com/spec/")
-#: An LFS pointer is smaller than this.
-_LFS_POINTER_BYTES = 1024
+#: The versions git-lfs reads as a pointer, any number of each.
+_LFS_VERSIONS = ("https://git-lfs.github.com/spec/", "https://hawser.github.com/spec/",
+                 "http://git-media.io/v/")
+#: git-lfs judges a file by this much of its start, however long it is.
+_LFS_HEAD_BYTES = 1024
 
 
 class FetchError(Exception):
@@ -132,7 +137,8 @@ class _Git:
             LANGUAGE="C",
         )
 
-    def run(self, *args: str, stdin: bytes | None = None) -> tuple[int, bytes, str]:
+    def run(self, *args: str, stdin: bytes | None = None,
+            stdout=subprocess.PIPE) -> tuple[int, bytes, str]:
         limit = GIT_TIMEOUT_SECONDS
         if self.deadline is not None:
             limit = min(limit, max(self.deadline - time.monotonic(), 0.0))
@@ -140,7 +146,7 @@ class _Git:
         proc = subprocess.Popen(
             argv, cwd=self.directory, env=self.env, start_new_session=True,
             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdout=stdout, stderr=subprocess.PIPE,
         )
         try:
             out, err = proc.communicate(stdin, timeout=limit)
@@ -154,8 +160,8 @@ class _Git:
             raise
         return proc.returncode, out, err.decode("utf-8", errors="replace")
 
-    def output(self, *args: str, stdin: bytes | None = None) -> bytes:
-        status, out, err = self.run(*args, stdin=stdin)
+    def output(self, *args: str, stdin: bytes | None = None, stdout=subprocess.PIPE) -> bytes:
+        status, out, err = self.run(*args, stdin=stdin, stdout=stdout)
         if status != 0:
             raise FetchError(FETCH_FAILED, f"git {args[0]} failed: {_last_said(err)}")
         return out
@@ -179,7 +185,9 @@ class _Git:
 
 def _last_said(stderr: str, secrets: tuple[str, ...] = ()) -> str:
     """The line of git's output that names what went wrong."""
-    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    # A server frames what it says in empty and ruled `remote:` lines.
+    lines = [line.strip() for line in stderr.splitlines()
+             if not re.fullmatch(r"\s*(remote:)?[\s=*#-]*", line)]
     named = [line for line in lines if line.startswith(("fatal:", "error:", "ERROR:"))]
     chosen = (named or lines or ["(no output)"])[0]
     # Git ends an ssh failure the same way whatever ssh said before it.
@@ -192,9 +200,8 @@ def _fetch_error(stderr: str, secrets: tuple[str, ...]) -> FetchError:
     """Why a fetch failed, as a rule that can or cannot be waived."""
     if any(message in stderr for message in MISSING_COMMIT_MESSAGES):
         return FetchError(FETCH_FAILED, "the server does not have the locked commit")
-    # Not what the server printed through git, which is marked `remote:`.
-    own = [line for line in stderr.splitlines() if not line.startswith("remote:")]
-    for line in own:
+    # The server's own lines too, marked `remote:`: GitLab refuses in one.
+    for line in stderr.splitlines():
         if any(message.search(line) for message in ACCESS_REFUSED_MESSAGES):
             return FetchError(ACCESS_REFUSED, (
                 "access refused, or the repository does not exist or is private: "
@@ -208,30 +215,47 @@ def _listing(paths: list[str]) -> str:
     return shown + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
 
 
+def _is_lfs_pointer(head: bytes) -> bool:
+    """Whether git-lfs would take a file that starts so for a pointer.
+
+    It trims what surrounds the text, and lets `ext-` lines stand before the
+    `version` line. Wider than git-lfs where it matters less: a pointer broken
+    further down is taken for one too.
+    """
+    for line in head.decode("utf-8", errors="replace").strip().splitlines():
+        if line and not line.startswith("ext-"):
+            key, _, value = line.partition(" ")
+            return key == "version" and value.startswith(_LFS_VERSIONS)
+    return False
+
+
 def _tree(git: _Git) -> tuple[list[str], list[str]]:
     """The paths of the commit's submodules, and of its LFS pointers."""
-    submodules, small = [], []
-    for record in git.output("ls-tree", "-r", "-z", "-l", "HEAD").split(b"\0"):
+    submodules, files = [], []
+    for record in git.output("ls-tree", "-r", "-z", "HEAD").split(b"\0"):
         if not record:
             continue
         about, _, path = record.partition(b"\t")
-        mode, _, oid, size = about.split()
+        mode, _, oid = about.split()
         name = path.decode("utf-8", errors="replace")
         if mode == b"160000":
             submodules.append(name)
-        elif mode != b"120000" and int(size) < _LFS_POINTER_BYTES:
-            small.append((oid, name))
+        elif mode != b"120000":
+            files.append((oid, name))
 
+    # The committed bytes, not the checked out ones, which a `.gitattributes`
+    # can re-encode. By way of a file: together they are as large as the tree.
     pointers = []
-    if small:
-        out = git.output("cat-file", "--batch", stdin=b"".join(oid + b"\n" for oid, _ in small))
-        at = 0
-        for _, name in small:
-            header_end = out.index(b"\n", at)
-            size = int(out[at:header_end].split()[-1])
-            if out[header_end + 1:header_end + 1 + size].startswith(_LFS_HEADERS):
+    with tempfile.TemporaryFile() as blobs:
+        git.output("cat-file", "--batch", stdin=b"".join(oid + b"\n" for oid, _ in files),
+                   stdout=blobs)
+        blobs.seek(0)
+        for _, name in files:
+            size = int(blobs.readline().split()[-1])
+            head = blobs.read(min(size, _LFS_HEAD_BYTES))
+            if _is_lfs_pointer(head):
                 pointers.append(name)
-            at = header_end + size + 2
+            blobs.seek(size - len(head) + 1, os.SEEK_CUR)
     return submodules, pointers
 
 
@@ -267,7 +291,7 @@ def checkout(source: GitRef, into: Path, deadline: float | None) -> dict[str, st
     git.output("init", "-q", "--template=")
     git.use_batch_mode_ssh()
     status, _, err = git.run("fetch", "-q", "--depth", "1", "--no-tags",
-                             "--no-recurse-submodules", "--", source.url, source.commit)
+                             "--", source.url, source.commit)
     if status != 0:
         raise _fetch_error(err, source.secrets)
     git.output("checkout", "-q", "--detach", "FETCH_HEAD")

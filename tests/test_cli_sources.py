@@ -230,3 +230,29 @@ def test_a_termination_between_the_scans_restores_the_lock(repo, tools, guarddog
     assert proc.returncode == 143, out
     assert (repo / "uv.lock").read_text() == "old\n"
     assert not (repo / "uv.lock.preupgrade").exists()
+
+
+@pytest.mark.parametrize("before, now", [
+    ('{ editable = "members/mem" }', '{ directory = "members/mem" }'),
+    ('{ virtual = "vend" }', '{ directory = "vend" }'),
+])
+def test_what_the_base_left_out_is_new_when_it_is_no_longer_left_out(
+        pull_request, capsys, before, now):
+    """A member that stops being one, and a package the export did not write."""
+    path = now.split('"')[1]
+    base = lock_of().replace('{ editable = "members/mem" }', before) if "mem" in before \
+        else lock_of(("vend", before, ""))
+    head = base.replace(before, now).replace('members = ["mem", "proj"]', 'members = ["proj"]')
+    assert pull_request(base, head, f"./{path}") == 1
+    out = capsys.readouterr().out
+    name = "mem" if "mem" in path else "vend"
+    assert f"INCOMPLETE {name} @ path:{path}  (source-unreadable)" in out
+
+
+def test_a_path_the_export_cannot_carry_is_reported_each_way(scan, capsys):
+    """Read from the lock: its line, `./members/mem `, reads as the member's."""
+    lock = lock_of(("evil", '{ directory = "members/mem " }', ""))
+    assert scan(lock, "./members/mem ") == 1
+    out = capsys.readouterr().out
+    assert "INCOMPLETE evil @ path:members/mem   (source-unidentified)" in out
+    assert "cannot be waived" in out and "a waiver for this" not in out

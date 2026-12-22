@@ -34,13 +34,19 @@ repository. A leading `-` or `-e` proves nothing. Only a line that is a path is
 looked up as one, and a `..` in it is left for the file system to apply: taken
 as text, it can turn a URL, or a path through a link, into `.`. Without a lock no local line
 can be told apart, so every one of them is reported.
+
+The export writes a path into its line unescaped, and drops some control
+characters from it, so a path can make its own line read as another: a folder
+named `. ; d` as the project. Each path in `uv.lock` that no line can be relied
+on to carry (`_export_carries`) is reported from the lock instead, and no line
+is matched against it.
 """
 from __future__ import annotations
 
 import re
 import tomllib
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -98,7 +104,7 @@ class Source:
     @property
     def path_only(self) -> bool:
         """Whether a waiver for it covers a path and not any content."""
-        return self.kind == DIRECTORY
+        return self.kind == DIRECTORY and self.exact
 
     @property
     def exact(self) -> bool:
@@ -246,9 +252,9 @@ def _locked_hash(package: dict) -> str | None:
 def _archive(name: str, where: str, digest: str | None, line: str) -> Source:
     """An archive is named by its place and its hash, or cannot be named exactly."""
     if digest is None:
-        return Source(ARCHIVE, f"{name} @ {where}", line, name, problem=(
+        return Source(ARCHIVE, printable(f"{name} @ {where}"), line, name, problem=(
             UNIDENTIFIED, "not scanned: an archive with no hash in uv.lock"))
-    return Source(ARCHIVE, f"{name} @ {where}#{digest}", line, name, problem=(
+    return Source(ARCHIVE, printable(f"{name} @ {where}#{digest}"), line, name, problem=(
         UNREADABLE, "not scanned: GuardDog is not run on an archive from here"))
 
 
@@ -257,13 +263,46 @@ def _local(name: str, source: dict, package: dict, line: str) -> Source:
     if "path" in source:
         return _archive(name, f"path:{source['path']}", _locked_hash(package), line)
     path = next(source[kind] for kind in ("directory", "editable", "virtual") if kind in source)
-    return Source(DIRECTORY, f"{name} @ path:{printable(path)}", line, name, problem=(
+    return Source(DIRECTORY, printable(f"{name} @ path:{path}"), line, name, problem=(
         UNREADABLE, "not scanned: a directory that is not the project or a workspace member"))
 
 
 # --- uv.lock ----------------------------------------------------------------------
 
 _LOCAL_KINDS = ("path", "directory", "editable", "virtual")
+
+
+def _export_carries(path: str) -> bool:
+    """Whether the line the export writes for `path` can be read back as it.
+
+    What would not come back: a control character, which the export drops or
+    which splits the line; any space but the plain one, which reading strips;
+    a space or a backslash at the end, which goes the same way; and `;` after a
+    space, where the marker is taken to start.
+    """
+    return (path.isprintable() and not path.endswith((" ", "\\"))
+            and not re.search(r"\s;(\s|$)", path))
+
+
+def _claims_own(name: str, kind: str, path: str, members: set[str]) -> bool:
+    """Whether a lock calls this package the project or a workspace member.
+
+    Whether it is one also takes that it lies inside the repository.
+    """
+    return kind != "path" and (path == "." or name in members)
+
+
+def _members(data: dict) -> set[str]:
+    manifest = data.get("manifest")
+    return {canonicalize_name(member) for member in (manifest or {}).get("members", [])}
+
+
+def _local_packages(data: dict):
+    """(name, kind, path, source, package) for every local package in a lock."""
+    for name, source, package in _packages(data):
+        kind = next((kind for kind in _LOCAL_KINDS if kind in source), None)
+        if kind is not None and "git" not in source and "url" not in source:
+            yield name, kind, str(PurePosixPath(source[kind])), source, package
 
 
 def _packages(data: dict) -> list[tuple[str, dict, dict]]:
@@ -282,37 +321,50 @@ class _Lock:
 
     def __init__(self, data: dict, root: Path):
         root = root.resolve()
-        manifest = data.get("manifest")
-        members = {canonicalize_name(member)
-                   for member in (manifest or {}).get("members", [])}
+        members = _members(data)
         self.own: set[str] = set()
         self.local: dict[str, tuple[str, dict, dict]] = {}
         self.urls: dict[tuple[str, str], tuple[str, dict]] = {}
+        #: Entries to report whatever the export says.
+        self.uncarried: list[Source] = []
         for name, source, package in _packages(data):
             if "url" in source:
                 self.urls[name, source["url"]] = (name, package)
+        for name, kind, path, source, package in _local_packages(data):
+            if not _export_carries(path):
+                self.uncarried.append(replace(
+                    _local(name, source, package, ""), problem=(UNIDENTIFIED, (
+                        "not scanned: the export cannot carry this path, so no line can "
+                        "be told to be it. Rename it"))))
                 continue
-            kind = next((kind for kind in _LOCAL_KINDS if kind in source), None)
-            if kind is None:
-                continue
-            path = str(PurePosixPath(source[kind]))
             resolved = (root / path).resolve()
             inside = resolved == root or root in resolved.parents
-            if kind != "path" and inside and (path == "." or name in members):
+            if inside and _claims_own(name, kind, path, members):
                 self.own.add(path)
             else:
                 self.local[path] = (name, source, package)
 
 
 def baseline(data: dict) -> Baseline:
-    """Every identity a lock pins."""
+    """Every identity a lock pins, leaving out what was never judged under it.
+
+    That is the project and its members, which are left out quietly; a
+    `virtual` package, which the export does not write; and a path the export
+    cannot carry, which was never accepted as what it claims to be.
+    """
+    members = _members(data)
+    unjudged = {(name, path) for name, kind, path, _, _ in _local_packages(data)
+                if kind == "virtual" or not _export_carries(path)
+                or _claims_own(name, kind, path, members)}
     registry, keys = set(), set()
     for name, source, package in _packages(data):
         if "git" in source:
             found = _locked_git(name, source["git"])
         elif "url" in source:
             found = _archive(name, _public_url(source["url"]), _locked_hash(package), "")
-        elif any(kind in source for kind in _LOCAL_KINDS):
+        elif kind := next((kind for kind in _LOCAL_KINDS if kind in source), None):
+            if (name, str(PurePosixPath(source[kind]))) in unjudged:
+                continue
             found = _local(name, source, package, "")
         else:
             if "version" in package:
@@ -339,7 +391,7 @@ def _read_lock(path: Path | None) -> _Lock | None:
 
 def _is_path(text: str) -> bool:
     """Whether a line is a path, as the export writes one."""
-    return text == "." or text.startswith(("./", "../", "/", "file:"))
+    return text in (".", "..") or text.startswith(("./", "../", "/", "file:"))
 
 
 def _local_path(text: str) -> str:
@@ -372,7 +424,7 @@ def _classify(raw: str, lock: _Lock | None) -> Source | None:
     editable = body != line
     uncommented = re.sub(r"(^|\s)#.*$", "", body).rstrip()
     unmarked = re.split(r"\s;\s", uncommented)[0].strip()
-    is_path = _is_path(body) or (editable and "://" not in body)
+    is_path = _is_path(unmarked) or (editable and "://" not in body)
     # A path is written as it is, so `#` in one is not a comment: look for the
     # path in the lock before taking any part of the line for one. A line that
     # names a URL is never looked up, whatever its text would normalise to.
@@ -409,7 +461,11 @@ def _classify(raw: str, lock: _Lock | None) -> Source | None:
 
 
 def parse_requirements(path: Path, lock: Path | None = None) -> list[Source]:
-    """Every entry of a requirements file that is not the repository's own code."""
+    """Every entry of a requirements file that is not the repository's own code.
+
+    With a lock, also every path in it that the export cannot carry.
+    """
     read = _read_lock(lock)
     found = (_classify(line, read) for line in path.read_text().splitlines())
-    return [source for source in found if source is not None]
+    entries = [source for source in found if source is not None]
+    return entries + (read.uncarried if read else [])

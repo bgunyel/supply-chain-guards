@@ -75,8 +75,8 @@ def refusal(text: str) -> dict:
 
 # --- the verdict table ----------------------------------------------------------
 
-#: What the server says, and the rule it becomes. Measured, except the last
-#: three, which are git's and GitHub's and GitLab's own documented words.
+#: What the server says, and the rule it becomes. The first three are measured.
+#: The rest are git's, GitHub's and GitLab's words as remembered.
 REFUSALS = [
     "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
     "git@example.test: Permission denied (publickey).",
@@ -85,6 +85,8 @@ REFUSALS = [
     "ERROR: Repository not found.",
     "ERROR: The project you were looking for could not be found or you don't have "
     "permission to view it.",
+    # As GitLab sends it over ssh: framed, and marked as the server's.
+    "remote: \\nremote: ========================================================================\\nremote: \\nremote: ERROR: The project you were looking for could not be found or you don't have permission to view it.\\nremote: \\nremote: ========================================================================\\nremote: ",
 ]
 FAILURES = [
     "ssh: Could not resolve hostname example.test: Name or service not known",
@@ -92,8 +94,7 @@ FAILURES = [
     "Host key verification failed.",
     "Load key \"/home/u/.ssh/id\": Permission denied",
     "fatal: something nobody has seen before",
-    # Printed by a server through git, which marks it: not git's own word.
-    "remote: ERROR: Repository not found.",
+    "remote: GitLab is under maintenance.",
 ]
 
 
@@ -342,10 +343,11 @@ def ended(pid: int) -> bool:
     return False
 
 
-@pytest.mark.parametrize("flags", [("--scan-timeout", "1"), ("--scan-timeout", "0")])
+@pytest.mark.parametrize("flags", [
+    ("--scan-timeout", "1"), ("--scan-timeout", "0"), ("--scan-timeout", "30")])
 def test_a_fetch_that_hangs_is_killed_with_what_it_started(
         server, guarddog, requirements, monkeypatch, workspace, capsys, flags):
-    if flags[1] == "0":  # no limit on a scan still leaves one on git
+    if flags[1] != "1":  # no limit on a scan, or a longer one, still leaves one on git
         monkeypatch.setattr(gitsource, "GIT_TIMEOUT_SECONDS", 1.0)
     server.answer(sleep=8)
     started = time.monotonic()
@@ -433,8 +435,11 @@ def test_a_signal_ends_the_fetch_and_removes_the_checkout(
 # --- over https, and what is never repeated ------------------------------------------
 
 @pytest.fixture
-def https(tmp_path, monkeypatch):
-    """A server on this machine that asks everyone who they are."""
+def https(tmp_path, monkeypatch, request):
+    """A server on this machine that asks everyone who they are.
+
+    A test can give it another status to answer everyone with.
+    """
     certificate, private = tmp_path / "cert.pem", tmp_path / "key.pem"
     subprocess.run(
         [shutil.which("openssl"), "req", "-x509", "-newkey", "rsa:2048", "-nodes",
@@ -445,7 +450,7 @@ def https(tmp_path, monkeypatch):
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             asked.append((self.path, self.headers["Authorization"]))
-            self.send_response(401)
+            self.send_response(getattr(request, "param", 401))
             self.send_header("WWW-Authenticate", 'Basic realm="x"')
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -501,3 +506,169 @@ def test_a_secret_that_git_repeats_is_taken_out(
         assert secret not in out
     # The user name ssh needs did reach ssh.
     assert server.fetches()[0]["args"][-2] == "deploy@example.test"
+
+
+@pytest.mark.parametrize("https", [403], indirect=True)
+def test_access_forbidden_over_https_is_a_refusal(https, guarddog, requirements, capsys):
+    host, _ = https
+    assert run(requirements(f"pkg @ git+https://{host}/r@{SHA}")) == 1
+    assert f"INCOMPLETE pkg @ git+https://{host}/r@{SHA}  (git-access-refused)" \
+        in capsys.readouterr().out
+
+
+def test_what_is_said_of_a_failure_is_not_a_servers_empty_line(
+        server, guarddog, requirements, capsys):
+    server.answer(**refusal("remote: \nremote: ====\nremote: GitLab is under maintenance."))
+    run(requirements(line(server, SHA)))
+    assert "git fetch failed: remote: GitLab is under maintenance." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("pointer", [
+    "\n" + POINTER,
+    "   " + POINTER,
+    "\n" * 600 + POINTER,
+    "version https://hawser.github.com/spec/v1\noid sha256:" + "4" * 64 + "\nsize 5\n",
+    "version http://git-media.io/v/2\noid sha256:" + "4" * 64 + "\nsize 5\n",
+    POINTER.replace("\n", "\r\n"),
+    "ext-0-a sha256:" + "5" * 64 + "\next-1-b sha256:" + "5" * 64 + "\n" + POINTER,
+    POINTER + " " * 3000,
+    POINTER + "\n" * 1024 + "import os\n",
+])
+def test_every_pointer_git_lfs_reads_is_one(server, guarddog, requirements, capsys, pointer):
+    """git-lfs 3.7.0 calls each of these a pointer: it reads 1024 bytes and trims them."""
+    commit = server.commit("pkg", {"a.py": "a\n", "big.bin": pointer, "z.py": "z\n"})
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    assert run(requirements(line(server, commit))) == 1
+    out = capsys.readouterr().out
+    assert "git-lfs: Git LFS content is not fetched, so not scanned: big.bin\n" in out
+
+
+@pytest.mark.parametrize("content", [
+    "# About LFS\n\n" + POINTER,
+    "x" * 1100 + "\n" + POINTER,
+    "version 2\n",
+    "",
+])
+def test_a_file_that_only_mentions_a_pointer_is_not_one(server, guarddog, requirements, content):
+    commit = server.commit("pkg", {"notes.md": content, "z.py": "z\n"})
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    assert run(requirements(line(server, commit))) == 0
+
+
+def test_a_pointer_is_read_as_committed_and_not_as_checked_out(
+        server, guarddog, requirements, capsys):
+    """git-lfs works on the committed bytes, which a checkout can re-encode."""
+    # In two commits, the attribute added alone: once it is there, `git add -A`
+    # reads the file as UTF-16.
+    server.commit("pkg", {"big.bin": POINTER})
+    (server.work / "pkg" / ".gitattributes").write_text("*.bin working-tree-encoding=UTF-16\n")
+    git_in(server.work / "pkg", "add", ".gitattributes")
+    git_in(server.work / "pkg", "commit", "-q", "-m", "c")
+    server.publish("pkg")
+    commit = git_in(server.work / "pkg", "rev-parse", "HEAD")
+    assert run(requirements(line(server, commit))) == 1
+    assert "git-lfs: " in capsys.readouterr().out
+
+
+def test_a_link_is_judged_even_where_the_machine_writes_links_as_files(
+        server, guarddog, requirements, tmp_path, monkeypatch, secret, capsys):
+    commit = server.commit("pkg", {"a.py": "a\n"}, links={"leak.py": str(secret)})
+    config = tmp_path / "gitconfig"
+    config.write_text("[core]\n\tsymlinks = false\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    assert run(requirements(line(server, commit))) == 1
+    assert "git-outward-link" in capsys.readouterr().out
+
+
+def test_a_folder_beside_the_checkout_with_its_name_and_more_is_outside(server, tmp_path):
+    (tmp_path / "co-beside").mkdir()
+    (tmp_path / "co-beside" / "x.py").write_text("this machine's\n")
+    commit = server.commit("pkg", {"a.py": "a\n"}, links={"leak.py": "../co-beside/x.py"})
+    source = gitsource.GitRef(server.url("pkg"), commit)
+    assert list(gitsource.checkout(source, tmp_path / "co", None)) == [gitsource.OUTWARD_LINK]
+    assert not (tmp_path / "co" / "leak.py").is_symlink()
+
+
+def test_a_waived_finding_does_not_make_accepted_content_clean(
+        server, guarddog, requirements, isolated_cache, capsys):
+    commit = server.commit("pkg", {"a.py": "a\n"}, gitlinks=("dep",))
+    guarddog.answer_tree("pkg", commit, clean_report("pkg", risks=[risk("high")]))
+    waive(isolated_cache, key(commit), "git-submodule", "threat-network-exfiltration")
+    assert run(requirements(line(server, commit))) == 0
+    assert "clean 0 · advisory findings 0 · BLOCKED 0 · INCOMPLETE 0 · accepted unscanned 1" \
+        in capsys.readouterr().out
+
+
+def test_the_url_is_never_where_git_looks_for_an_option(server, monkeypatch, tmp_path):
+    """`sources` refuses a URL that starts with '-', and `--` does not rely on it."""
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    ran, real = [], subprocess.Popen
+    monkeypatch.setattr(gitsource.subprocess, "Popen",
+                        lambda argv, *a, **k: ran.append(argv) or real(argv, *a, **k))
+    gitsource.checkout(gitsource.GitRef(server.url("pkg"), commit), tmp_path / "co", None)
+    [fetch] = [argv for argv in ran if "fetch" in argv]
+    assert fetch[-3:] == ["--", server.url("pkg"), commit]
+
+
+def test_no_submodule_is_fetched_whatever_the_machine_asks_for(
+        server, guarddog, requirements, tmp_path, monkeypatch, capsys):
+    inner = server.commit("dep", {"d.py": "d\n"})
+    server.commit("pkg", {".gitmodules": (
+        f'[submodule "dep"]\n\tpath = dep\n\turl = {server.url("dep")}\n')})
+    git_in(server.work / "pkg", "update-index", "--add", "--cacheinfo", f"160000,{inner},dep")
+    git_in(server.work / "pkg", "commit", "-q", "-m", "submodule")
+    server.publish("pkg")
+    commit = git_in(server.work / "pkg", "rev-parse", "HEAD")
+    config = tmp_path / "gitconfig"
+    config.write_text("[submodule]\n\trecurse = true\n\tactive = .\n"
+                      "[fetch]\n\trecurseSubmodules = true\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    assert run(requirements(line(server, commit))) == 1
+    assert f"INCOMPLETE {key(commit)}  (git-submodule)" in capsys.readouterr().out
+    assert len(server.fetches()) == 1
+
+
+def test_every_variable_that_names_a_repository_is_taken_out():
+    listed = subprocess.run(["git", "rev-parse", "--local-env-vars"], check=True,
+                            capture_output=True, text=True).stdout.split()
+    only_configuration = {"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+                          "GIT_NO_REPLACE_OBJECTS"}
+    assert set(listed) - only_configuration <= set(gitsource._REPOSITORY_VARIABLES)
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_a_signal_set_to_be_ignored_stays_ignored(server, requirements, signum):
+    """As `nohup` sets SIGHUP."""
+    server.answer(sleep=1)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "supply_chain_guards.guarddog_cached",
+         str(requirements(line(server, SHA)))],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        preexec_fn=lambda: signal.signal(signum, signal.SIG_IGN))
+    for _ in range(200):
+        if server.fetches():
+            break
+        time.sleep(0.05)
+    proc.send_signal(signum)
+    out = proc.communicate(timeout=20)[0]
+    assert proc.returncode == 1 and "git-fetch-failed" in out, out
+
+
+def test_a_refused_source_is_not_answered_from_another_sources_cache(
+        server, guarddog, requirements, capsys):
+    """A refused URL can read, without its user, as one that is fetched."""
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    assert run(requirements(line(server, commit))) == 0
+    refused = line(server, commit).replace("//git@", "//-oProxyCommand=x@")
+    capsys.readouterr()
+    assert run(requirements(refused)) == 1
+    assert f"INCOMPLETE {key(commit)}  (git-source-refused)" in capsys.readouterr().out
+
+
+def test_a_url_holding_a_control_character_is_refused(requirements, guarddog, capsys):
+    assert run(requirements(f"pkg @ git+https://h/r\x1b[2K@{SHA}")) == 1
+    out = capsys.readouterr().out
+    assert "(git-source-refused)" in out and "\x1b" not in out

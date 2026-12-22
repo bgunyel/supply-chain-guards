@@ -87,6 +87,13 @@ Every line `uv export` writes is accounted for. Only the project itself and its
 workspace members, as `uv.lock` names them and where they lie inside the
 repository, are left out without a word.
 
+The export writes a path as it is, and drops some control characters, so a
+folder's name can make its line read as another: `. ; d` as the project. A path
+in `uv.lock` that would not come back from its line is reported from the lock
+instead: one with a control character or a space other than the plain one, one
+ending in a space or a backslash, or one with `;` after a space. Rename the
+folder.
+
 | In `uv.lock` | What happens |
 |---|---|
 | registry | scanned as the PyPI release |
@@ -134,7 +141,7 @@ it as `accepted unscanned`, not as clean.
 | `git-submodule`, `git-lfs`, `git-outward-link` | content the checkout does not hold | yes |
 | `git-fetch-failed` | timeout, network, a commit the server does not have, anything else | no: run it again |
 | `git-source-refused` | not https or ssh, or not a full commit hash | no |
-| `source-unidentified` | no hash in `uv.lock`, or no lock to say what a path is | no |
+| `source-unidentified` | no hash in `uv.lock`, no lock to say what a path is, or a path the export cannot carry | no |
 | `line-not-understood` | not a line the gate understands | no |
 
 `guarddog-cached` on a requirements file takes `--lock uv.lock`. Without it,
@@ -251,9 +258,9 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-644 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+730 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
-network and no access to the real cache. A mutation check plants 336
+network and no access to the real cache. A mutation check plants 372
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch,
 and the gate itself runs on this repository's own lock.

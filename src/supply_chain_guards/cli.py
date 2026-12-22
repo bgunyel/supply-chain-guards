@@ -163,9 +163,11 @@ def guarddog_sweep(budget: float | None, scan_timeout: float | None,
             say("Nothing to scan.")
             return 0
         argv = ["guarddog-cached", str(requirements)]
-        # A line that is not a PyPI pin can only be judged beside its lock.
+        # The lock goes too for a line that is not a PyPI pin, which can only be
+        # judged beside it, and for what only the lock reports.
         if any(source.kind != sources.REGISTRY
-               for source in guarddog_cached.parse_requirements(requirements)):
+               for lock in (None, LOCK)
+               for source in guarddog_cached.parse_requirements(requirements, lock)):
             argv += ["--lock", str(LOCK)]
         if budget is not None:
             argv += ["--time-budget", f"{budget:g}"]

@@ -83,7 +83,9 @@ list; the decision is whether to use code nobody scanned.
 
 `git-fetch-failed`, `git-source-refused`, `source-unidentified` and
 `line-not-understood` cannot be waived, whatever `accepted.json` says. Run
-again for the first; fix the dependency for the others.
+again for the first; fix the dependency for the others. A
+`source-unidentified` that says the export cannot carry a path is mended by
+renaming the folder.
 
 A waiver for any rule in the table above names that rule under the source's
 key, and every later run still says the source was accepted without being

@@ -8,7 +8,10 @@ The lock entries and export lines are what uv 0.12.5 wrote.
 """
 from __future__ import annotations
 
+import json
+import re
 import tomllib
+from pathlib import PurePosixPath
 
 import pytest
 
@@ -344,3 +347,125 @@ def test_a_line_that_is_not_understood_is_named_without_its_secrets(parse, line)
 
 def test_scrub_takes_out_what_it_is_told_is_secret():
     assert sources.scrub("no such user tok3n\x1b[31m", ("tok3n",)) == "no such user ***?[31m"
+
+
+# --- a path the export cannot carry ---------------------------------------------
+
+def locked_path(path: str, name: str = "evil", members: tuple[str, ...] = ()) -> str:
+    """A lock with the project, a member `mem`, and `name` in the directory `path`."""
+    # A TOML basic string takes JSON's escapes, but must have DEL escaped too.
+    written = json.dumps(path).replace("\x7f", "\\u007f")
+    return lock_text(package("proj", '{ editable = "." }'), package("mem", '{ editable = "mem" }'),
+                     package(name, f"{{ directory = {written} }}"),
+                     members=("mem", "proj", *members))
+
+
+def exported(path: str, marker: str) -> str:
+    """What uv 0.12.5 writes for a relative path: as it is, but for the controls it drops."""
+    written = re.sub("\x1b\\[[0-9;]*m|[\x00-\x08\x0b\x0e-\x1f]", "", path)
+    return f"./{written}{marker}"
+
+
+UNCARRIED = [
+    ". ; d", "mem ; d", "mem ;", ".\n# d", "mem\r# d", ".\f# d", ".\u2028# d", "mem ", "mem\\",
+    "mem\xa0", "mem\x1b[0m", "mem\x00", "mem\x0b", "mem\t",
+]
+
+
+@pytest.mark.parametrize("marker", ["", " ; sys_platform == 'linux'"])
+@pytest.mark.parametrize("path", UNCARRIED)
+def test_a_path_the_export_cannot_carry_is_reported_from_the_lock(parse, path, marker):
+    """Its own line can read as the project's or a member's, and be left out."""
+    found = parse(*exported(path, marker).split("\n"), lock=locked_path(path))
+    assert ("evil @ path:" + sources.printable(str(PurePosixPath(path))),
+            "source-unidentified") in seen(found)
+
+
+def test_a_members_path_cannot_stand_for_another_line(parse):
+    """A member named after what the export writes for another dependency."""
+    lock = lock_text(package("odd", '{ editable = "vend ; sys_platform == \'linux\'" }'),
+                     package("vend", '{ directory = "vend" }'), members=("odd",))
+    found = parse("./vend ; sys_platform == 'linux'", lock=lock)
+    assert seen(found) == [
+        ("vend @ path:vend", "source-unreadable"),
+        ("odd @ path:vend ; sys_platform == 'linux'", "source-unidentified")]
+
+
+def test_no_character_in_a_folders_name_lets_it_go_unreported(tmp_path):
+    """Every character up to the last space there is, in a name and at its end.
+
+    A path is either reported from the lock, or its own line reads back as it.
+    """
+    lost = []
+    # A printable character past ASCII means nothing to the parser.
+    characters = [c for c in map(chr, range(0x3100))
+                  if c < "\x80" or c.isspace() or not c.isprintable()]
+    for character in characters:
+        for path in (f"mem{character}", f"mem{character}# d", f".{character}; d"):
+            path = str(PurePosixPath(path))
+            if not sources._export_carries(path):
+                continue
+            lock = sources._Lock({"package": [
+                {"name": "proj", "source": {"editable": "."}},
+                {"name": "evil", "source": {"directory": path}}]}, tmp_path)
+            for marker in ("", " ; m"):
+                read = exported(path, marker).splitlines()
+                found = sources._classify(read[0], lock) if len(read) == 1 else None
+                if found is None or found.key != f"evil @ path:{path}":
+                    lost.append((path, marker))
+    assert lost == []
+
+
+@pytest.mark.parametrize("path", ["a;b", "a#b", "a #b", "a ;b", "a%20b", "a\\b", "é ? 'q'"])
+def test_a_path_the_export_carries_is_read_from_its_line(parse, path):
+    for marker in ("", " ; sys_platform == 'linux'"):
+        found = parse(exported(path, marker), lock=locked_path(path))
+        assert seen(found) == [(f"evil @ path:{path}", "source-unreadable")]
+
+
+@pytest.mark.parametrize("line, path", [
+    ("..", ".."), ("../..", "../.."), ("-e ..", ".."), (".. ; sys_platform == 'linux'", ".."),
+])
+def test_a_parent_directory_is_a_path(parse, line, path):
+    """uv writes it with no slash after it."""
+    lock = lock_text(package("outer", f'{{ directory = "{path}" }}'))
+    assert seen(parse(line, lock=lock)) == [(f"outer @ path:{path}", "source-unreadable")]
+
+
+@pytest.mark.parametrize("source, more", [
+    ('{ path = "members/mem.whl" }', 'wheels = [{ hash = "sha256:1" }]'),
+    ('{ path = "." }', 'sdist = { hash = "sha256:1" }'),
+])
+def test_an_archive_is_never_its_own_code_whatever_it_is_called(parse, source, more):
+    lock = lock_text(package("mem", source, more), members=("mem",))
+    path = "members/mem.whl" if "whl" in source else "."
+    assert seen(parse(f"./{path}" if path != "." else ".", lock=lock)) == [
+        (f"mem @ path:{path}#sha256=1", "source-unreadable")]
+    assert f"mem @ path:{path}#sha256=1" in sources.baseline(tomllib.loads(lock)).keys
+
+
+@pytest.mark.parametrize("source, more", [
+    ('{ directory = "d\\u001b[2K" }', ""),
+    ('{ path = "d\\u001b[2K.whl" }', 'wheels = [{ hash = "sha256:1\\u001b" }]'),
+    ('{ url = "https://h/\\u001b[2K" }', ""),
+])
+def test_nothing_in_a_key_is_acted_on_by_a_terminal(parse, source, more):
+    lock = lock_text(package("odd\\u001b", source, more))
+    keys = sources.baseline(tomllib.loads(lock)).keys
+    found = parse("odd @ https://h/\x1b[2K", lock=lock)
+    assert all(key.isprintable() for key in [*keys, *(s.key for s in found)])
+
+
+# --- what a base lock pins -------------------------------------------------------
+
+@pytest.mark.parametrize("name, source, members", [
+    ("proj", '{ editable = "." }', ()),
+    ("mem", '{ editable = "mem" }', ("mem",)),
+    # Claimed, so never judged, wherever it lies.
+    ("out", '{ editable = "../out" }', ("out",)),
+    ("virt", '{ virtual = "virt" }', ()),
+    ("odd", '{ directory = "vend\\u001b" }', ()),
+])
+def test_what_was_never_judged_is_not_pinned(name, source, members):
+    lock = lock_text(package(name, source), members=members)
+    assert sources.baseline(tomllib.loads(lock)).keys == frozenset()
