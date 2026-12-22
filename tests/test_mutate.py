@@ -180,3 +180,36 @@ def test_the_working_tree_is_not_modified(mutate):
     before = contents()
     mutate(CAUGHT, ("breaks-it", "calc.py", "a + b", "a +"))
     assert contents() == before
+
+
+# --- the module's own tests run first ---------------------------------------
+
+def another(mutate, body: str) -> None:
+    """A test file that is not named for the module."""
+    (mutate.root / "tests" / "test_other.py").write_text(body)
+
+
+def test_what_the_modules_own_tests_catch_is_not_put_to_the_rest(mutate, tmp_path):
+    ran = tmp_path / "ran"
+    another(mutate, f"def test_other():\n    open({str(ran)!r}, 'a').write('x')\n")
+    code, out = mutate(CAUGHT)
+    assert (code, "1 of 1 mutants caught" in out) == (0, True), out
+    # Once, on the unmodified code.
+    assert ran.read_text() == "x"
+
+
+def test_what_only_another_file_catches_is_caught(mutate):
+    (mutate.root / "tests" / "test_calc.py").write_text("def test_nothing():\n    pass\n")
+    another(mutate, "from supply_chain_guards.calc import add\n\n"
+                    "def test_add():\n    assert add(2, 3) == 5\n")
+    code, out = mutate(CAUGHT)
+    assert (code, "1 of 1 mutants caught" in out) == (0, True), out
+
+
+def test_own_tests_that_cannot_pass_by_themselves_catch_nothing(mutate):
+    """They would pass among the others and fail alone, on any mutant and on none."""
+    (mutate.root / "tests" / "test_calc.py").write_text(
+        "import sys\n\ndef test_add():\n    assert 'test_other' in sys.modules\n")
+    another(mutate, "def test_other():\n    pass\n")
+    code, out = mutate(CAUGHT)
+    assert_refused(code, out)
