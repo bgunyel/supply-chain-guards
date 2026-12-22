@@ -24,7 +24,7 @@ It comes in three parts:
 Once per machine, with GuardDog and osv-scanner beside it:
 
 ```bash
-uv tool install git+https://github.com/bgunyel/supply-chain-guards@supply-chain-guards--v0.1.2
+uv tool install git+https://github.com/bgunyel/supply-chain-guards@supply-chain-guards--v0.1.3
 uv tool install guarddog
 brew install osv-scanner   # or a release binary from github.com/google/osv-scanner
 ```
@@ -85,7 +85,7 @@ rule fired, not what it matched.
 ```yaml
 jobs:
   supply-chain:
-    uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.1.2
+    uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.1.3
 ```
 
 OSV reads the whole lock on every run. GuardDog reads, on a pull request,
@@ -110,7 +110,7 @@ on:
 
 jobs:
   supply-chain:
-    uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.1.2
+    uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.1.3
 ```
 
 The run finds; fixing is `supply-chain-guards upgrade-safe` on the next
@@ -187,8 +187,8 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-128 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
-with no network and no access to the real cache. A mutation check plants 41
+231 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+with no network and no access to the real cache. A mutation check plants 163
 known defects in the code, one at a time, and requires the tests to catch
 each one. Both run on every push to a `dev-NN` branch, and the gate itself
 runs on this repository's own lock.

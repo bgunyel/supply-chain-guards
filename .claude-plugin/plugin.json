@@ -1,6 +1,6 @@
 {
   "name": "supply-chain-guards",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Review GuardDog findings and record waivers; installs agent-guards with it",
   "author": {
     "name": "Bertan Günyel"
