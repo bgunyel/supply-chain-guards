@@ -127,6 +127,27 @@ def test_unreadable_reports_are_returned_not_skipped(isolated_cache):
     assert reasons["anonymous.json"] == f"no {gc.REPORT_PROVENANCE_KEY}.cache_key"
 
 
+@pytest.mark.parametrize("bad, reason", [
+    *((bad, "'risks' is missing or not a list") for bad in (None, {}, "threat-x")),
+    *((bad, "'risks' holds something that is not an object")
+      for bad in (["threat-x"], [None], [["x"]], [1], [risk("low"), "threat-x"])),
+])
+def test_a_report_whose_risks_cannot_be_judged_is_unreadable(bad, reason):
+    """It can come from outside the wrapper, which would not have stored it."""
+    path = store("odd", "1.0", clean_report("odd", risks=bad))
+    store("p", "1.0", finding_report("p", risk("high")))
+    reports, unreadable = gr.stored_reports()
+    assert [r.key for r in reports] == ["p==1.0@2.9.0"]
+    assert unreadable == [(path, reason)]
+
+
+def test_a_report_without_risks_is_unreadable():
+    report = clean_report("odd")
+    del report["risks"]
+    path = store("odd", "1.0", report)
+    assert gr.stored_reports() == ([], [(path, "'risks' is missing or not a list")])
+
+
 def test_the_key_comes_from_the_report_not_its_filename():
     """A filename is sanitised, so it can differ from the key it was made from."""
     path = store("evil", "1.0/x", finding_report("evil", risk("high")))

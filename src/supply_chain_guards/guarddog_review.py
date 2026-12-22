@@ -53,6 +53,7 @@ from supply_chain_guards.guarddog_cached import (
     cache_path,
     reports_dir,
     risk_label,
+    risks_problem,
     severity_blocks,
 )
 
@@ -101,14 +102,15 @@ def review_subject(report: dict) -> list[dict]:
     defect. `google-genai`'s high-severity steganography risk and the string
     `eval(` inside the word `Retrieval(` are the same finding seen from the
     two halves of the report; only together do they support a decision.
+
+    `stored_reports` has already refused a report whose `risks` cannot be
+    judged, so nothing is filtered out here.
     """
     matches = report.get("results")
     matches = matches if isinstance(matches, dict) else {}
 
     subject = []
-    for risk in report.get("risks") or []:
-        if not isinstance(risk, dict):
-            continue
+    for risk in report["risks"]:
         rule = risk_label(risk)
         matched = sorted({
             str(m.get("match"))
@@ -197,6 +199,11 @@ def stored_reports() -> tuple[list[Report], list[tuple[Path, str]]]:
             # The filename is sanitised and may carry a disambiguating
             # digest, so it is not a reliable key. Say so instead of guessing.
             unreadable.append((path, f"no {REPORT_PROVENANCE_KEY}.cache_key"))
+            continue
+        problem = risks_problem(report)
+        if problem:
+            # The wrapper stores no such report, but one can be imported.
+            unreadable.append((path, problem))
             continue
         readable.append(Report(path, str(key), report))
 

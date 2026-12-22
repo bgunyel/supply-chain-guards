@@ -33,9 +33,9 @@ GuardDog derives for us and does not churn.
 
 The same failure must not be possible twice, so **anything this wrapper
 does not understand blocks rather than passes**: an unrecognised severity
-is treated as blocking, and a completed scan whose report has no `risks`
-is INCOMPLETE rather than clean. A gate that stops understanding its
-input has to say so.
+is treated as blocking, and a report whose `risks` is missing, is not a
+list or holds anything but objects is INCOMPLETE rather than clean. A gate
+that stops understanding its input has to say so.
 
 The verdict is computed when an entry is read, not when it is written, so
 changing `BLOCKING_SEVERITY` or accepting a finding re-decides every
@@ -62,6 +62,9 @@ heal itself, and a permanent one should keep saying so. A scan that never
 returns at all is one of those transient failures, so each one is given
 `SCAN_TIMEOUT_SECONDS` and then killed: a sweep that blocks forever on a
 dead socket reports nothing, caches nothing and heals nothing.
+
+A cached entry that cannot be judged, because the file was damaged or
+edited by hand, counts as not cached: its package is scanned again.
 
 Raw reports
 -----------
@@ -169,9 +172,10 @@ INCOMPLETE = "incomplete"
 #: which is the exit-code trap one level up.
 #:
 #: `risks` is required on the same terms and for the same reason: a completed
-#: scan that reports no `risks` at all is a report this wrapper cannot read,
-#: not a clean package. That is what stops a future rename from repeating the
-#: silent-inert-gate failure.
+#: scan that reports no `risks` at all, or puts something in it that is not an
+#: object, is a report this wrapper cannot read, not a clean package. That is
+#: what stops a future rename from repeating the silent-inert-gate failure.
+#: Only a failed scan may lack it, and then `results` is missing too.
 #:
 #: `results` is deliberately not in either category. GuardDog omits it
 #: entirely from a report whose scan failed, so requiring it unconditionally
@@ -477,14 +481,47 @@ def parse_requirements(path: Path) -> list[tuple[str, str]]:
     return pairs
 
 
+def risks_problem(holder: dict) -> str | None:
+    """Why the `risks` of a report or a cache entry cannot be judged, if so.
+
+    Every element counts. Dropping the ones that are not objects would judge
+    the package on the rest, and call it clean when there is no rest.
+    """
+    risks = holder.get(RISKS_KEY)
+    if not isinstance(risks, list):
+        return f"{RISKS_KEY!r} is missing or not a list"
+    if not all(isinstance(risk, dict) for risk in risks):
+        return f"{RISKS_KEY!r} holds something that is not an object"
+    return None
+
+
+def entry_problem(entry: object) -> str | None:
+    """Why a cache entry cannot be judged, or None for one that can.
+
+    This wrapper never writes such an entry, so it takes a damaged or
+    hand-edited cache. The sweep scans the package again.
+    """
+    if not isinstance(entry, dict):
+        return "it is not an object"
+    if not isinstance(entry.get(ERRORS_KEY), dict):
+        return f"{ERRORS_KEY!r} is missing or not an object"
+    return risks_problem(entry)
+
+
+def _entry_errors(entry: object) -> dict:
+    """The errors of an entry that may be damaged: none, if they cannot be read."""
+    errors = entry.get(ERRORS_KEY) if isinstance(entry, dict) else None
+    return dict(errors) if isinstance(errors, dict) else {}
+
+
+def _refusal(detail: str) -> str:
+    return (f"unrecognised report shape — {detail}; "
+            f"refusing to read this as a completed scan")
+
+
 def _unreadable(detail: str) -> dict:
     """A report we cannot interpret is a failed scan, never an empty one."""
-    return {
-        "issues": 0,
-        "errors": {"guarddog-cached": f"unrecognised report shape — {detail}; "
-                                      f"refusing to read this as a completed scan"},
-        "risks": [],
-    }
+    return {"issues": 0, "errors": {"guarddog-cached": _refusal(detail)}, "risks": []}
 
 
 def _pypi_release_key(version: str) -> str | None:
@@ -571,16 +608,21 @@ def _scan_once(name: str, version: str,
             ), None
         results = {}
 
-    # The verdict rests on `risks`, so its absence from a scan that claims to
-    # have completed is unreadable rather than reassuring — the gate must not
-    # be able to pass a package by failing to find the field it judges on.
+    # The verdict rests on `risks`, so a report whose `risks` cannot be judged
+    # is unreadable rather than reassuring — the gate must not be able to pass
+    # a package by failing to find the field it judges on. The one report
+    # allowed to lack it is the failed scan above, which has errors and
+    # neither key.
+    #
+    # The refusal goes beside GuardDog's own errors, not in their place: they
+    # say what else went wrong, and a waiver for one of them must not clear
+    # this. The risks that can be read are kept, so that a waiver for the
+    # refusal does not clear a finding along with it.
+    problem = risks_problem(report)
+    if problem and (RISKS_KEY in report or RESULTS_KEY in report):
+        errors.setdefault("guarddog-cached", _refusal(problem))
     risks = report.get(RISKS_KEY)
     if not isinstance(risks, list):
-        if not errors:
-            return _unreadable(
-                f"{RISKS_KEY!r} is missing or not a list on a scan that "
-                f"reported no errors"
-            ), None
         risks = []
 
     if proc.returncode != 0:
@@ -708,12 +750,18 @@ def verdict_for(entry: dict, waived: set[str]) -> tuple[str, list[str]]:
 
     Returns the verdict and the identifiers that caused it, so the caller
     can say *why* rather than only *what*.
+
+    An entry that cannot be judged is INCOMPLETE whatever is waived: a waiver
+    accepts a finding, and nobody can say what this entry found.
     """
-    unrun = sorted(set(entry.get("errors") or {}) - waived)
+    if entry_problem(entry):
+        return INCOMPLETE, sorted(set(_entry_errors(entry)) - waived | {"guarddog-cached"})
+
+    unrun = sorted(set(entry["errors"]) - waived)
     if unrun:
         return INCOMPLETE, unrun
 
-    risks = [risk for risk in (entry.get("risks") or []) if isinstance(risk, dict)]
+    risks = entry["risks"]
     # A waiver names either the threat rule or the rolled-up risk, so that a
     # reviewer can accept one detection or a whole category deliberately.
     live = [
@@ -734,19 +782,26 @@ def verdict_for(entry: dict, waived: set[str]) -> tuple[str, list[str]]:
 def render(label: str, entry: dict, verdict: str, rules: list[str]) -> str:
     """Human-readable detail for one package, from the stored facts."""
     lines = []
+    problem = entry_problem(entry)
     if verdict == INCOMPLETE:
+        errors = _entry_errors(entry)
+        if problem:
+            errors["guarddog-cached"] = f"unusable cache entry — {problem}"
         lines.append(f"  ⚠ INCOMPLETE — {label} was not fully checked:")
         for rule in rules:
-            lines.append(f"      {rule}: {entry['errors'][rule]}")
+            lines.append(f"      {rule}: {errors.get(rule, 'no message recorded')}")
     elif verdict == BLOCKED:
         lines.append(f"  ✗ BLOCKED — {label} matched {', '.join(rules)}")
+
+    if problem:
+        return "\n".join(lines)  # nothing below can be read from it
 
     score = entry.get("risk_score") or {}
     if score.get("label") and score.get("label") != "no_risks_detected":
         # Shown, not acted on — see `_kept_score`.
         lines.append(f"  · GuardDog score {score.get('score')}/10 ({score['label']})")
 
-    for risk in sorted((entry.get("risks") or []),
+    for risk in sorted(entry["risks"],
                        key=lambda r: (risk_label(r), str(r.get("threat_location") or ""))):
         name = risk_label(risk)
         marker = "✗" if verdict == BLOCKED and name in rules else "·"
@@ -825,6 +880,8 @@ def main(argv: list[str]) -> int:
             waived = waived_rules(accepted, name, version)
 
             entry = entries.get(key)
+            if entry_problem(entry):
+                entry = None  # absent or damaged: either way there is no result to reuse
             if entry is None and budget is not None and time.monotonic() - started >= budget:
                 # Keep going rather than break: cached packages cost nothing
                 # and the report is more use when it says what *is* known.

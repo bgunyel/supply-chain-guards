@@ -98,6 +98,44 @@ def test_no_errors_and_no_risks_is_clean():
     assert gc.verdict_for({"errors": {}, "risks": []}, set()) == (gc.CLEAN, [])
 
 
+#: What `risks` can hold that is not a risk.
+NOT_RISKS = ("threat-x", None, ["x"], 1)
+
+#: Entries the wrapper never writes, so a damaged or hand-edited cache.
+DAMAGED = [
+    "an entry", ["an entry"], 1, {},
+    {"risks": []}, *({"errors": bad, "risks": []} for bad in (None, [], ["a"], "a")),
+    {"errors": {}}, *({"errors": {}, "risks": bad} for bad in (None, {}, "threat-x")),
+    *({"errors": {}, "risks": [item]} for item in NOT_RISKS),
+    {"errors": {}, "risks": [risk("low"), "threat-x"]},
+    {"errors": {"a": "boom"}, "risks": ["threat-x"]},
+]
+
+
+@pytest.mark.parametrize("waived", [
+    set(), {"a"}, {"a", "guarddog-cached", "threat-x", "threat-network-exfiltration"}])
+@pytest.mark.parametrize("entry", [None, *DAMAGED])
+def test_a_damaged_entry_is_incomplete_whatever_is_waived(entry, waived):
+    verdict, rules = gc.verdict_for(entry, waived)
+    assert verdict == gc.INCOMPLETE
+    assert "guarddog-cached" in rules
+    shown = gc.render("pkg==1.0", entry, verdict, rules)
+    assert "INCOMPLETE — pkg==1.0 was not fully checked" in shown
+    assert "guarddog-cached: unusable cache entry" in shown
+
+
+def test_a_damaged_entry_still_names_the_rules_that_did_not_run():
+    entry = {"errors": {"a": "boom", "b": "bang"}, "risks": None}
+    verdict, rules = gc.verdict_for(entry, {"b"})
+    assert (verdict, rules) == (gc.INCOMPLETE, ["a", "guarddog-cached"])
+    assert "a: boom" in gc.render("pkg==1.0", entry, verdict, rules)
+
+
+def test_an_incomplete_verdict_is_shown_when_its_rule_has_no_message():
+    shown = gc.render("pkg==1.0", {"errors": {}, "risks": []}, gc.INCOMPLETE, ["a"])
+    assert "a: no message recorded" in shown
+
+
 # --- reading the requirements file -----------------------------------------
 
 def test_parse_requirements(tmp_path):
@@ -373,6 +411,41 @@ def test_output_the_wrapper_cannot_read_is_a_failed_scan(guarddog, raw, fragment
     assert fragment in entry["errors"]["guarddog-cached"]
     assert gc.verdict_for(entry, set())[0] == gc.INCOMPLETE
     assert not gc.reports_dir().exists()
+
+
+#: Every shape of `risks` that is there and cannot be judged.
+BAD_RISKS = [None, {}, "threat-x", *([item] for item in NOT_RISKS),
+             [risk("low"), "threat-x"], ["threat-x", risk("low")]]
+
+
+@pytest.mark.parametrize("errors", [{}, {"a": "boom", "b": "bang"}])
+@pytest.mark.parametrize("bad", BAD_RISKS)
+def test_risks_that_cannot_be_judged_refuse_the_report(guarddog, errors, bad):
+    """Whatever else went wrong, and with GuardDog's own errors kept."""
+    guarddog.answer("pkg", "1.0.1", clean_report("pkg", errors=errors, risks=bad))
+    entry = gc.scan_package("pkg", "1.0.1", "2.9.0")
+    refusal = entry["errors"].pop("guarddog-cached")
+    assert "unrecognised report shape" in refusal and "'risks'" in refusal
+    assert entry["errors"] == errors
+    assert not gc.reports_dir().exists()
+
+
+@pytest.mark.parametrize("results", [{}, None, []])
+def test_missing_risks_beside_results_refuse_the_report(guarddog, results):
+    """GuardDog leaves both out when a scan fails, so one alone is a changed format."""
+    guarddog.answer("pkg", "1.0.1", {"issues": 0, "errors": {"a": "boom"}, "results": results})
+    entry = gc.scan_package("pkg", "1.0.1", "2.9.0")
+    assert set(entry["errors"]) == {"a", "guarddog-cached"}
+    assert "'risks' is missing" in entry["errors"]["guarddog-cached"]
+
+
+def test_a_refused_report_still_shows_the_risks_that_can_be_read(guarddog):
+    """Else a waiver for the refusal would clear a high risk nobody was shown."""
+    guarddog.answer("pkg", "1.0.1", clean_report("pkg", risks=["threat-x", risk("high")]))
+    entry = gc.scan_package("pkg", "1.0.1", "2.9.0")
+    assert gc.verdict_for(entry, set()) == (gc.INCOMPLETE, ["guarddog-cached"])
+    assert gc.verdict_for(entry, {"guarddog-cached"}) == (
+        gc.BLOCKED, ["threat-network-exfiltration"])
 
 
 @pytest.mark.parametrize("exit", FAILURES)
@@ -652,6 +725,55 @@ def test_an_incomplete_scan_fails_and_is_not_cached(guarddog, requirements):
     assert gc.load_cache()["entries"] == {}
     assert run(path) == 1
     assert guarddog.scans() == ["gone==1.2.3", "gone==1.2.3"]
+
+
+@pytest.mark.parametrize("report", [
+    *(clean_report("odd", risks=bad) for bad in BAD_RISKS),
+    *(clean_report("odd", errors={"a": "boom"}, risks=bad) for bad in BAD_RISKS),
+    {"issues": 0, "errors": {"a": "boom"}, "results": {}},
+])
+def test_a_refused_report_fails_the_sweep_and_is_not_kept(
+        guarddog, requirements, isolated_cache, capsys, report):
+    """A waiver for GuardDog's own error does not clear the refusal."""
+    guarddog.answer("odd", "1.0.1", report)
+    waive(isolated_cache, {"odd==1.0.1": ["a"]})
+    path = requirements("odd==1.0.1")
+    for _ in range(2):
+        assert run(path) == 1
+        assert "INCOMPLETE odd==1.0.1  (guarddog-cached)" in capsys.readouterr().out
+    assert guarddog.scans() == ["odd==1.0.1"] * 2
+    assert gc.load_cache()["entries"] == {}
+    assert not gc.reports_dir().exists()
+
+
+def test_an_empty_risk_blocks(guarddog, requirements, capsys):
+    """An object with nothing in it is a risk of no known severity."""
+    guarddog.answer("odd", "1.0", clean_report("odd", risks=[{}]))
+    assert run(requirements("odd==1.0")) == 1
+    assert "BLOCKED    odd==1.0  (unnamed-risk)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("entry", [None, *DAMAGED])
+def test_a_damaged_cached_entry_is_rescanned_and_replaced(guarddog, requirements, capsys, entry):
+    gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"a==1.0@2.9.0": entry}})
+    guarddog.answer("a", "1.0", clean_report("a", risks=[risk("low")]))
+    path = requirements("a==1.0")
+    # With no time to scan it, it is as unscanned as any other package.
+    assert run(path, "--time-budget", "0") == gc.EXIT_UNFINISHED
+    assert "[skipped] a==1.0" in capsys.readouterr().out
+    assert guarddog.scans() == []
+    assert run(path) == 0
+    assert "Summary: 0 cached, 1 scanned" in capsys.readouterr().out
+    assert gc.load_cache()["entries"]["a==1.0@2.9.0"]["risks"][0]["severity"] == "low"
+    assert run(path) == 0
+    assert guarddog.scans() == ["a==1.0"]
+
+
+def test_a_damaged_cached_entry_does_not_pass_when_its_rescan_fails(guarddog, requirements):
+    gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"gone==1.2.3@2.9.0": {"errors": {}}}})
+    path = requirements("gone==1.2.3")
+    assert [run(path), run(path)] == [1, 1]
+    assert guarddog.scans() == ["gone==1.2.3"] * 2
 
 
 def test_a_trailing_zero_is_retried_without_it(guarddog):

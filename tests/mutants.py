@@ -34,8 +34,8 @@ MUTANTS = [
      "    report.setdefault(ERRORS_KEY, {})\n"
      "    if not isinstance(report.get(ERRORS_KEY), dict):\n        return _unreadable"),
     ("missing-risks-is-empty", "guarddog_cached.py",
-     '        if not errors:\n            return _unreadable(\n                f"{RISKS_KEY!r}',
-     '        if False:\n            return _unreadable(\n                f"{RISKS_KEY!r}'),
+     "    if problem and (RISKS_KEY in report or RESULTS_KEY in report):",
+     "    if problem and (RISKS_KEY in report or (errors and RESULTS_KEY in report)):"),
     ("exit-code-ignored", "guarddog_cached.py",
      "    if proc.returncode != 0:", "    if False:"),
     ("no-timeout", "guarddog_cached.py",
@@ -225,9 +225,9 @@ MUTANTS += [
      "    blocking = sorted({",
      "    if len(live) < len(risks):\n        live = []\n    blocking = sorted({"),
     ("one-waiver-clears-every-error", "guarddog_cached.py",
-     '    unrun = sorted(set(entry.get("errors") or {}) - waived)',
-     '    unrun = sorted(set(entry.get("errors") or {}) - waived)\n'
-     '    if set(entry.get("errors") or {}) & waived:\n        unrun = []'),
+     '    unrun = sorted(set(entry["errors"]) - waived)',
+     '    unrun = sorted(set(entry["errors"]) - waived)\n'
+     '    if set(entry["errors"]) & waived:\n        unrun = []'),
 
     # --- what the cache may hold ---
     ("schema-3-read-as-current", "guarddog_cached.py", "CACHE_SCHEMA = 4", "CACHE_SCHEMA = 3"),
@@ -281,14 +281,14 @@ MUTANTS += [
     ("verdicts-not-counted", "guarddog_cached.py", "            tally[verdict] += 1\n", ""),
     ("cached-not-counted", "guarddog_cached.py", "                cached += 1\n", ""),
     ("findings-not-shown", "guarddog_cached.py",
-     '    for risk in sorted((entry.get("risks") or []),', "    for risk in sorted([],"),
+     '    for risk in sorted(entry["risks"],', "    for risk in sorted([],"),
     ("cached-findings-not-shown", "guarddog_cached.py",
      '                print(f"[cached] {label}", flush=True)\n',
      '                print(f"[cached] {label}", flush=True)\n'
      "                if verdict_for(entry, waived)[0] == ADVISORY:\n"
      "                    tally[ADVISORY] += 1\n                    continue\n"),
     ("error-message-not-shown", "guarddog_cached.py",
-     "lines.append(f\"      {rule}: {entry['errors'][rule]}\")", "pass"),
+     "lines.append(f\"      {rule}: {errors.get(rule, 'no message recorded')}\")", "pass"),
 
     # --- the review ledger ---
     ("ledger-key-always-from-filename", "guarddog_review.py",
@@ -503,4 +503,67 @@ MUTANTS += [
     ("upgrade-ignores-uvs-exit", "cli.py",
      '    return run("uv", "sync", "--all-groups", "--upgrade", "--exclude-newer", cutoff)',
      '    run("uv", "sync", "--all-groups", "--upgrade", "--exclude-newer", cutoff)\n    return 0'),
+]
+
+MUTANTS += [
+    # --- a report whose risks cannot be judged ---
+    ("odd-risk-dropped-from-a-report", "guarddog_cached.py",
+     "    if problem and (RISKS_KEY in report",
+     '    if problem and "holds" not in problem and (RISKS_KEY in report'),
+    ("only-the-first-risk-checked", "guarddog_cached.py",
+     "isinstance(risk, dict) for risk in risks)", "isinstance(risk, dict) for risk in risks[:1])"),
+    ("risks-not-checked-beside-errors", "guarddog_cached.py",
+     "    if problem and (RISKS_KEY in report", "    if problem and not errors and (RISKS_KEY in report"),
+    ("missing-risks-beside-results-and-errors-pass", "guarddog_cached.py",
+     "    if problem and (RISKS_KEY in report or RESULTS_KEY in report):",
+     "    if problem and (RISKS_KEY in report or not errors):"),
+    ("failed-download-called-unreadable", "guarddog_cached.py",
+     "    if problem and (RISKS_KEY in report or RESULTS_KEY in report):", "    if problem:"),
+    ("refusal-replaces-guarddogs-errors", "guarddog_cached.py",
+     'errors.setdefault("guarddog-cached", _refusal(problem))',
+     'errors = {"guarddog-cached": _refusal(problem)}'),
+    ("refusal-drops-the-readable-risks", "guarddog_cached.py",
+     "    if not isinstance(risks, list):\n        risks = []", "    if problem:\n        risks = []"),
+    ("empty-risk-dropped", "guarddog_cached.py",
+     "for risk in risks if isinstance(risk, dict)\n        ],",
+     "for risk in risks if isinstance(risk, dict) and risk\n        ],"),
+
+    # --- a cache entry that cannot be judged ---
+    ("damaged-entry-not-rescanned", "guarddog_cached.py",
+     "            if entry_problem(entry):\n", "            if False:\n"),
+    ("damaged-entry-not-replaced", "guarddog_cached.py",
+     "                    entries[key] = entry\n",
+     "                    entries.setdefault(key, entry)\n"),
+    ("damaged-entry-scanned-past-the-budget", "guarddog_cached.py",
+     "            if entry is None and budget is not None",
+     "            if key not in entries and budget is not None"),
+    ("entry-that-is-not-an-object-crashes", "guarddog_cached.py",
+     '    if not isinstance(entry, dict):\n        return "it is not an object"\n', ""),
+    ("entry-without-errors-passes", "guarddog_cached.py",
+     '        return f"{ERRORS_KEY!r} is missing or not an object"\n',
+     '        entry["errors"] = {}\n'),
+    ("entry-without-readable-risks-passes", "guarddog_cached.py",
+     "    return risks_problem(entry)\n",
+     '    entry["risks"] = [r for r in entry.get("risks") or [] if isinstance(r, dict)]\n'
+     "    return None\n"),
+    ("waiver-clears-a-damaged-entry", "guarddog_cached.py",
+     "    if entry_problem(entry):\n        return INCOMPLETE",
+     '    if "guarddog-cached" in waived:\n        return CLEAN, []\n'
+     "    if entry_problem(entry):\n        return INCOMPLETE"),
+    ("damaged-entry-hides-its-errors", "guarddog_cached.py",
+     'sorted(set(_entry_errors(entry)) - waived | {"guarddog-cached"})', '["guarddog-cached"]'),
+    ("damage-not-explained", "guarddog_cached.py",
+     '            errors["guarddog-cached"] = f"unusable cache entry — {problem}"', "            pass"),
+    ("damaged-entry-crashes-the-output", "guarddog_cached.py",
+     '    if problem:\n        return "\\n".join(lines)', '    if False:\n        return "\\n".join(lines)'),
+    ("rule-without-a-message-crashes-the-output", "guarddog_cached.py",
+     "errors.get(rule, 'no message recorded')", "errors[rule]"),
+
+    # --- a stored report whose risks cannot be judged ---
+    ("review-drops-an-odd-report", "guarddog_review.py",
+     "            unreadable.append((path, problem))\n            continue\n", "            continue\n"),
+    ("review-reads-odd-risks", "guarddog_review.py",
+     "        if problem:\n",
+     '        if problem:\n            report["risks"] = [r for r in report.get("risks") or []\n'
+     "                               if isinstance(r, dict)]\n        if False:\n"),
 ]
