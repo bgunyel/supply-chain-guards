@@ -106,9 +106,6 @@ GIT_SCHEMES = ("https", "ssh")
 #: A full SHA-1 commit hash: no branch, tag or abbreviation.
 COMMIT_RE = re.compile(r"[0-9a-fA-F]{40}")
 
-# A line comes from a lock that a pull request can write, so no pattern here may
-# cost more than the line's length: two neighbours that could share the same
-# characters between them make it cost the square, or double with each repeat.
 #: PyPI, the one index whose releases GuardDog reads. uv keeps a trailing slash
 #: that a project's configuration has, and lower-cases the host and drops
 #: `:443` itself, so any other spelling is another index.
@@ -120,11 +117,17 @@ _PYPI_FILE_RE = re.compile(
     r"https://files\.pythonhosted\.org/packages/[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{60}/"
     r"([^/\\?#\s]+)")
 _SHA256_RE = re.compile(r"sha256:[0-9a-f]{64}")
+# What a file's name from a lock may hold to be shown: nothing that a user,
+# password or query of a URL is told apart by.
+_SHOWN_NAME_RE = re.compile(r"[A-Za-z0-9._+!-]+")
 
 #: The way out of a PyPI entry with a file that is not PyPI's.
 _WAY_OUT = ("Find out how this entry got into uv.lock; then `uv lock --upgrade-package "
             "{name}` or `uv lock --upgrade` lists PyPI's files in it")
 
+# A line comes from a lock that a pull request can write, so no pattern here may
+# cost more than the line's length: two neighbours that could share the same
+# characters between them make it cost the square, or double with each repeat.
 _NAME = r"([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\]\s*)?"
 # Whatever follows a marker's `;` is the marker's.
 _REGISTRY_RE = re.compile(_NAME + r"==\s*([^\s;]+)(?:\s*;.*|(?:\s+--hash[= ]\S+)*)")
@@ -338,14 +341,16 @@ def _local(name: str, source: dict, package: dict, line: str) -> Source:
 # --- registry releases ---------------------------------------------------------
 
 def _from_registry(source: object) -> bool:
-    """Whether an entry with this `source` pins a registry package.
+    """Whether an entry with this `source` counts as a registry package.
 
-    Anything whose source is not one of the other kinds, so that a kind nobody
-    has heard of cannot be passed over. A `registry` key counts whatever stands
-    beside it, since uv exports a pin for such an entry.
+    Every one does whose source is not exactly one of the other kinds, so that
+    a kind nobody has heard of, or two kinds, cannot be passed over. uv writes
+    a URL's `subdirectory` beside it, which is no second kind.
     """
-    return not (isinstance(source, dict) and "registry" not in source
-                and any(kind in source for kind in _NOT_REGISTRY_KINDS))
+    if not isinstance(source, dict):
+        return True
+    kinds = set(source) - ({"subdirectory"} if "url" in source else set())
+    return not (len(kinds) == 1 and kinds <= set(_NOT_REGISTRY_KINDS))
 
 
 def _registry_entries(data: dict):
@@ -382,31 +387,40 @@ def _listed_files(package: dict) -> list[tuple[str, str, object]]:
 
 
 def _file_name(table: object) -> str | None:
-    """The distribution file a table names, if that much is safe to show.
+    """The file a table names, if that much is safe to show.
 
-    Only what parses as a distribution's file name is given, so that no user,
-    password or token in a URL can be taken for one.
+    The last part of its URL or path, decoded once, unless that URL is a host
+    and nothing after it, where the part would be the host with whatever user
+    and password stand before it.
     """
     if not isinstance(table, dict):
         return None
     where = table.get("url") or table.get("path") or table.get("filename")
     if not isinstance(where, str):
         return None
-    name = unquote(re.split(r"[?#]", where, maxsplit=1)[0].rpartition("/")[2])
-    for parse in (parse_wheel_filename, parse_sdist_filename):
-        try:
-            parse(name)
-        except ValueError:
-            continue
-        return name
-    return None
+    where = re.split(r"[?#]", where, maxsplit=1)[0]
+    host = re.match(r"(?:[A-Za-z][A-Za-z0-9+.-]*:)?//", where)
+    if host and "/" not in where[host.end():]:
+        return None
+    name = unquote(where.rpartition("/")[2])
+    return name if _SHOWN_NAME_RE.fullmatch(name) else None
 
 
 def _held(package: dict) -> frozenset[tuple[str, str]]:
-    """(file name, hash) of every file of an entry that has both."""
-    found = ((_file_name(table), table) for _, _, table in _listed_files(package))
-    return frozenset((name, str(table["hash"])) for name, table in found
-                     if name and table.get("hash"))
+    """(file name, hash) of every file of an entry that has a URL and a hash.
+
+    For comparing only, and never shown: no file may drop out of it for having
+    a name that is not safe to show.
+    """
+    return frozenset(
+        (unquote(table["url"].rpartition("/")[2]), table["hash"])
+        for _, _, table in _listed_files(package)
+        if isinstance(table, dict) and isinstance(table.get("url"), str)
+        and isinstance(table.get("hash"), str))
+
+
+def _is_sha256(digest: object) -> bool:
+    return isinstance(digest, str) and bool(_SHA256_RE.fullmatch(digest))
 
 
 def _refused_file(listed: str, table: object, name: str, version: str) -> str | None:
@@ -435,10 +449,14 @@ def _refused_file(listed: str, table: object, name: str, version: str) -> str | 
         same = False
     if not same:
         return "it is a file of another version"
-    digest = table.get("hash")
-    if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+    if not _is_sha256(table.get("hash")):
         return "it has no sha256 hash"
     return None
+
+
+def _may_hold_a_secret(text: str) -> bool:
+    """Whether what is not clearly a URL reads like one with a user or query."""
+    return "?" in text or "@" in text.partition(":")[2]
 
 
 def _shown_index(index: object) -> str | None:
@@ -450,12 +468,14 @@ def _shown_index(index: object) -> str | None:
     if not isinstance(index, str) or not index:
         return None
     if "://" not in index and not index.startswith("//"):
-        return printable(index)
+        return None if _may_hold_a_secret(index) else printable(index)
     try:
         parts = urlsplit(index)
         # Raises for `user:pass?…`, which reads as a host with a port otherwise.
         parts.port
     except ValueError:
+        return None
+    if not parts.netloc and _may_hold_a_secret(parts.path):
         return None
     host = parts.netloc.rpartition("@")[2].lower()
     return printable(f"{parts.scheme}://{host}{parts.path.rstrip('/')}")
@@ -486,7 +506,7 @@ def _judge(name: str, version: str, package: dict) -> Source:
     if files and not bad:
         return Source(REGISTRY, pin, pin, name, version, files=_held(package))
     said = [f"{printable(filename or place)}: {why}" for filename, place, why in bad]
-    lead = ("uv.lock names PyPI, and lists files PyPI does not serve for this release"
+    lead = ("uv.lock names PyPI, and lists files that do not pass for PyPI's of this release"
             if bad else "uv.lock names PyPI and lists no file for it")
     return _not_scanned(name, version, key, UNIDENTIFIED, "\n          ".join(
         [lead, *said, _WAY_OUT.format(name=printable(name))]))
@@ -495,7 +515,7 @@ def _judge(name: str, version: str, package: dict) -> Source:
 def _other_index(name: str, version: str, key: str, files: list) -> Source:
     """A release from another index, named by that index and its files' hashes."""
     hashes = [table.get("hash") if isinstance(table, dict) else None for _, _, table in files]
-    if not files or not all(isinstance(h, str) and _SHA256_RE.fullmatch(h) for h in hashes):
+    if not files or not all(map(_is_sha256, hashes)):
         return _not_scanned(name, version, key, UNIDENTIFIED, (
             "uv.lock takes it from another index than PyPI, and without a sha256 for "
             "every file nothing says which files those are"))
@@ -508,7 +528,7 @@ def _other_index(name: str, version: str, key: str, files: list) -> Source:
                              "reads PyPI's release. Its files:", *listed]))
 
 
-def _unjudged(entry: Source, why: str) -> Source:
+def _unproven(entry: Source, why: str) -> Source:
     """A pin of the export that nothing says is PyPI's."""
     return _not_scanned(entry.name, entry.version, printable(entry.key), UNIDENTIFIED, why)
 
@@ -609,7 +629,7 @@ class _Lock:
             if entry.kind != REGISTRY:
                 told.append(entry)
             elif pin not in self.judged:
-                told.append(_unjudged(entry, "uv.lock has no registry entry for this pin"))
+                told.append(_unproven(entry, "uv.lock has no registry entry for this pin"))
             elif pin not in done:
                 done.add(pin)
                 told.extend(dict.fromkeys(
@@ -773,6 +793,9 @@ def parse_requirements(path: Path, lock: Path | None = None) -> list[Source]:
     if lock is None:
         return entries
     if read is None:
-        return [_unjudged(entry, "uv.lock cannot be read")
-                if entry.kind == REGISTRY else entry for entry in entries]
+        # An entry of its own too: the lock fails the run whatever it exports.
+        unread = Source(UNKNOWN, printable(lock.name), "", problem=(
+            UNIDENTIFIED, "not scanned: what it locks cannot be read"))
+        return [_unproven(entry, "uv.lock cannot be read")
+                if entry.kind == REGISTRY else entry for entry in entries] + [unread]
     return read.releases(entries) + read.uncarried

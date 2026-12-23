@@ -21,6 +21,10 @@ a record of *having looked* and a decision to *stop blocking* are different
 claims, and a bookkeeping file that could quietly clear a finding would be a
 second, weaker waiver mechanism with none of the first one's ceremony.
 
+A release `uv.lock` takes from another index than PyPI is never scanned, so it
+has no report and nothing here to review: its waiver is written from the key and
+the files the scan prints.
+
 What makes a review stale
 -------------------------
 A review is of a *report*, not of a package. The same code scanned by a

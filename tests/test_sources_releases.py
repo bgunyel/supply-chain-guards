@@ -63,7 +63,7 @@ def lock(*entries: str, head: str = "version = 1\n") -> str:
 
 
 def key(*digests: str, index: str = OTHER, pin: str = "demo==1.0") -> str:
-    """The waiver key of another index's release, computed as the brief states it."""
+    """The waiver key of another index's release, computed as the README states it."""
     text = "".join(f"{h}\n" for h in sorted({f"sha256:{d}" for d in digests}))
     return f"{pin} @ registry+{index}#files-sha256={hashlib.sha256(text.encode()).hexdigest()}"
 
@@ -317,7 +317,7 @@ def test_a_file_of_the_release_is_accepted_however_it_is_spelled(
 def test_the_file_and_the_condition_are_named_and_how_to_get_out(run, capsys):
     assert run(lock(entry(pypi(), pypi("evil-1.0-py3-none-any.whl"),
                           table(f"https://evil.example/{WHEEL}"),
-                          table("https://evil.example/nothing-to-read")))) == 1
+                          table("https://evil.example")))) == 1
     out = capsys.readouterr().out
     assert "evil-1.0-py3-none-any.whl: it is a file of another project" in out
     assert f"{WHEEL}: its URL is not a file URL of files.pythonhosted.org" in out
@@ -326,7 +326,7 @@ def test_the_file_and_the_condition_are_named_and_how_to_get_out(run, capsys):
     assert not re.search(r"uv lock(?! --upgrade)", out) and "evil.example" not in out
 
 
-def test_the_digest_is_the_one_the_brief_gives(run, capsys):
+def test_the_digest_is_the_one_issue_11_gives(run, capsys):
     assert run(lock(entry(pypi(SDIST, H2), pypi(digest=H1), index=OTHER))) == 1
     assert (f"demo==1.0 @ registry+{OTHER}#files-sha256={DIGEST_OF_H1_H2}"
             in capsys.readouterr().out)
@@ -617,3 +617,93 @@ def test_an_index_that_cannot_be_taken_apart_is_not_shown(run, capsys, index):
     assert run(lock(entry(pypi(), index=index))) == 1
     out = capsys.readouterr().out
     assert "demo==1.0 @ no registry  (source-unidentified)" in out and "pw9" not in out
+
+
+#: URLs whose last part reads as a file's name and holds a password or token.
+SECRET_AS_FILE = {
+    "user before a host that reads as an sdist": "https://u:pw9@host-1.0.tar.gz",
+    "a token for a host": "https://t0ken-1.0.tar.gz",
+    "a slash in the password": "https://u:x/pw9@host-1.0.tar.gz",
+    "no scheme": "//u:pw9@host-1.0.zip",
+    "an encoded at sign": "https://files.test/pw9%40host-1.0.tar.gz",
+}
+
+
+@pytest.mark.parametrize("index", [PYPI, OTHER], ids=["PyPI", "another index"])
+@pytest.mark.parametrize("url", SECRET_AS_FILE.values(), ids=SECRET_AS_FILE)
+def test_no_password_is_printed_as_a_files_name(run, isolated_cache, capsys, url, index):
+    assert run(lock(entry(table(url), index=index))) == 1
+    captured = capsys.readouterr()
+    for secret in ("pw9", "t0ken"):
+        assert secret not in captured.out + captured.err + stored(isolated_cache)
+
+
+@pytest.mark.parametrize("flags", FLOWS.values(), ids=FLOWS)
+@pytest.mark.parametrize("source", [
+    '{ virtual = "v", warehouse = "w" }', '{ virtual = "v", editable = "e" }',
+    '{ git = "https://h.test/p", url = "https://h.test/p.tar.gz" }',
+    '{ directory = "d", url = "https://h.test/p.tar.gz" }',
+    '{ editable = ".", git = "https://h.test/p" }',
+    '{ git = "https://h.test/p", subdirectory = "s" }',
+])
+def test_two_kinds_are_incomplete_without_a_registry_among_them(run, capsys, source, flags):
+    head = lock(entry(source=source))
+    assert run(head, *flags, base=head, lines=()) == 1
+    out = capsys.readouterr().out
+    assert "demo==1.0" in out and "Nothing to scan." not in out
+
+
+def test_a_url_source_with_a_subdirectory_is_one_kind(run, capsys):
+    head = lock(entry(source='{ url = "https://h.test/p.tar.gz", subdirectory = "s" }'))
+    assert run(head, lines=()) == 0
+
+
+@pytest.mark.parametrize("url", [
+    "https://user:pw9-1.0.zip", "https://h.test/x%3Ftoken%3Dpw9-1.0.tar.gz",
+    "https://h.test/u%3Apw9%40h-1.0.tar.gz",
+], ids=["password read as a version", "an encoded query", "an encoded user"])
+@pytest.mark.parametrize("index", [PYPI, OTHER], ids=["PyPI", "another index"])
+def test_no_secret_in_a_files_name_is_printed(run, capsys, url, index):
+    assert run(lock(entry(table(url), index=index))) == 1
+    assert "pw9" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["demo-1.0.whl", "demo-1.0.tar.bz2", "demo-1.0-py3.egg"])
+def test_a_file_name_that_does_not_parse_is_still_named(run, capsys, name):
+    assert run(lock(entry(pypi(name)))) == 1
+    assert f"{name}: its name is not that of a wheel" in capsys.readouterr().out
+    assert run(lock(entry(table(f"https://h.test/f/{name}"), index=OTHER))) == 1
+    assert f"{name}  sha256:{H1}" in capsys.readouterr().out
+
+
+def test_a_new_file_with_an_odd_name_is_still_a_change(run, capsys):
+    """Whatever may be printed of a name, every file counts in the comparison."""
+    base = lock(entry(pypi()))
+    head = lock(entry(pypi(), pypi("demo-1.0-py3-none-an~y.whl", H2)))
+    run(head, *CHANGED, base=base)
+    assert "1 of 1 packages are new or changed since base." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("index", [
+    "u:pw9@h.test/simple", "https:/u:pw9@h.test/simple", "https:\\\\u:pw9@h.test/simple",
+    "https:///u:pw9@h.test/simple", "https:/h.test/simple?token=pw9",
+])
+def test_an_index_that_is_nearly_a_url_is_not_shown(run, capsys, index):
+    assert run(lock(entry(pypi(), source=f"{{ registry = '{index}' }}"))) == 1
+    out = capsys.readouterr().out
+    assert "demo==1.0 @ no registry  (source-unidentified)" in out and "pw9" not in out
+
+
+def test_a_local_index_keeps_an_at_sign_in_its_path(run, capsys):
+    index = "/home/a@corp.test/links"
+    assert run(lock(entry(table(path=f"x/{WHEEL}"), index=index))) == 1
+    assert f"INCOMPLETE {key(H1, index=index)}  " in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("flags", FLOWS.values(), ids=FLOWS)
+@pytest.mark.parametrize("lines", [(), ("good==1.0",)], ids=["nothing exported", "a pin"])
+def test_a_lock_that_cannot_be_read_is_exit_1_whatever_is_exported(run, capsys, lines, flags):
+    entries = (entry(pypi("good-1.0-py3-none-any.whl"), name="good"),) if lines else ()
+    broken = "manifest = 1\n" + lock(*entries)
+    assert run(broken, *flags, lines=lines) == 1
+    assert "uv.lock  (source-unidentified)" in capsys.readouterr().out

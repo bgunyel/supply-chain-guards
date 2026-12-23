@@ -50,8 +50,8 @@ a pass: run it again, and the cache carries it on), and `--scan-timeout
 SECONDS` for one scan (for a git source, the fetch and the scan each get that
 long). `scan --changed-since REF` scans only what `uv.lock`
 did not pin at `REF`: a new version, a new source, or, for a PyPI release, a
-file it did not list. See [whose release a pin is](#whose-release-a-pin-is) for
-what it reports even so.
+file it did not list. A registry entry that can never be waived is reported even
+when `REF` had it: see [whose release a pin is](#whose-release-a-pin-is).
 
 Exit codes: 0 passed; 1 the gate failed; 2 the command cannot run here; 75
 unfinished; 130 interrupted; 143 terminated. Every ending of `upgrade-safe`
@@ -83,7 +83,8 @@ to scan the package. So the verdict is read from its report:
 
 A blocking finding is decided by a person, with `guarddog-review` and the
 `waiver-review` skill. A waiver goes in `~/.cache/guarddog-cached/accepted.json`,
-for one package version or one git commit. GuardDog's full report for every completed scan is
+for one package version, one git commit or one other index's files. GuardDog's
+full report for every completed scan is
 kept in `~/.cache/guarddog-cached/reports/`, because the cache stores where a
 rule fired, not what it matched.
 
@@ -131,6 +132,12 @@ another project's file included, while `source` still says PyPI.
 | another index, every file with a `sha256` | INCOMPLETE | yes, for that index and those hashes |
 | another index, a file without one, or no file | INCOMPLETE | no |
 | no source, an unknown kind, or two kinds | INCOMPLETE | no |
+
+**With `--changed-since`**, an entry that cannot be waived is reported even if
+`REF` has it unchanged. Another index's release is left out when `REF` has the
+same key, so only a full `scan` reports it. A PyPI release is left out when one
+entry of `REF`, of that name and version and from PyPI, lists every file it
+lists now, by filename and hash.
 
 The entries of the lock are judged, not only the export's lines, so one name and
 version locked from two indexes is one scan and one INCOMPLETE. A pin of the
@@ -210,8 +217,8 @@ PyPI release as well, by name and hash:
 | local directory | `name @ path:<path as in uv.lock>` |
 
 No user name, password, token or query of a URL is part of a key, or is shown.
-`<index>` is the index as in `uv.lock` without those or a fragment, its host in
-lower case and no trailing slash; a local index keeps its path. `<digest>` is
+`<index>` is the index as in `uv.lock`: a URL without those or a fragment, its
+host in lower case and with no trailing slash, a local index's path as written. `<digest>` is
 the SHA-256 of the entry's distinct hashes (`sha256:<hex>`), sorted, each
 followed by a newline, so a file added, removed or replaced needs a new waiver.
 The run prints the key, and each file with its hash.
@@ -228,7 +235,7 @@ it as `accepted unscanned`, not as clean.
 
 | Rule | Cause | Waivable |
 |---|---|---|
-| `source-unreadable` | an archive, a path that is not the repository's own, or a release from another index with a hash on every file | yes |
+| `source-unreadable` | an archive, a path that is not the repository's own, or a release from another index with a `sha256` on every file | yes |
 | `git-access-refused` | access refused, or the repository is private or does not exist | yes |
 | `git-submodule`, `git-lfs`, `git-outward-link` | content the checkout does not hold | yes |
 | `git-fetch-failed` | timeout, network, a commit the server does not have, anything else | no: run it again |
@@ -357,9 +364,9 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-1013 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+1056 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
-network and no access to the real cache. A mutation check plants 494
+network and no access to the real cache. A mutation check plants 503
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch,
 and the gate itself runs on this repository's own lock.

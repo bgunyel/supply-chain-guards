@@ -89,10 +89,10 @@ longer `--scan-timeout` if the scan ran out of time; fix the dependency for the
 others.
 A
 `source-unidentified` that says the export cannot carry a path is mended by
-renaming the folder. One that says `uv.lock` names PyPI and lists files PyPI
-does not serve for the release is a sign of a tampered lock: tell the user so,
-and that they should find out how the entry got there before `uv lock
---upgrade-package <name>` replaces it.
+renaming the folder. One that says `uv.lock` names PyPI and lists files that do
+not pass for PyPI's may be a tampered lock: tell the user the condition it gives
+for each file, and that they should find out how the entry got there before
+`uv lock --upgrade-package <name>` replaces it.
 
 A waiver for any rule in the table above names that rule under the source's
 key, and every later run still says the source was accepted without being
