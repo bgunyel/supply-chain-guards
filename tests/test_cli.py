@@ -33,9 +33,10 @@ def candidate_lock(*pins: str) -> str:
     return "# candidate\n" + toml_lock(*pins)
 
 
-#: What osv-scanner can end with that is not a pass: also its own "no packages
-#: found", and the codes that mean something else coming from this command.
-OSV_FAILURES = (*FAILURES, 75, 128, 130, 143)
+#: What osv-scanner or uv can end with that is not a pass: also the codes that
+#: mean something else coming from this command, and 128, which is osv-scanner's
+#: "no packages found".
+TOOL_FAILURES = (*FAILURES, 75, 128, 130, 143)
 
 OLD_LOCK = "# old\n" + toml_lock("a==1.0.1")
 NEW_LOCK = candidate_lock("a==1.0.1")
@@ -106,7 +107,7 @@ def test_a_command_is_required(capsys):
 
 # --- audit, scan, verify --------------------------------------------------------
 
-@pytest.mark.parametrize("exit, status", [(0, 0), *((exit, 1) for exit in OSV_FAILURES)])
+@pytest.mark.parametrize("exit, status", [(0, 0), *((exit, 1) for exit in TOOL_FAILURES)])
 def test_audit_runs_osv_on_the_lock_and_exits_0_or_1(repo, tools, exit, status):
     tools.on("osv-scanner", "--lockfile", exit=exit)
     assert cli.main(["audit"]) == status
@@ -142,7 +143,7 @@ def test_a_blocking_finding_fails(repo, tools, guarddog, command):
     assert cli.main([command]) == 1
 
 
-@pytest.mark.parametrize("exit", FAILURES)
+@pytest.mark.parametrize("exit", TOOL_FAILURES)
 def test_scan_fails_when_the_export_fails(repo, tools, guarddog, capsys, exit):
     # Failing after it wrote something: what it wrote is not the whole lock.
     tools.on("uv", "export", write_output="a==1.0.1\n", exit=exit)
@@ -185,7 +186,7 @@ def test_however_the_sweep_ends_is_how_the_command_ends(repo, tools, guarddog, m
     assert cli.main([command]) == status
 
 
-@pytest.mark.parametrize("exit", OSV_FAILURES)
+@pytest.mark.parametrize("exit", TOOL_FAILURES)
 def test_verify_stops_at_a_failed_audit(repo, tools, guarddog, exit):
     tools.on("osv-scanner", "--lockfile", exit=exit)
     export_gives(tools, "a==1.0.1")
@@ -209,7 +210,8 @@ def test_a_scan_that_did_not_finish_is_not_taken_for_a_finding(repo, tools, guar
     if ending is None:
         assert "did not finish cleanly" not in out
     else:
-        assert f"✗ osv-scanner {ending}: the scan did not finish cleanly." in out
+        # The whole line: it names no cause, since the code gives none.
+        assert f"✗ osv-scanner {ending}: the scan did not finish cleanly." in out.splitlines()
 
 
 def test_verify_runs_both(repo, tools, guarddog):
@@ -237,7 +239,7 @@ def test_a_clean_candidate_is_adopted_and_synced(repo, tools, guarddog, capsys):
     assert "✓ Clean across both tiers" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("exit", OSV_FAILURES)
+@pytest.mark.parametrize("exit", TOOL_FAILURES)
 def test_a_candidate_osv_does_not_pass_is_not_adopted(repo, tools, guarddog, capsys, exit):
     candidate(tools, "a==1.0.1")
     tools.on("osv-scanner", "--lockfile", exit=exit)
@@ -269,7 +271,7 @@ def test_an_unfinished_candidate_is_not_adopted(repo, tools, guarddog, capsys):
     assert "adopted only once a run gets all the way through" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("exit", FAILURES)
+@pytest.mark.parametrize("exit", TOOL_FAILURES)
 def test_a_failed_resolution_restores_the_lock(repo, tools, guarddog, exit):
     tools.on("uv", "lock --upgrade", write_lock="half-written\n", exit=exit)
     assert cli.main(["upgrade-safe"]) == 1
@@ -330,7 +332,7 @@ def test_a_leftover_backup_stops_it_and_is_kept(repo, tools, guarddog, capsys):
     assert "an earlier upgrade-safe did not finish" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("exit", FAILURES)
+@pytest.mark.parametrize("exit", TOOL_FAILURES)
 def test_a_failed_sync_keeps_the_adopted_lock_and_fails(repo, tools, guarddog, capsys, exit):
     candidate(tools, "a==1.0.1")
     tools.on("uv", "sync", exit=exit)
@@ -354,7 +356,7 @@ def test_upgrade_takes_only_releases_older_than_a_week(repo, tools, capsys):
     assert "bypasses both scans" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("exit", FAILURES)
+@pytest.mark.parametrize("exit", TOOL_FAILURES)
 def test_upgrade_exits_1_when_uv_fails(repo, tools, exit):
     tools.on("uv", "sync", exit=exit)
     assert cli.main(["upgrade"]) == 1

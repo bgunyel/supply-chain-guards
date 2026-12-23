@@ -542,6 +542,9 @@ MUTANTS += [
     ("finding-said-to-be-an-unfinished-scan", "cli.py",
      "    if code not in (0, 1):\n",
      "    if code != 0:\n"),
+    ("unfinished-scan-given-a-cause", "cli.py",
+     "the scan did not finish cleanly.\")\n",
+     "the scan did not finish cleanly. OSV could not be reached.\")\n"),
     # The decision alone, with what is said of the scan left as it is.
     ("osv-fails-only-on-1", "cli.py",
      "    return code == 0\n", "    return code != 1\n"),
@@ -551,6 +554,33 @@ MUTANTS += [
      "    return subprocess.run(argv, stdout=out).returncode\n",
      "    try:\n        return subprocess.run(argv, stdout=out).returncode\n"
      "    except BaseException:\n        return 1\n"),
+    # uv's codes that mean something else from this command, one row a call.
+    ("export-passes-uvs-reserved-exit", "cli.py",
+     '        if run("uv", "export", "--frozen", "--no-hashes", "--all-groups", "--all-extras",\n'
+     '               "--all-packages", "-o", str(requirements), quiet=True) != 0:\n'
+     '            say("✗ uv export failed, so there is nothing to scan.")\n'
+     '            return 1\n',
+     '        if (code := run("uv", "export", "--frozen", "--no-hashes", "--all-groups",\n'
+     '                        "--all-extras", "--all-packages", "-o", str(requirements),\n'
+     '                        quiet=True)) != 0:\n'
+     '            say("✗ uv export failed, so there is nothing to scan.")\n'
+     '            return code if code in (75, 130, 143) else 1\n'),
+    ("lock-passes-uvs-reserved-exit", "cli.py",
+     '    if run("uv", "lock", "--upgrade") != 0:\n        return 1\n',
+     '    if (code := run("uv", "lock", "--upgrade")) != 0:\n'
+     "        return code if code in (75, 130, 143) else 1\n"),
+    ("sync-passes-uvs-reserved-exit", "cli.py",
+     '    if run("uv", "sync", "--all-groups") != 0:\n'
+     '        say("", f"✗ {LOCK} is updated, but uv sync failed: the environment is not in step",\n'
+     '            "  with it. Fix the error above and run uv sync --all-groups.")\n'
+     "        return 1\n",
+     '    if (code := run("uv", "sync", "--all-groups")) != 0:\n'
+     '        say("", f"✗ {LOCK} is updated, but uv sync failed: the environment is not in step",\n'
+     '            "  with it. Fix the error above and run uv sync --all-groups.")\n'
+     "        return code if code in (75, 130, 143) else 1\n"),
+    ("upgrade-passes-uvs-reserved-exit", "cli.py",
+     "    return 0 if status == 0 else 1\n",
+     "    return status if status in (75, 130, 143) else int(status != 0)\n"),
 ]
 
 MUTANTS += [
