@@ -50,8 +50,9 @@ a pass: run it again, and the cache carries it on), and `--scan-timeout
 SECONDS` for one scan (for a git source, the fetch and the scan each get that
 long). `scan --changed-since REF` scans only what `uv.lock`
 did not pin at `REF`: a new version, a new source, or, for a PyPI release, a
-file it did not list. A registry entry that can never be waived is reported even
-when `REF` had it: see [whose release a pin is](#whose-release-a-pin-is).
+file it did not list, or an entry that did not pass at `REF`. A registry entry
+that can never be waived is reported even when `REF` had it: see
+[whose release a pin is](#whose-release-a-pin-is).
 
 Exit codes: 0 passed; 1 the gate failed; 2 the command cannot run here; 75
 unfinished; 130 interrupted; 143 terminated. Every ending of `upgrade-safe`
@@ -136,8 +137,11 @@ another project's file included, while `source` still says PyPI.
 **With `--changed-since`**, an entry that cannot be waived is reported even if
 `REF` has it unchanged. Another index's release is left out when `REF` has the
 same key, so only a full `scan` reports it. A PyPI release is left out when one
-entry of `REF`, of that name and version and from PyPI, lists every file it
-lists now, by filename and hash.
+entry of `REF`, of that name and version and itself PyPI's release by the rule
+above, lists every file it lists now, by filename and hash. So an entry that
+`REF` had and the gate refused is scanned once it is repaired. A `REF` whose
+lock has no `package` list, as uv writes for a workspace root with no members,
+pins nothing.
 
 The entries of the lock are judged, not only the export's lines, so one name and
 version locked from two indexes is one scan and one INCOMPLETE. A pin of the
@@ -364,9 +368,9 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-1057 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+1126 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
-network and no access to the real cache. A mutation check plants 504
+network and no access to the real cache. A mutation check plants 546
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch,
 and the gate itself runs on this repository's own lock.

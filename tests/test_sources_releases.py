@@ -10,11 +10,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import tomllib
 
 import pytest
 
 from conftest import clean_report, git_in, risk
-from supply_chain_guards import cli
+from supply_chain_guards import cli, sources
 from supply_chain_guards import guarddog_cached as gc
 
 PYPI = "https://pypi.org/simple"
@@ -128,6 +129,11 @@ ROWS = {
         entry(pypi(digest=f"sha256:{H1}\nsha256:{H2}"), index=OTHER),
         f"demo==1.0 @ registry+{OTHER}", False),
     "another index, no file": (entry(index=OTHER), f"demo==1.0 @ registry+{OTHER}", False),
+    "another index, a file that is not a table": (
+        entry('"x"', index=OTHER), f"demo==1.0 @ registry+{OTHER}", False),
+    "an empty registry": (entry(pypi(), index=""), "demo==1.0 @ no registry", False),
+    "a registry that is not text": (
+        entry(pypi(), source="{ registry = 1 }"), "demo==1.0 @ no registry", False),
     "no source": (entry(pypi(), source=""), "demo==1.0 @ no registry", False),
     "an unknown kind": (entry(pypi(), source='{ warehouse = "w" }'),
                         "demo==1.0 @ no registry", False),
@@ -264,6 +270,7 @@ BAD_WHEELS = {
     "a second hash after it": (pypi(digest=f"sha256:{H1}\nsha256:{H2}"), "has no sha256 hash"),
     "a path for a url": (table(path=f"dist/{WHEEL}"), "has no URL"),
     "a filename for a url": (table(filename=WHEEL), "has no URL"),
+    "a url that is not text": (table(1), "has no URL"),
     "not a table": ('"x"', "is not a table"),
 }
 
@@ -333,8 +340,30 @@ def test_the_file_and_the_condition_are_named_and_how_to_get_out(run, capsys):
     assert "evil-1.0-py3-none-any.whl: it is a file of another project" in out
     assert f"{WHEEL}: its URL is not a file URL of files.pythonhosted.org" in out
     assert "wheel 4: its URL is not a file URL of files.pythonhosted.org" in out
+    assert "lists files that do not pass" in out and "lists no file" not in out
     assert "Find out how" in out and "uv lock --upgrade-package demo" in out
     assert not re.search(r"uv lock(?! --upgrade)", out) and "evil.example" not in out
+
+
+def test_an_entry_with_no_file_says_so(run, capsys):
+    assert run(lock(entry())) == 1
+    out = capsys.readouterr().out
+    assert "lists no file for it" in out and "do not pass" not in out
+
+
+@pytest.mark.parametrize("wheel, said", [
+    (table(filename=WHEEL), f"{WHEEL}: it has no URL"),
+    (table("https://evil.example/demo-1.0%2Bcpu-py3-none-any.whl"),
+     "demo-1.0+cpu-py3-none-any.whl: its URL is not a file URL"),
+], ids=["a filename key", "a percent-encoded name"])
+def test_a_refused_file_is_named_by_what_names_it(run, capsys, wheel, said):
+    assert run(lock(entry(wheel))) == 1
+    assert said in capsys.readouterr().out
+
+
+def test_an_accepted_file_with_no_name_to_show_is_named_by_its_place(run, capsys):
+    assert run(lock(entry(table("https://t0ken"), index=OTHER))) == 1
+    assert f"wheel 1  sha256:{H1}" in capsys.readouterr().out
 
 
 def test_the_digest_is_the_one_issue_11_gives(run, capsys):
@@ -358,6 +387,8 @@ def test_the_key_follows_the_distinct_hashes(run, isolated_cache, digests, same)
     ("https://Other.Example:8443/A/Simple/", "https://other.example:8443/A/Simple"),
     ("../links/", "../links/"),
     ("//t0ken@Other.Example/simple/", "//other.example/simple"),
+    ("file:///srv/Links/", "file:///srv/Links"),
+    ("https://other.example/a:b@c", "https://other.example/a:b@c"),
     ("../li\x1bnks", "../li?nks"),
     ("https://other.example/si\x1bmple", "https://other.example/si?mple"),
 ])
@@ -465,6 +496,16 @@ def test_a_good_entry_does_not_stand_for_a_bad_one_of_the_same_pin(run, guarddog
     assert run(lock(FROM_PYPI, entry(table(f"https://evil.example/{WHEEL}")))) == 1
     assert guarddog.scans() == ["demo==1.0"]
     assert "INCOMPLETE 1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("one, exit_, tally", [
+    (FROM_PYPI, 0, "clean 1 "),
+    (entry(table(f"https://evil.example/{WHEEL}")), 1, "INCOMPLETE 1\n"),
+], ids=["scanned", "refused"])
+def test_the_same_entry_twice_is_counted_once(run, capsys, one, exit_, tally):
+    assert run(lock(one, one)) == exit_
+    out = capsys.readouterr().out
+    assert "1 packages to evaluate" in out and tally in out
 
 
 def test_the_time_budget_never_skips_the_check(run, guarddog, capsys):
@@ -588,6 +629,29 @@ def test_a_repaired_entry_is_scanned(run, guarddog, capsys, before):
     assert guarddog.scans() == ["demo==1.0"]
 
 
+def test_a_release_at_the_base_does_not_hide_what_comes_after_it(run, capsys):
+    head = lock(FROM_PYPI, entry(source='{ directory = "../lib" }', name="lib"))
+    lines = ("demo==1.0", "../lib")
+    assert run(head, *CHANGED, base=head, lines=lines) == 0
+    assert "0 of 2 packages are new or changed since base." in capsys.readouterr().out
+
+
+def test_a_base_entry_with_no_identity_vouches_for_nothing(run, capsys):
+    """An index can be named to spell the key of another index's release."""
+    digest = key(H1, index="../links").rpartition("=")[2]
+    wheel = f"x/{WHEEL}"
+    base = lock(entry(table(path=wheel, digest=None), index=f"../links#files-sha256={digest}"))
+    head = lock(entry(table(path=wheel), index="../links"))
+    assert run(head, *CHANGED, base=base) == 1
+    assert "1 of 1 packages are new or changed since base." in capsys.readouterr().out
+
+
+def test_a_pin_whose_files_are_unknown_is_not_one_the_base_had():
+    held = sources.baseline(tomllib.loads(lock(FROM_PYPI)))
+    assert not held.pins(sources.Source(sources.REGISTRY, "demo==1.0", "demo==1.0",
+                                        "demo", "1.0"))
+
+
 #: What uv 0.12.5 writes for a workspace root with no members.
 NOTHING_LOCKED = 'version = 1\nrevision = 3\nrequires-python = ">=3.14"\n'
 
@@ -614,7 +678,9 @@ def test_a_base_entry_that_is_not_a_table_vouches_for_nothing(run, capsys):
 @pytest.mark.parametrize("base", [
     b"this is [not toml", b'version = "\xff"\n', b"a = " + b"[" * 100_000,
     b'version = 1\npackage = "x"\n', b"version = 1\npackage = 1\n",
-], ids=["not toml", "not utf-8", "nested too deep", "packages a string", "packages a number"])
+    b"manifest = 1\npackage = []\n",
+], ids=["not toml", "not utf-8", "nested too deep", "packages a string", "packages a number",
+        "a manifest that is not a table"])
 def test_a_base_lock_that_cannot_be_read_stops(repo, tools, guarddog, capsys, base):
     (repo / "uv.lock").write_bytes(base)
     git_in(repo, "add", "uv.lock")
@@ -648,6 +714,7 @@ UNREADABLE = {
     "a name that is not text": '[[package]]\nname = 1\nversion = "1.0"\n',
     "nested too deep": "a = " + "[" * 100_000,
     "a manifest that is not a table": "manifest = 1\n" + lock(FROM_PYPI),
+    "members that are not a list": "manifest = { members = 1 }\n" + lock(FROM_PYPI),
 }
 
 
@@ -665,8 +732,28 @@ def test_an_unreadable_lock_passes_no_pin_to_guarddog_cached(
     path.write_text(text)
     assert gc.main(["guarddog-cached", "--lock", str(path), str(requirements)]) == 1
     out = capsys.readouterr().out
+    assert "could not be read" in out
     assert "demo==1.0  (source-unidentified)" in out
     assert guarddog.scans() == []
+
+
+def test_a_lock_that_is_not_there_passes_no_pin(guarddog, tmp_path, capsys):
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("demo==1.0\n")
+    nowhere = str(tmp_path / "nowhere.lock")
+    assert gc.main(["guarddog-cached", "--lock", nowhere, str(requirements)]) == 1
+    out = capsys.readouterr().out
+    assert "could not be read (FileNotFoundError)" in out
+    assert "demo==1.0  (source-unidentified)" in out and guarddog.scans() == []
+
+
+def test_beside_an_unreadable_lock_a_line_that_is_no_pin_is_still_told(
+        guarddog, tmp_path, capsys):
+    requirements, path = tmp_path / "requirements.txt", tmp_path / "uv.lock"
+    requirements.write_text("demo @ https://h.test/demo.tar.gz\n")
+    path.write_text("this is [not toml")
+    assert gc.main(["guarddog-cached", "--lock", str(path), str(requirements)]) == 1
+    assert "an archive with no hash in uv.lock" in capsys.readouterr().out
 
 
 def test_a_lock_that_locks_nothing_is_read_by_guarddog_cached(guarddog, tmp_path, capsys):
@@ -690,8 +777,9 @@ def test_a_lock_that_locks_nothing_vouches_for_no_pin(run, guarddog, tmp_path, c
 @pytest.mark.parametrize("more", [
     'sdist = "x"\n', "sdist = 1\n", 'wheels = 1\n', 'wheels = [1]\n',
 ])
-def test_files_of_the_wrong_shape_are_refused_not_a_traceback(run, guarddog, more):
+def test_files_of_the_wrong_shape_are_refused_not_a_traceback(run, guarddog, capsys, more):
     assert run(lock(entry() + more)) == 1
+    assert "it is not a table" in capsys.readouterr().out
     assert guarddog.scans() == []
 
 
