@@ -53,8 +53,11 @@ did not pin at `REF`.
 
 Exit codes: 0 passed; 1 the gate failed; 2 the command cannot run here; 75
 unfinished; 130 interrupted; 143 terminated. Every ending of `upgrade-safe`
-except a pass leaves `uv.lock` as it was, unless `uv sync` fails after the new
-lock is adopted.
+except a pass leaves `uv.lock` as it was, with two exceptions. If `uv sync`
+fails, or is interrupted or terminated, after the new lock is adopted, the new
+lock stays. A run that is killed outright, or whose terminal closes, restores
+nothing: `uv.lock` may then hold the unscanned candidate, with the lock from
+before it in `uv.lock.preupgrade`.
 
 A repository's Makefile can keep its targets as thin wrappers:
 
@@ -117,8 +120,10 @@ known:
 - `UV_NO_DEV` or `UV_NO_GROUP` is set, which leaves groups out even with
   `--all-groups`. Unset it.
 - Nothing in the lock depends on the package, after a bad merge or a hand edit.
-  `uv lock --upgrade-package <name>` removes it; `uv lock --check` accepts such a
-  lock and plain `uv lock` keeps the entry.
+  Delete the `[[package]]` entry with that name and version from `uv.lock`.
+  `uv lock --check` accepts a lock with such an entry and plain `uv lock` keeps
+  it. `uv lock --upgrade-package <name>` is not for this: it can upgrade a
+  version of that name that you use.
 
 The check is for registry packages only: a git, URL or path source that the
 export left out is not noticed.
@@ -196,6 +201,11 @@ only what it adds or moves (CI starts with no cache, and a scan can
 take minutes per package), and on other events the whole lock. The check is
 named `supply-chain`. A waiver written on a laptop does not reach CI, so a
 finding waived there still fails the check.
+
+**After moving from 0.1.x, run one full `supply-chain-guards scan`.** Those
+releases did not scan what was locked only for an extra or a workspace member.
+Such a package already on the base branch is not new to a pull request, so no
+pull request check reads it.
 
 ### Every day on main, too
 
@@ -292,7 +302,7 @@ files agree and the version is one step above the latest tag.
 
 822 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
-network and no access to the real cache. A mutation check plants 435
+network and no access to the real cache. A mutation check plants 436
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch,
 and the gate itself runs on this repository's own lock.

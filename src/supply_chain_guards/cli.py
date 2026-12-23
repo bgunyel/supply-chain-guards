@@ -140,8 +140,9 @@ def all_exported(requirements: Path) -> bool:
         "  - UV_NO_DEV or UV_NO_GROUP is set, which leaves groups out even with",
         "    --all-groups. Unset it and run again.",
         "  - Nothing in uv.lock depends on the package, after a bad merge or a hand",
-        "    edit. Remove it with uv lock --upgrade-package <name>: plain uv lock",
-        "    keeps it.")
+        "    edit. Delete the [[package]] entry with that name and version from",
+        "    uv.lock. Plain uv lock keeps it, and uv lock --upgrade-package can",
+        "    upgrade a version of that name you use.")
     return False
 
 
