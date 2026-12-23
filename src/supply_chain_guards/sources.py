@@ -4,6 +4,7 @@
 in some other form: a git URL, an archive URL, a path. Every line is one of
 
 * a **registry pin**, which GuardDog fetches from PyPI;
+* a **release that is not PyPI's**, which is not scanned: see below;
 * a **git source**, which is fetched at its locked commit and scanned;
 * a **source that cannot be read**: an archive, or a path;
 * the repository's **own code** (the project and its workspace members);
@@ -12,13 +13,34 @@ in some other form: a git URL, an archive URL, a path. Every line is one of
 Only own code is left out of what `parse_requirements` returns. Nothing else
 is dropped: a line that was dropped is code nobody checked, passed in silence.
 
+Whose release
+-------------
+The export writes `name==version` whatever `uv.lock` takes it from, and
+GuardDog reads PyPI's release of those two. So each registry entry of the lock
+is judged on its own, and is PyPI's only when
+
+* its source is one registry, `https://pypi.org/simple`, with or without a
+  trailing slash, and nothing else; and
+* every file it lists, and it lists one, is at a file URL of
+  `files.pythonhosted.org`, is named for that package and version, and has a
+  sha256.
+
+The URLs count by themselves: uv installs from the URL the lock writes, another
+project's file included. The rule is read off the lock and asks PyPI nothing,
+so it does not show that PyPI lists that file with that hash today. A hash that
+is not the file's fails the install.
+
+Anything else is not scanned. Another index with a sha256 on every file can be
+waived, for that index and those hashes. No other case can.
+
 One identity
 ------------
 A source's identity is used for the cache, the stored report, the waiver and
-`--changed-since`. A version is not enough for anything but a registry pin: it
+`--changed-since`. A version is not enough for anything but PyPI's release: it
 can stay the same while a git commit moves.
 
-    registry         name==version
+    PyPI release     name==version
+    another index    name==version @ registry+<index>#files-sha256=<digest>
     git              name @ git+https://host/path@<commit>[#subdirectory=<dir>]
     URL archive      name @ https://host/path/file#sha256=<hash from uv.lock>
     local archive    name @ path:<path as in uv.lock>#sha256=<hash from uv.lock>
@@ -28,6 +50,10 @@ can stay the same while a git commit moves.
 to these parts before the identity is built. No user, password, token or query
 is part of one, or of anything else here that is shown: see `scrub`.
 
+`--changed-since` compares a PyPI release by each file's name and hash as well:
+it is unchanged only if one entry of the base, of that name, version and index,
+lists every file it lists now.
+
 Which local lines are the repository's own is read from `uv.lock`: the root
 package and the manifest's members, and only where they resolve inside the
 repository. A leading `-` or `-e` proves nothing. Only a line that is a path is
@@ -35,8 +61,8 @@ looked up as one, and a `..` in it is left for the file system to apply: taken
 as text, it can turn a URL, or a path through a link, into `.`. Without a lock no local line
 can be told apart, so every one of them is reported.
 
-An export can also leave a locked package out, and then there is no line to
-judge. `not_exported` names each registry package the lock pins that no line
+An export can also leave a locked package out, and then there is no line.
+Its entry is judged all the same, and `not_exported` names each registry package the lock pins that no line
 pins.
 
 The export writes a path into its line unescaped, and drops some control
@@ -47,6 +73,7 @@ is matched against it.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import tomllib
 from collections.abc import Iterable
@@ -54,12 +81,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from packaging.utils import canonicalize_name
+from packaging.utils import canonicalize_name, parse_sdist_filename, parse_wheel_filename
+from packaging.version import Version
 
 # What `Source.kind` can be.
 REGISTRY = "registry"
 GIT = "git"
 ARCHIVE = "archive"
+INDEX = "index"
 DIRECTORY = "directory"
 UNKNOWN = "unknown"
 
@@ -80,6 +109,22 @@ COMMIT_RE = re.compile(r"[0-9a-fA-F]{40}")
 # A line comes from a lock that a pull request can write, so no pattern here may
 # cost more than the line's length: two neighbours that could share the same
 # characters between them make it cost the square, or double with each repeat.
+#: PyPI, the one index whose releases GuardDog reads. uv keeps a trailing slash
+#: that a project's configuration has, and lower-cases the host and drops
+#: `:443` itself, so any other spelling is another index.
+PYPI_INDEXES = ("https://pypi.org/simple", "https://pypi.org/simple/")
+
+# A file as PyPI serves it, its name captured. Matched against the text of the
+# lock in full, and never taken apart first: parsers disagree about odd input.
+_PYPI_FILE_RE = re.compile(
+    r"https://files\.pythonhosted\.org/packages/[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{60}/"
+    r"([^/\\?#\s]+)")
+_SHA256_RE = re.compile(r"sha256:[0-9a-f]{64}")
+
+#: The way out of a PyPI entry with a file that is not PyPI's.
+_WAY_OUT = ("Find out how this entry got into uv.lock; then `uv lock --upgrade-package "
+            "{name}` or `uv lock --upgrade` lists PyPI's files in it")
+
 _NAME = r"([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\]\s*)?"
 # Whatever follows a marker's `;` is the marker's.
 _REGISTRY_RE = re.compile(_NAME + r"==\s*([^\s;]+)(?:\s*;.*|(?:\s+--hash[= ]\S+)*)")
@@ -108,6 +153,8 @@ class Source:
     version: str = ""  # registry only
     problem: tuple[str, str] | None = None  # (rule, message) when not scanned
     git: GitRef | None = None
+    #: (file name, hash) of each file of a PyPI release. None without a lock.
+    files: frozenset[tuple[str, str]] | None = None
 
     @property
     def path_only(self) -> bool:
@@ -124,12 +171,15 @@ class Source:
 class Baseline:
     """What one `uv.lock` pins, to tell what another adds to it."""
 
-    registry: frozenset[tuple[str, str]]
+    #: The files of each entry that names PyPI, by (canonical name, version).
+    registry: dict[tuple[str, str], list[frozenset[tuple[str, str]]]]
     keys: frozenset[str]
 
     def pins(self, source: Source) -> bool:
         if source.kind == REGISTRY:
-            return (canonicalize_name(source.name), source.version) in self.registry
+            entries = self.registry.get((canonicalize_name(source.name), source.version), [])
+            # A file taken away adds nothing that could be installed.
+            return source.files is not None and any(source.files <= held for held in entries)
         return source.exact and source.key in self.keys
 
 
@@ -285,6 +335,184 @@ def _local(name: str, source: dict, package: dict, line: str) -> Source:
         UNREADABLE, "not scanned: a directory that is not the project or a workspace member"))
 
 
+# --- registry releases ---------------------------------------------------------
+
+def _from_registry(source: object) -> bool:
+    """Whether an entry with this `source` pins a registry package.
+
+    Anything whose source is not one of the other kinds, so that a kind nobody
+    has heard of cannot be passed over. A `registry` key counts whatever stands
+    beside it, since uv exports a pin for such an entry.
+    """
+    return not (isinstance(source, dict) and "registry" not in source
+                and any(kind in source for kind in _NOT_REGISTRY_KINDS))
+
+
+def _registry_entries(data: dict):
+    """(canonical name, version, entry) of every registry package a lock pins.
+
+    No entry is dropped: a lock that cannot be read raises ValueError.
+    """
+    packages = data.get("package")
+    if not isinstance(packages, list):
+        raise ValueError("it has no package list")
+    for package in packages:
+        if not isinstance(package, dict):
+            raise ValueError("an entry in its package list is not a table")
+        if not _from_registry(package.get("source")):
+            continue
+        name, version = package.get("name"), package.get("version")
+        if not all(isinstance(value, str) and value for value in (name, version)):
+            raise ValueError("a registry package in it has no name or no version")
+        yield canonicalize_name(name), version, package
+
+
+def _listed_files(package: dict) -> list[tuple[str, str, object]]:
+    """(list, place in the entry, table) of each file a registry entry lists.
+
+    Whatever stands where a file or a list of files should is one too, to be
+    refused rather than passed over.
+    """
+    listed = [("sdist", "sdist", package["sdist"])] if "sdist" in package else []
+    wheels = package.get("wheels", [])
+    if not isinstance(wheels, list):
+        return [*listed, ("wheel", "wheels", wheels)]
+    return listed + [("wheel", f"wheel {number}", table)
+                     for number, table in enumerate(wheels, 1)]
+
+
+def _file_name(table: object) -> str | None:
+    """The distribution file a table names, if that much is safe to show.
+
+    Only what parses as a distribution's file name is given, so that no user,
+    password or token in a URL can be taken for one.
+    """
+    if not isinstance(table, dict):
+        return None
+    where = table.get("url") or table.get("path") or table.get("filename")
+    if not isinstance(where, str):
+        return None
+    name = unquote(re.split(r"[?#]", where, maxsplit=1)[0].rpartition("/")[2])
+    for parse in (parse_wheel_filename, parse_sdist_filename):
+        try:
+            parse(name)
+        except ValueError:
+            continue
+        return name
+    return None
+
+
+def _held(package: dict) -> frozenset[tuple[str, str]]:
+    """(file name, hash) of every file of an entry that has both."""
+    found = ((_file_name(table), table) for _, _, table in _listed_files(package))
+    return frozenset((name, str(table["hash"])) for name, table in found
+                     if name and table.get("hash"))
+
+
+def _refused_file(listed: str, table: object, name: str, version: str) -> str | None:
+    """Why one file of an entry is not one PyPI hosts for this release."""
+    if not isinstance(table, dict):
+        return "it is not a table"
+    url = table.get("url")
+    if not isinstance(url, str):
+        return "it has no URL"
+    match = _PYPI_FILE_RE.fullmatch(url)
+    if not match:
+        return "its URL is not a file URL of files.pythonhosted.org"
+    filename = unquote(match[1])  # once
+    if not filename.isprintable() or any(c in "%/\\" or c.isspace() for c in filename):
+        return "its name decodes to one with %, a slash, a space or a control character"
+    wheel = listed == "wheel"
+    try:
+        found = (parse_wheel_filename if wheel else parse_sdist_filename)(filename)
+    except ValueError:
+        return f"its name is not that of {'a wheel' if wheel else 'an sdist'}"
+    if found[0] != name:
+        return "it is a file of another project"
+    try:
+        same = found[1] == Version(version)
+    except ValueError:
+        same = False
+    if not same:
+        return "it is a file of another version"
+    digest = table.get("hash")
+    if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+        return "it has no sha256 hash"
+    return None
+
+
+def _shown_index(index: object) -> str | None:
+    """An index as it may be shown and named, or None for one that cannot be.
+
+    A URL loses its user information, query and fragment, its host's capitals
+    and a trailing slash; uv leaves a query token in the lock. A path stays.
+    """
+    if not isinstance(index, str) or not index:
+        return None
+    if "://" not in index and not index.startswith("//"):
+        return printable(index)
+    try:
+        parts = urlsplit(index)
+        # Raises for `user:pass?…`, which reads as a host with a port otherwise.
+        parts.port
+    except ValueError:
+        return None
+    host = parts.netloc.rpartition("@")[2].lower()
+    return printable(f"{parts.scheme}://{host}{parts.path.rstrip('/')}")
+
+
+def _not_scanned(name: str, version: str, key: str, rule: str, message: str) -> Source:
+    return Source(INDEX, key, f"{name}=={version}", name, version,
+                  problem=(rule, f"not scanned: {message}"))
+
+
+def _judge(name: str, version: str, package: dict) -> Source:
+    """One registry entry: PyPI's release, or why it is not scanned."""
+    pin = printable(f"{name}=={version}")
+    source = package.get("source")
+    source = source if isinstance(source, dict) else {}
+    index = _shown_index(source.get("registry"))
+    key = f"{pin} @ {f'registry+{index}' if index else 'no registry'}"
+    if set(source) != {"registry"} or index is None:
+        return _not_scanned(name, version, key, UNIDENTIFIED, (
+            "uv.lock does not give it one registry and nothing else as its source. "
+            "Find out how this entry got into uv.lock"))
+    files = _listed_files(package)
+    if source["registry"] not in PYPI_INDEXES:
+        return _other_index(name, version, key, files)
+
+    bad = [(_file_name(table), place, why) for listed, place, table in files
+           if (why := _refused_file(listed, table, name, version))]
+    if files and not bad:
+        return Source(REGISTRY, pin, pin, name, version, files=_held(package))
+    said = [f"{printable(filename or place)}: {why}" for filename, place, why in bad]
+    lead = ("uv.lock names PyPI, and lists files PyPI does not serve for this release"
+            if bad else "uv.lock names PyPI and lists no file for it")
+    return _not_scanned(name, version, key, UNIDENTIFIED, "\n          ".join(
+        [lead, *said, _WAY_OUT.format(name=printable(name))]))
+
+
+def _other_index(name: str, version: str, key: str, files: list) -> Source:
+    """A release from another index, named by that index and its files' hashes."""
+    hashes = [table.get("hash") if isinstance(table, dict) else None for _, _, table in files]
+    if not files or not all(isinstance(h, str) and _SHA256_RE.fullmatch(h) for h in hashes):
+        return _not_scanned(name, version, key, UNIDENTIFIED, (
+            "uv.lock takes it from another index than PyPI, and without a sha256 for "
+            "every file nothing says which files those are"))
+    digest = hashlib.sha256("".join(f"{h}\n" for h in sorted(set(hashes))).encode())
+    listed = [f"{printable(_file_name(table) or place)}  {table['hash']}"
+              for _, place, table in files]
+    return _not_scanned(name, version, f"{key}#files-sha256={digest.hexdigest()}", UNREADABLE,
+                        "\n          ".join(
+                            ["uv.lock takes it from another index than PyPI, and GuardDog "
+                             "reads PyPI's release. Its files:", *listed]))
+
+
+def _unjudged(entry: Source, why: str) -> Source:
+    """A pin of the export that nothing says is PyPI's."""
+    return _not_scanned(entry.name, entry.version, printable(entry.key), UNIDENTIFIED, why)
+
+
 # --- uv.lock ----------------------------------------------------------------------
 
 _LOCAL_KINDS = ("path", "directory", "editable", "virtual")
@@ -348,6 +576,10 @@ class _Lock:
         self.urls: dict[tuple[str, str], tuple[str, dict]] = {}
         #: Entries to report whatever the export says.
         self.uncarried: list[Source] = []
+        #: Each registry entry, judged, by (canonical name, version).
+        self.judged: dict[tuple[str, str], list[Source]] = {}
+        for name, version, package in _registry_entries(data):
+            self.judged.setdefault((name, version), []).append(_judge(name, version, package))
         for name, source, package in _packages(data):
             if "url" in source:
                 self.urls[name, source["url"]] = (name, package)
@@ -365,6 +597,28 @@ class _Lock:
             else:
                 self.local[path] = (name, source, package)
 
+    def releases(self, entries: list[Source]) -> list[Source]:
+        """`entries`, their registry pins told by what this lock says of each.
+
+        A pin is scanned once for the entries of it that are PyPI's. Every
+        entry that is not is added, whatever the export says.
+        """
+        told, done = [], set()
+        for entry in entries:
+            pin = (canonicalize_name(entry.name), entry.version)
+            if entry.kind != REGISTRY:
+                told.append(entry)
+            elif pin not in self.judged:
+                told.append(_unjudged(entry, "uv.lock has no registry entry for this pin"))
+            elif pin not in done:
+                done.add(pin)
+                told.extend(dict.fromkeys(
+                    replace(entry, files=found.files)
+                    for found in self.judged[pin] if found.kind == REGISTRY))
+        refused = (found for entries_ in self.judged.values() for found in entries_
+                   if found.kind != REGISTRY)
+        return told + list(dict.fromkeys(refused))
+
 
 def baseline(data: dict) -> Baseline:
     """Every identity a lock pins, leaving out what was never judged under it.
@@ -377,50 +631,35 @@ def baseline(data: dict) -> Baseline:
     unjudged = {(name, path) for name, kind, path, _, _ in _local_packages(data)
                 if kind == "virtual" or not _export_carries(path)
                 or _claims_own(name, kind, path, members)}
-    registry, keys = set(), set()
+    registry: dict[tuple[str, str], list[frozenset[tuple[str, str]]]] = {}
+    keys = set()
+    for name, version, package in _registry_entries(data):
+        source = package.get("source")
+        if (isinstance(source, dict) and set(source) == {"registry"}
+                and source["registry"] in PYPI_INDEXES):
+            registry.setdefault((name, version), []).append(_held(package))
+        elif (found := _judge(name, version, package)).exact:
+            keys.add(found.key)
     for name, source, package in _packages(data):
+        if _from_registry(source):
+            continue
         if "git" in source:
             found = _locked_git(name, source["git"])
         elif "url" in source:
             found = _archive(name, _public_url(source["url"]), _locked_hash(package), "")
-        elif kind := next((kind for kind in _LOCAL_KINDS if kind in source), None):
+        else:
+            kind = next(kind for kind in _LOCAL_KINDS if kind in source)
             if (name, str(PurePosixPath(source[kind]))) in unjudged:
                 continue
             found = _local(name, source, package, "")
-        else:
-            if "version" in package:
-                registry.add((name, str(package["version"])))
-            continue
         if found.exact:
             keys.add(found.key)
-    return Baseline(frozenset(registry), frozenset(keys))
+    return Baseline(registry, frozenset(keys))
 
 
 def _registry_pins(data: dict) -> set[tuple[str, str]]:
-    """(canonical name, version) of every registry package a lock pins.
-
-    A registry package is anything whose source is not one of the other kinds,
-    so that a kind nobody has heard of cannot be passed over. A `registry` key
-    counts whatever stands beside it, since uv reads such an entry as a
-    registry package. No entry is dropped either: a lock that cannot be read
-    raises ValueError.
-    """
-    packages = data.get("package")
-    if not isinstance(packages, list):
-        raise ValueError("it has no package list")
-    pins = set()
-    for package in packages:
-        if not isinstance(package, dict):
-            raise ValueError("an entry in its package list is not a table")
-        source = package.get("source")
-        if (isinstance(source, dict) and "registry" not in source
-                and any(kind in source for kind in _NOT_REGISTRY_KINDS)):
-            continue
-        name, version = package.get("name"), package.get("version")
-        if not all(isinstance(value, str) and value for value in (name, version)):
-            raise ValueError("a registry package in it has no name or no version")
-        pins.add((canonicalize_name(name), version))
-    return pins
+    """(canonical name, version) of every registry package a lock pins."""
+    return {(name, version) for name, version, _ in _registry_entries(data)}
 
 
 def not_exported(lock: Path, found: list[Source]) -> list[str]:
@@ -441,10 +680,10 @@ def _read_lock(path: Path | None) -> _Lock | None:
         return None
     try:
         return _Lock(tomllib.loads(path.read_text()), path.parent)
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, AttributeError,
-            TypeError, KeyError) as exc:
+    except (OSError, ValueError, RecursionError, AttributeError, TypeError, KeyError) as exc:
         print(f"⚠ {path} could not be read ({type(exc).__name__}), so the repository's own "
-              f"packages cannot be told from other local lines", flush=True)
+              f"packages cannot be told from other local lines, nor any pin from another "
+              f"than PyPI's", flush=True)
         return None
 
 
@@ -524,9 +763,16 @@ def _classify(raw: str, lock: _Lock | None) -> Source | None:
 def parse_requirements(path: Path, lock: Path | None = None) -> list[Source]:
     """Every entry of a requirements file that is not the repository's own code.
 
-    With a lock, also every path in it that the export cannot carry.
+    With a lock, each pin is told by whose release it is, and every registry
+    entry that is not PyPI's and every path the export cannot carry is an entry
+    too. Without one, a pin is taken for PyPI's.
     """
     read = _read_lock(lock)
     found = (_classify(line, read) for line in path.read_text().splitlines())
     entries = [source for source in found if source is not None]
-    return entries + (read.uncarried if read else [])
+    if lock is None:
+        return entries
+    if read is None:
+        return [_unjudged(entry, "uv.lock cannot be read")
+                if entry.kind == REGISTRY else entry for entry in entries]
+    return read.releases(entries) + read.uncarried

@@ -111,11 +111,11 @@ def locked_at(ref: str) -> sources.Baseline | None:
         raise Stop(2)
     if run("git", "cat-file", "-e", f"{ref}:./{LOCK}", quiet=True) != 0:
         return None
-    text = subprocess.run(["git", "show", f"{ref}:./{LOCK}"], capture_output=True,
-                          text=True, check=True).stdout
     try:
+        text = subprocess.run(["git", "show", f"{ref}:./{LOCK}"], capture_output=True,
+                              text=True, check=True).stdout
         return sources.baseline(tomllib.loads(text))
-    except (tomllib.TOMLDecodeError, AttributeError, TypeError, KeyError) as exc:
+    except (ValueError, RecursionError, AttributeError, TypeError, KeyError) as exc:
         say(f"✗ {LOCK} at {ref} cannot be read ({exc}).")
         raise Stop(2)
 
@@ -146,23 +146,21 @@ def all_exported(requirements: Path) -> bool:
     return False
 
 
-def keep_changed(requirements: Path, ref: str) -> int:
-    """Cut the requirements down to what uv.lock did not already pin at `ref`.
+def keep_changed(found: list[sources.Source], ref: str) -> list[sources.Source]:
+    """The entries of `found` that uv.lock did not already pin at `ref`.
 
-    Returns how many are left. A registry pin is compared by name and version,
-    names canonically, so `Foo_Bar` in one place and `foo-bar` in the other are
-    one package. Anything else is compared by its identity, and what has none,
+    A PyPI release is compared by name and version, names canonically, so
+    `Foo_Bar` in one place and `foo-bar` in the other are one package, and by
+    its files. Anything else is compared by its identity, and what has none,
     as an unrecognised line has none, is kept.
     """
-    found = guarddog_cached.parse_requirements(requirements, LOCK)
     before = locked_at(ref)
     if before is None:
         say(f"No {LOCK} at {ref}: scanning all {len(found)} packages.")
-        return len(found)
+        return found
     changed = [source for source in found if not before.pins(source)]
-    requirements.write_text("".join(f"{source.line}\n" for source in changed))
     say(f"{len(changed)} of {len(found)} packages are new or changed since {ref}.")
-    return len(changed)
+    return changed
 
 
 def guarddog_sweep(budget: float | None, scan_timeout: float | None,
@@ -190,21 +188,20 @@ def guarddog_sweep(budget: float | None, scan_timeout: float | None,
             return 1
         if not all_exported(requirements):
             return 1
-        if changed_since is not None and keep_changed(requirements, changed_since) == 0:
-            say("Nothing to scan.")
-            return 0
+        # Read here, with the lock: it says whose release each pin is.
+        found = guarddog_cached.parse_requirements(requirements, LOCK)
+        if changed_since is not None:
+            found = keep_changed(found, changed_since)
+            if not found:
+                say("Nothing to scan.")
+                return 0
         argv = ["guarddog-cached", str(requirements)]
-        # The lock goes too for a line that is not a PyPI pin, which can only be
-        # judged beside it, and for what only the lock reports.
-        if any(source.kind != sources.REGISTRY
-               for lock in (None, LOCK)
-               for source in guarddog_cached.parse_requirements(requirements, lock)):
-            argv += ["--lock", str(LOCK)]
         if budget is not None:
             argv += ["--time-budget", f"{budget:g}"]
         if scan_timeout is not None:
             argv += ["--scan-timeout", f"{scan_timeout:g}"]
-        return guarddog_cached.main(argv)
+        with guarddog_cached.told(found):
+            return guarddog_cached.main(argv)
 
 
 def unfinished_note() -> None:

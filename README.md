@@ -49,7 +49,9 @@ starting new GuardDog scans after that long and exits 75 (unfinished is not
 a pass: run it again, and the cache carries it on), and `--scan-timeout
 SECONDS` for one scan (for a git source, the fetch and the scan each get that
 long). `scan --changed-since REF` scans only what `uv.lock`
-did not pin at `REF`.
+did not pin at `REF`: a new version, a new source, or, for a PyPI release, a
+file it did not list. See [whose release a pin is](#whose-release-a-pin-is) for
+what it reports even so.
 
 Exit codes: 0 passed; 1 the gate failed; 2 the command cannot run here; 75
 unfinished; 130 interrupted; 143 terminated. Every ending of `upgrade-safe`
@@ -100,11 +102,59 @@ folder.
 
 | In `uv.lock` | What happens |
 |---|---|
-| registry | scanned as the PyPI release |
+| registry, PyPI's release | scanned as the PyPI release |
+| registry, anything else | INCOMPLETE: not scanned, see [below](#whose-release-a-pin-is) |
 | git | fetched at the locked commit, and the whole checkout scanned |
 | URL archive, local archive | INCOMPLETE: not scanned |
 | path outside the repository, or a directory that is not a member | INCOMPLETE: not scanned |
 | a line that is none of these | INCOMPLETE: named |
+
+### Whose release a pin is
+
+GuardDog is given a name and a version and reads that release from PyPI,
+whatever `uv.lock` takes them from. So each registry entry of the lock is
+judged on its own, and is scanned only when it is PyPI's:
+
+- its source is `registry = "https://pypi.org/simple"`, with or without a
+  trailing slash, and nothing else; and
+- it lists a file, and every `sdist` and wheel it lists has a URL of the form
+  `https://files.pythonhosted.org/packages/<2 hex>/<2 hex>/<60 hex>/<filename>`,
+  a filename of that package and version, and a `sha256`.
+
+The file URLs count by themselves: uv installs from the URL the lock writes,
+another project's file included, while `source` still says PyPI.
+
+| Entry in `uv.lock` | Verdict | Waivable |
+|---|---|---|
+| PyPI, every file as above | scanned | per rule |
+| PyPI, any other file, or no file | INCOMPLETE | no |
+| another index, every file with a `sha256` | INCOMPLETE | yes, for that index and those hashes |
+| another index, a file without one, or no file | INCOMPLETE | no |
+| no source, an unknown kind, or two kinds | INCOMPLETE | no |
+
+The entries of the lock are judged, not only the export's lines, so one name and
+version locked from two indexes is one scan and one INCOMPLETE. A pin of the
+export with no registry entry is INCOMPLETE too.
+
+For a PyPI entry with a file that is not PyPI's, find out how it got into the
+lock. `uv lock --upgrade-package <name>` or `uv lock --upgrade` then lists
+PyPI's files; a plain `uv lock` keeps the entry.
+
+**What this does not prove.** The check reads the lock and asks PyPI nothing. It
+shows that the lock points at PyPI's file host, under a filename for that name
+and version. It does not show that PyPI lists that file, with that hash, for
+this release today, or that the file was uploaded under this project, which
+rests on PyPI's own check of filenames at upload. A wrong hash on a genuine URL
+passes the gate and fails the install.
+
+**What it costs in CI.** A mirror or proxy of PyPI and the PyTorch index are
+other indexes. A waiver written on a laptop does not reach CI, so a pull request
+that adds or changes a package from one fails, and so does every full scan, the
+daily one included. Where an index gives no `sha256` for some file, that package
+cannot be waived at all.
+
+`guarddog-cached` on a requirements file alone cannot see any of this: it judges
+every `name==version` as PyPI's release, and says that it did not check.
 
 **The dependencies of every extra, workspace member and dependency group are
 scanned**: the export is `uv export --all-groups --all-extras --all-packages`. A
@@ -147,17 +197,24 @@ that lead out are removed before the scan.
 
 **Identity and waivers.** A version is not an identity for anything but a
 PyPI release: it can stay the same while a commit moves. These are the keys in
-`accepted.json`, the cache and `--changed-since`:
+`accepted.json`, the cache and `--changed-since`, which compares the files of a
+PyPI release as well, by name and hash:
 
 | Source | Key |
 |---|---|
-| registry | `name==version` |
+| PyPI release | `name==version` |
+| another index | `name==version @ registry+<index>#files-sha256=<digest>` |
 | git | `name @ git+https://host/path@<commit>`, plus `#subdirectory=<dir>` |
 | URL archive | `name @ https://host/path/file#sha256=<hash from uv.lock>` |
 | local archive | `name @ path:<path as in uv.lock>#sha256=<hash from uv.lock>` |
 | local directory | `name @ path:<path as in uv.lock>` |
 
 No user name, password, token or query of a URL is part of a key, or is shown.
+`<index>` is the index as in `uv.lock` without those or a fragment, its host in
+lower case and no trailing slash; a local index keeps its path. `<digest>` is
+the SHA-256 of the entry's distinct hashes (`sha256:<hex>`), sorted, each
+followed by a newline, so a file added, removed or replaced needs a new waiver.
+The run prints the key, and each file with its hash.
 A directory has no hash, so its waiver covers the path and not what is in it,
 and the key's path is relative: it accepts the same path in every repository on
 this machine
@@ -171,19 +228,19 @@ it as `accepted unscanned`, not as clean.
 
 | Rule | Cause | Waivable |
 |---|---|---|
-| `source-unreadable` | an archive, or a path that is not the repository's own | yes |
+| `source-unreadable` | an archive, a path that is not the repository's own, or a release from another index with a hash on every file | yes |
 | `git-access-refused` | access refused, or the repository is private or does not exist | yes |
 | `git-submodule`, `git-lfs`, `git-outward-link` | content the checkout does not hold | yes |
 | `git-fetch-failed` | timeout, network, a commit the server does not have, anything else | no: run it again |
 | `git-scan-incomplete` | GuardDog ran out of time on the checkout, or failed, or the checkout could not be removed | no: run it again, with a longer `--scan-timeout` if need be |
 | `git-path-unreachable` | a path too long or too deep for the scanner | no |
 | `git-source-refused` | not https or ssh, or not a full commit hash | no |
-| `source-unidentified` | no hash in `uv.lock`, no lock to say what a path is, or a path the export cannot carry | no |
+| `source-unidentified` | no hash in `uv.lock` for an archive or another index's file, no lock to say what a path is, a path the export cannot carry, or a registry entry that is neither PyPI's release nor another index's | no |
 | `line-not-understood` | not a line the gate understands | no |
 
 `guarddog-cached` on a requirements file takes `--lock uv.lock`. Without it,
 it cannot tell the project's own lines from any other path, and reports every
-local line.
+local line, nor which index a pin comes from.
 
 The CI workflow holds no credential for your repositories, so a private git
 dependency is `git-access-refused` there.
@@ -300,9 +357,9 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-822 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+1013 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
-network and no access to the real cache. A mutation check plants 436
+network and no access to the real cache. A mutation check plants 494
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch,
 and the gate itself runs on this repository's own lock.
