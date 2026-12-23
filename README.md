@@ -102,10 +102,25 @@ folder.
 | path outside the repository, or a directory that is not a member | INCOMPLETE: not scanned |
 | a line that is none of these | INCOMPLETE: named |
 
-This covers what `uv export --all-groups` writes. A package locked only under an
-extra, or only for a workspace member, is not in the export and is not scanned,
-whatever its source
-([#10](https://github.com/bgunyel/supply-chain-guards/issues/10)).
+**Every extra and every workspace member is scanned**, with every dependency
+group: the export is `uv export --all-groups --all-extras --all-packages`. A
+lock with conflicting workspace members cannot be exported that way, so the
+gate fails on it with uv's message.
+
+**What the export leaves out fails the gate.** Every registry package in
+`uv.lock`, name and version, has to be among the pins in the export. If one is
+not, the command exits 1, names each missing `name==version` and scans nothing,
+with `--changed-since` too. There is no waiver or flag for this. Two causes are
+known:
+
+- `UV_NO_DEV` or `UV_NO_GROUP` is set, which leaves groups out even with
+  `--all-groups`. Unset it.
+- Nothing in the lock depends on the package, after a bad merge or a hand edit.
+  `uv lock --upgrade-package <name>` removes it; `uv lock --check` accepts such a
+  lock and plain `uv lock` keeps the entry.
+
+The check is for registry packages only: a git, URL or path source that the
+export left out is not noticed.
 
 **A git source** is fetched over https or ssh only, at exactly the locked
 commit: no branch or tag is resolved. Nothing in it is built, installed or
@@ -274,14 +289,16 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-773 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+806 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
-network and no access to the real cache. A mutation check plants 401
+network and no access to the real cache. A mutation check plants 419
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch,
 and the gate itself runs on this repository's own lock.
 
 ## Requirements
 
-Linux (macOS has not been tested), Python 3.13 or later, uv, git, GuardDog and
-osv-scanner. The tests also need `openssl`.
+Linux (macOS has not been tested), Python 3.13 or later, uv 0.5.4 or later, git,
+GuardDog and osv-scanner. A lock with conflicting extras or dependency groups
+needs uv 0.8.7 or later; an earlier one fails to export it, and the gate fails.
+The tests also need `openssl`.

@@ -285,6 +285,9 @@ def _local(name: str, source: dict, package: dict, line: str) -> Source:
 
 _LOCAL_KINDS = ("path", "directory", "editable", "virtual")
 
+#: The `source` kinds that are not a release from a registry.
+_NOT_REGISTRY_KINDS = ("git", "url", *_LOCAL_KINDS)
+
 
 def _export_carries(path: str) -> bool:
     """Whether the line the export writes for `path` can be read back as it.
@@ -387,6 +390,43 @@ def baseline(data: dict) -> Baseline:
         if found.exact:
             keys.add(found.key)
     return Baseline(frozenset(registry), frozenset(keys))
+
+
+def _registry_pins(data: dict) -> set[tuple[str, str]]:
+    """(canonical name, version) of every registry package a lock pins.
+
+    A registry package is anything whose source is not one of the other kinds,
+    so that a kind nobody has heard of cannot be passed over. For the same
+    reason no entry is dropped: a lock that cannot be read raises ValueError.
+    """
+    packages = data.get("package")
+    if not isinstance(packages, list):
+        raise ValueError("it has no package list")
+    pins = set()
+    for package in packages:
+        if not isinstance(package, dict):
+            raise ValueError("an entry in its package list is not a table")
+        source = package.get("source")
+        if isinstance(source, dict) and any(kind in source for kind in _NOT_REGISTRY_KINDS):
+            continue
+        name, version = package.get("name"), package.get("version")
+        if not all(isinstance(value, str) and value for value in (name, version)):
+            raise ValueError("a registry package in it has no name or no version")
+        pins.add((canonicalize_name(name), version))
+    return pins
+
+
+def not_exported(lock: Path, found: list[Source]) -> list[str]:
+    """`name==version` for every registry package `lock` pins and `found` lacks.
+
+    `found` is what was read from that lock's export. A lock can hold two
+    versions of one package, so both are compared, the name canonically.
+    Raises OSError, ValueError or RecursionError for a lock that cannot be read.
+    """
+    locked = _registry_pins(tomllib.loads(lock.read_text(encoding="utf-8")))
+    exported = {(canonicalize_name(source.name), source.version)
+                for source in found if source.kind == REGISTRY}
+    return sorted(printable(f"{name}=={version}") for name, version in locked - exported)
 
 
 def _read_lock(path: Path | None) -> _Lock | None:

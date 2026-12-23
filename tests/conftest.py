@@ -99,7 +99,7 @@ lock = os.path.join(os.getcwd(), "uv.lock")
 named = next((a.split("=", 1)[1] for a in args if a.startswith("--lockfile=")), None)
 with open(os.environ["FAKE_TOOL_LOG"], "a") as log:
     log.write(json.dumps({"tool": tool, "args": args,
-                          "lock": open(lock).read() if os.path.exists(lock) else None,
+                          "lock": open(lock, errors="replace").read() if os.path.exists(lock) else None,
                           "lockfile": open(named).read() if named else None}) + "\\n")
 plan = json.load(open(os.environ["FAKE_TOOL_PLAN"])).get(tool, {})
 for prefix, action in plan.items():
