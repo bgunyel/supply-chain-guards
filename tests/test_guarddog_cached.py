@@ -154,10 +154,14 @@ def test_parse_requirements(tmp_path):
         "numpy==2.2.6 ; python_full_version < '3.11'\n"
         "numpy==2.3.1 ; python_full_version >= '3.11'\n"
     )
-    assert gc.parse_requirements(path) == [
+    found = gc.parse_requirements(path)
+    assert [(s.name, s.version) for s in found if s.kind == "registry"] == [
         ("requests", "2.32.3"), ("colorama", "0.4.6"), ("some_pkg.name", "1.0.0rc1"),
         ("numpy", "2.2.6"), ("numpy", "2.3.1"),
     ]
+    # Nothing else is dropped: without a lock not even `-e .` is known to be ours.
+    assert [s.key for s in found if s.kind != "registry"] == [
+        "-e .", "--index-url https://example.org", "unpinned>=1.0"]
 
 
 # --- where things are kept ----------------------------------------------------

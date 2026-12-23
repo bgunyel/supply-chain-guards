@@ -46,9 +46,7 @@ import tomllib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from packaging.utils import canonicalize_name
-
-from supply_chain_guards import guarddog_cached
+from supply_chain_guards import guarddog_cached, sources
 
 LOCK = Path("uv.lock")
 BACKUP = Path("uv.lock.preupgrade")
@@ -100,8 +98,8 @@ def osv() -> int:
     return run("osv-scanner", f"--lockfile={LOCK}")
 
 
-def locked_at(ref: str) -> set[tuple[str, str]] | None:
-    """Every (name, version) in uv.lock as committed at `ref`.
+def locked_at(ref: str) -> sources.Baseline | None:
+    """Every identity uv.lock pins as committed at `ref`.
 
     None when `ref` has no uv.lock, so that a repository's first lock is
     scanned whole. A ref that does not exist, or a lock that cannot be read,
@@ -116,42 +114,43 @@ def locked_at(ref: str) -> set[tuple[str, str]] | None:
     text = subprocess.run(["git", "show", f"{ref}:./{LOCK}"], capture_output=True,
                           text=True, check=True).stdout
     try:
-        packages = tomllib.loads(text).get("package", [])
-    except tomllib.TOMLDecodeError as exc:
+        return sources.baseline(tomllib.loads(text))
+    except (tomllib.TOMLDecodeError, AttributeError, TypeError, KeyError) as exc:
         say(f"✗ {LOCK} at {ref} cannot be read ({exc}).")
         raise Stop(2)
-    return {(canonicalize_name(p["name"]), str(p["version"]))
-            for p in packages if isinstance(p, dict) and "name" in p and "version" in p}
 
 
 def keep_changed(requirements: Path, ref: str) -> int:
-    """Cut the requirements down to the pins that are not in uv.lock at `ref`.
+    """Cut the requirements down to what uv.lock did not already pin at `ref`.
 
-    Returns how many are left. Names are compared canonically, so `Foo_Bar`
-    in one place and `foo-bar` in the other are one package.
+    Returns how many are left. A registry pin is compared by name and version,
+    names canonically, so `Foo_Bar` in one place and `foo-bar` in the other are
+    one package. Anything else is compared by its identity, and what has none,
+    as an unrecognised line has none, is kept.
     """
-    pins = guarddog_cached.parse_requirements(requirements)
+    found = guarddog_cached.parse_requirements(requirements, LOCK)
     before = locked_at(ref)
     if before is None:
-        say(f"No {LOCK} at {ref}: scanning all {len(pins)} packages.")
-        return len(pins)
-    changed = [(n, v) for n, v in pins if (canonicalize_name(n), v) not in before]
-    requirements.write_text("".join(f"{n}=={v}\n" for n, v in changed))
-    say(f"{len(changed)} of {len(pins)} packages are new or changed since {ref}.")
+        say(f"No {LOCK} at {ref}: scanning all {len(found)} packages.")
+        return len(found)
+    changed = [source for source in found if not before.pins(source)]
+    requirements.write_text("".join(f"{source.line}\n" for source in changed))
+    say(f"{len(changed)} of {len(found)} packages are new or changed since {ref}.")
     return len(changed)
 
 
 def guarddog_sweep(budget: float | None, scan_timeout: float | None,
                    changed_since: str | None = None) -> int:
-    """Flatten uv.lock and scan every pinned package, through the cache.
+    """Flatten uv.lock and scan every package it locks, through the cache.
 
     `uv export --frozen` is load-bearing: without it, an export from a lock
     that has drifted from pyproject.toml re-resolves and rewrites uv.lock, so
     a read-only command would edit the lock and then scan a resolution nobody
     chose, and `verify` would audit one lock and scan another.
 
-    With `changed_since`, only the packages that uv.lock did not already pin
-    at that ref are scanned: what a pull request adds. That is what makes the
+    With `changed_since`, only what uv.lock did not already pin at that ref is
+    scanned, and whatever cannot be told apart from it: what a pull request
+    adds. That is what makes the
     scan affordable in CI, which starts with no cache.
     """
     with tempfile.TemporaryDirectory(prefix="supply-chain-guards-") as workdir:
@@ -164,6 +163,12 @@ def guarddog_sweep(budget: float | None, scan_timeout: float | None,
             say("Nothing to scan.")
             return 0
         argv = ["guarddog-cached", str(requirements)]
+        # The lock goes too for a line that is not a PyPI pin, which can only be
+        # judged beside it, and for what only the lock reports.
+        if any(source.kind != sources.REGISTRY
+               for lock in (None, LOCK)
+               for source in guarddog_cached.parse_requirements(requirements, lock)):
+            argv += ["--lock", str(LOCK)]
         if budget is not None:
             argv += ["--time-budget", f"{budget:g}"]
         if scan_timeout is not None:
@@ -295,13 +300,14 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
                      "completed scans are cached, so running it again continues")
             sub.add_argument(
                 "--scan-timeout", type=float, metavar="SECONDS",
-                help="kill any one GuardDog scan after SECONDS (default "
-                     f"{guarddog_cached.SCAN_TIMEOUT_SECONDS:g}; 0 waits forever)")
+                help="kill any one GuardDog scan, or git fetch, after SECONDS (default "
+                     f"{guarddog_cached.SCAN_TIMEOUT_SECONDS:g}; 0 waits forever, though "
+                     "no one git call ever does)")
         if name == "scan":
             sub.add_argument(
                 "--changed-since", metavar="REF",
-                help="scan only the packages uv.lock did not pin at REF, such as a "
-                     "pull request's base branch; all of them if REF has no uv.lock")
+                help="scan only what uv.lock did not pin at REF, such as a "
+                     "pull request's base branch; all of it if REF has no uv.lock")
     return parser.parse_args(argv)
 
 

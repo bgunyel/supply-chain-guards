@@ -5,6 +5,18 @@ Drop-in replacement for `guarddog pypi verify <requirements-file>` that
 caches per-package results so unchanged versions are not re-scanned, and
 that decides pass/fail on evidence rather than on an exit code.
 
+Nothing is dropped
+------------------
+A lock holds more than PyPI releases. A git source is fetched at its locked
+commit and its checkout scanned (`gitsource`). An archive or a path cannot be
+scanned, and a line may not be understood: each is INCOMPLETE and named. Only
+the repository's own packages are left out, and only `uv.lock` (`--lock`) says
+which those are. `sources` says what each line is and the identity it goes by,
+which is what "a package" means below wherever it is not from PyPI.
+
+PyPI's metadata rules (typosquatting, metadata_mismatch and others) need a
+PyPI release, so they do not run on a git source, and every run says so.
+
 Why not the exit code
 ---------------------
 `guarddog pypi scan` exits 0 whether it found nothing, found three
@@ -43,8 +55,8 @@ cached package without re-scanning anything.
 
 The shared cache
 ----------------
-A scan result is a fact about PyPI — package X at version Y, judged by
-GuardDog Z — not a fact about any one project, so results are cached in
+A scan result is a fact about code — package X at version Y, or a git commit,
+judged by GuardDog Z — not a fact about any one project, so results are cached in
 `$XDG_CACHE_HOME/guarddog-cached/cache.json` and every project on the
 machine reuses every other project's scans. This module lives in
 supply-chain-guards, installed once per machine with `uv tool install`, so a
@@ -52,12 +64,15 @@ project gets the wrapper without copying a script into its own `scripts/`
 and without depending on a library whose upgrades the wrapper vets.
 
 Being shared is what makes the cache worth having and is also the source
-of everything careful about it: entries are keyed on all three of
-(name, version, guarddog_version); a save re-reads and merges under an
+of everything careful about it: entries are keyed on the identity of what was
+scanned and on the GuardDog version (for a PyPI release: name, version,
+guarddog_version); a save re-reads and merges under an
 exclusive lock; and the file is replaced by rename.
 
 **Only complete scans are cached.** A scan that reported `errors` is
-re-run next time rather than frozen — a transient network failure should
+re-run next time rather than frozen (with one exception: that a commit holds a
+submodule, LFS content or a link out of itself is a fact about the commit, and
+a finished scan of the rest of it is kept) — a transient network failure should
 heal itself, and a permanent one should keep saying so. A scan that never
 returns at all is one of those transient failures, so each one is given
 `SCAN_TIMEOUT_SECONDS` and then killed: a sweep that blocks forever on a
@@ -99,11 +114,19 @@ the gate.
 
 Accepted findings
 -----------------
-`accepted.json`, beside the cache, waives named rules for a specific
-package version machine-wide. Waivers are keyed on (name, version) rather
-than including the GuardDog version, since the decision is about the
-package's code and that has not changed; a *new* package version is never
-covered by an old waiver.
+`accepted.json`, beside the cache, waives named rules for one identity
+machine-wide: a package version, or a git commit. The key does not include
+the GuardDog version, since the decision is about the code and that has not
+changed; a *new* version or commit is never covered by an old waiver. A
+directory's key holds only its relative path, so its waiver accepts that path
+in any repository, whatever is there.
+
+A rule can also say that something was not scanned. Waiving one does not make
+it clean: it is named on every run as accepted without being scanned. Where
+there is no exact thing to accept, or fetching it is unsafe, or running again
+may read it (a failed fetch, a git scan that did not finish), or the scanner
+cannot reach what was written, the rule cannot be waived at all
+(`NOT_WAIVABLE`).
 """
 from __future__ import annotations
 
@@ -112,6 +135,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -123,12 +147,13 @@ from typing import Iterator
 
 from packaging.utils import canonicalize_version
 
+from supply_chain_guards import gitsource, sources
+from supply_chain_guards.sources import parse_requirements
+
 try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows has no flock
     fcntl = None
-
-REQ_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*==\s*([^\s;]+)")
 
 LEGACY_CACHE_NAME = ".guarddog-cache.json"
 
@@ -164,6 +189,22 @@ CLEAN = "clean"
 ADVISORY = "advisory"
 BLOCKED = "blocked"
 INCOMPLETE = "incomplete"
+#: Nothing found, but only because a person accepted that something is unread.
+ACCEPTED = "accepted"
+
+#: Rules that did not run which no waiver clears.
+NOT_WAIVABLE = frozenset({
+    sources.UNIDENTIFIED, sources.NOT_UNDERSTOOD, sources.REFUSED, gitsource.FETCH_FAILED,
+    gitsource.SCAN_INCOMPLETE, gitsource.OUT_OF_REACH,
+})
+
+#: Rules that say some code was not read at all.
+NOT_SCANNED = frozenset({
+    sources.UNREADABLE, gitsource.ACCESS_REFUSED, *gitsource.CONTENT_NOT_SCANNED,
+})
+
+METADATA_NOTE = ("  · git source: PyPI's metadata rules (typosquatting, metadata_mismatch "
+                 "and the others) did not run")
 
 #: `errors` is the field the whole verdict rests on: it is what distinguishes
 #: "checked and found nothing" from "never checked". Its *absence* is treated
@@ -246,13 +287,17 @@ def reports_dir() -> Path:
     return cache_path().parent / "reports"
 
 
-def entry_key(name: str, version: str, guarddog_version: str) -> str:
-    """The three facts a scan result depends on, as one cache key."""
-    return f"{name}=={version}@{guarddog_version}"
+def entry_key(name: str, version: str | None, guarddog_version: str) -> str:
+    """The identity and the GuardDog a scan result depends on, as one cache key.
+
+    A PyPI release is given as its name and version; anything else is given as
+    its whole identity, with no version.
+    """
+    return f"{waiver_key(name, version)}@{guarddog_version}"
 
 
 #: Everything outside this set is replaced before a key becomes a filename.
-#: `REQ_RE` pins a package name to `[A-Za-z0-9][A-Za-z0-9._-]*`, but it
+#: A registry pin's name is `[A-Za-z0-9][A-Za-z0-9._-]*`, but a line
 #: accepts any run of non-space, non-`;` characters as the *version* — which
 #: admits `/` and `..`. The requirements file is untrusted input to this
 #: extent: it is generated by `uv export`, but a wrapper that writes files
@@ -260,7 +305,11 @@ def entry_key(name: str, version: str, guarddog_version: str) -> str:
 _UNSAFE_IN_FILENAME = re.compile(r"[^A-Za-z0-9._@=+-]")
 
 
-def report_path(name: str, version: str, guarddog_version: str) -> Path:
+#: Longer than any filename may be, less room for the suffixes added to one.
+_LONGEST_STEM = 200
+
+
+def report_path(name: str, version: str | None, guarddog_version: str) -> Path:
     """Where the raw report for one cache entry lives.
 
     The filename is the cache key, so a human reading the cache can find the
@@ -268,18 +317,18 @@ def report_path(name: str, version: str, guarddog_version: str) -> Path:
     """
     key = entry_key(name, version, guarddog_version)
     safe = _UNSAFE_IN_FILENAME.sub("_", key)
-    if safe != key:
+    if safe != key or len(safe) > _LONGEST_STEM:
         # The substitution is many-to-one, so two distinct keys could land on
         # one filename and a report could describe the wrong package. Only
         # ordinary keys keep a filename that reads like the key; anything that
         # had to be rewritten pays for a disambiguator.
-        safe = f"{safe}.{hashlib.sha256(key.encode()).hexdigest()[:12]}"
+        safe = f"{safe[:_LONGEST_STEM]}.{hashlib.sha256(key.encode()).hexdigest()[:12]}"
     return reports_dir() / f"{safe}.json"
 
 
-def waiver_key(name: str, version: str) -> str:
+def waiver_key(name: str, version: str | None = None) -> str:
     """Waivers deliberately omit the GuardDog version — see module docstring."""
-    return f"{name}=={version}"
+    return name if version is None else f"{name}=={version}"
 
 
 # --- the cache -----------------------------------------------------------
@@ -390,8 +439,9 @@ def discard_legacy_cache() -> bool:
 REPORT_PROVENANCE_KEY = "_guarddog_cached"
 
 
-def save_report(name: str, version: str, guarddog_version: str, report: dict,
-                scanned_at: str, scanned_version: str | None = None) -> Path:
+def save_report(name: str, version: str | None, guarddog_version: str, report: dict,
+                scanned_at: str, scanned_version: str | None = None,
+                package: str | None = None) -> Path:
     """Keep GuardDog's full report beside the cache entry that summarises it.
 
     Written for completed scans only, so that the presence of a report and
@@ -405,7 +455,7 @@ def save_report(name: str, version: str, guarddog_version: str, report: dict,
     path = report_path(name, version, guarddog_version)
     stored = dict(report)
     stored[REPORT_PROVENANCE_KEY] = {
-        "package": name,
+        "package": package or name,
         "version": version,
         "guarddog_version": guarddog_version,
         "cache_key": entry_key(name, version, guarddog_version),
@@ -441,8 +491,8 @@ def load_accepted() -> dict:
     return data
 
 
-def waived_rules(accepted: dict, name: str, version: str) -> set[str]:
-    """Rules a human has accepted for exactly this package version."""
+def waived_rules(accepted: dict, name: str, version: str | None = None) -> set[str]:
+    """Rules a human has accepted for exactly this identity."""
     record = accepted["accepted"].get(waiver_key(name, version))
     if not isinstance(record, dict):
         return set()
@@ -472,18 +522,6 @@ def get_guarddog_version(timeout: float | None = VERSION_TIMEOUT_SECONDS) -> str
         timeout=timeout,
     )
     return out.stdout.strip().splitlines()[0]
-
-
-def parse_requirements(path: Path) -> list[tuple[str, str]]:
-    pairs: list[tuple[str, str]] = []
-    for line in path.read_text().splitlines():
-        line = line.split("#", 1)[0].strip()
-        if not line or line.startswith("-"):
-            continue
-        m = REQ_RE.match(line)
-        if m:
-            pairs.append((m.group(1).lower(), m.group(2)))
-    return pairs
 
 
 def risks_problem(holder: dict) -> str | None:
@@ -568,9 +606,11 @@ def _pypi_release_key(version: str) -> str | None:
     return canonical if canonical != version else None
 
 
-def _scan_once(name: str, version: str,
+def _scan_once(name: str, version: str | None,
                timeout: float | None = SCAN_TIMEOUT_SECONDS) -> tuple[dict, dict | None]:
     """Run one `guarddog pypi scan` and reduce it to (entry, raw report).
+
+    With no `version`, `name` is a directory and what is in it is scanned.
 
     The raw report is None when the output could not be read as one, which
     lets the caller tell "nothing worth storing" from "a report that has
@@ -581,9 +621,10 @@ def _scan_once(name: str, version: str,
     unconditionally; see `SCAN_TIMEOUT_SECONDS` for why that is a bug and
     not a default.
     """
+    release = [] if version is None else ["--version", version]
     try:
         proc = subprocess.run(
-            ["guarddog", "pypi", "scan", name, "--version", version, "--output-format=json"],
+            ["guarddog", "pypi", "scan", name, *release, "--output-format=json"],
             capture_output=True, text=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired:
@@ -750,6 +791,61 @@ def scan_package(name: str, version: str, guarddog_version: str | None = None,
     return entry
 
 
+def _not_read(rule: str, message: str) -> dict:
+    """The entry of a git source that nothing was learnt about."""
+    return {"issues": 0, "errors": {rule: message}, "risks": []}
+
+
+def scan_git(source: sources.Source, guarddog_version: str | None = None,
+             timeout: float | None = SCAN_TIMEOUT_SECONDS) -> dict:
+    """Fetch one git source, scan its checkout, and return the facts.
+
+    The same entry as `scan_package` returns, and like it never a judgement.
+    `timeout` limits the fetch and the scan each. One deadline over both would
+    let a slow fetch leave the scan no time. A git call is limited by
+    `gitsource.GIT_TIMEOUT_SECONDS` even when `timeout` is None.
+
+    A scan that did not finish is `gitsource.SCAN_INCOMPLETE`, which no waiver
+    clears: nobody can say how much of the checkout it read. A single rule that
+    failed in a scan that did finish keeps its own name, as for a package.
+    """
+    deadline = None if timeout is None else time.monotonic() + timeout
+    try:
+        with tempfile.TemporaryDirectory(prefix="guarddog-cached-git-") as work:
+            # One folder down, as an sdist unpacks, so that rules written for
+            # `*/setup.py` see the one at the top of the repository. Resolved,
+            # as GuardDog resolves what it is given: the paths checked for
+            # length are then the ones it walks.
+            tree = Path(os.path.realpath(work)) / "tree"
+            try:
+                not_scanned = gitsource.checkout(
+                    source.git, tree / f"{source.name}-{source.git.commit[:12]}", deadline)
+            except gitsource.FetchError as exc:
+                return _not_read(exc.rule, exc.message)
+            except OSError as exc:  # no git here, or no room for what it writes
+                return _not_read(gitsource.FETCH_FAILED,
+                                 sources.printable(f"could not be fetched: {exc}"))
+            entry, report = _scan_once(str(tree), None, timeout)
+    except (OSError, RecursionError) as exc:
+        # Making or removing the checkout, or starting GuardDog. It must not
+        # end the sweep, and what it left of this source cannot be relied on.
+        return _not_read(gitsource.SCAN_INCOMPLETE,
+                         sources.printable(f"the scan did not finish: {exc}. Run it again"))
+
+    unfinished = entry["errors"].pop("guarddog-cached", None)
+    # What GuardDog prints for a scan that failed has errors and no results.
+    if not unfinished and report is not None and not isinstance(report.get(RESULTS_KEY), dict):
+        unfinished = "GuardDog reported no results"
+    if unfinished:
+        entry["errors"][gitsource.SCAN_INCOMPLETE] = f"{unfinished}. Run it again"
+
+    if guarddog_version is not None and not entry["errors"] and report is not None:
+        save_report(source.key, None, guarddog_version, {**report, "package": source.name},
+                    entry["scanned_at"], package=source.name)
+    entry["errors"].update(not_scanned)
+    return entry
+
+
 def _kept_score(score: object) -> dict:
     """GuardDog's own headline score, for the report only — never the verdict.
 
@@ -795,13 +891,16 @@ def verdict_for(entry: dict, waived: set[str]) -> tuple[str, list[str]]:
     Returns the verdict and the identifiers that caused it, so the caller
     can say *why* rather than only *what*.
 
+    No waiver clears a rule in `NOT_WAIVABLE`. Where a waiver does clear one
+    in `NOT_SCANNED`, what is left with no findings is ACCEPTED, not CLEAN.
+
     An entry that cannot be judged is INCOMPLETE whatever is waived: a waiver
     accepts a finding, and nobody can say what this entry found.
     """
     if entry_problem(entry):
         return INCOMPLETE, sorted(set(_entry_errors(entry)) - waived | {"guarddog-cached"})
 
-    unrun = sorted(set(entry["errors"]) - waived)
+    unrun = sorted(set(entry["errors"]) - (waived - NOT_WAIVABLE))
     if unrun:
         return INCOMPLETE, unrun
 
@@ -820,6 +919,9 @@ def verdict_for(entry: dict, waived: set[str]) -> tuple[str, list[str]]:
         return BLOCKED, blocking
     if live:
         return ADVISORY, sorted({risk_label(risk) for risk in live})
+    unread = sorted(set(entry["errors"]) & NOT_SCANNED)
+    if unread:
+        return ACCEPTED, unread
     return CLEAN, []
 
 
@@ -865,10 +967,16 @@ def render(label: str, entry: dict, verdict: str, rules: list[str]) -> str:
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog=Path(argv[0]).name,
-        description="Scan every pinned package in a requirements file, reusing a "
+        description="Scan everything a requirements file names, reusing a "
                     "machine-wide cache of previous scans.",
     )
-    parser.add_argument("requirements", help="a requirements file of name==version lines")
+    parser.add_argument("requirements", help="a requirements file, as `uv export` writes one")
+    parser.add_argument(
+        "--lock", type=Path, default=None, metavar="UV_LOCK",
+        help="the uv.lock the requirements were exported from. It says which local "
+             "lines are the repository's own, and the hashes that identify archives. "
+             "Without it, every local line is reported as not checked.",
+    )
     parser.add_argument(
         "--time-budget", type=float, default=None, metavar="SECONDS",
         help="stop starting new scans once SECONDS have elapsed, and exit "
@@ -881,12 +989,41 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help=f"kill any single scan still running after SECONDS (default "
              f"{SCAN_TIMEOUT_SECONDS:g}). A killed scan is INCOMPLETE rather than a "
              f"pass, and is not cached, so the next run tries it again. 0 waits "
-             f"forever, which risks a sweep that never returns.",
+             f"forever, which risks a sweep that never returns. For a git source "
+             f"the fetch and the scan each get SECONDS, and no one git call gets "
+             f"more than {gitsource.GIT_TIMEOUT_SECONDS:g} whatever is given.",
     )
     return parser.parse_args(argv[1:])
 
 
+def _exit_on(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+@contextmanager
+def _cleanup_on_termination() -> Iterator[None]:
+    """Turn a signal that would kill outright into an exit, so `finally` runs.
+
+    A git checkout is removed however the run ends. A signal somebody else has
+    taken over, or set to be ignored, as `nohup` does, is left alone.
+    """
+    taken = [signum for signum in (signal.SIGTERM, signal.SIGHUP)
+             if signal.getsignal(signum) == signal.SIG_DFL]
+    for signum in taken:
+        signal.signal(signum, _exit_on)
+    try:
+        yield
+    finally:
+        for signum in taken:
+            signal.signal(signum, signal.SIG_DFL)
+
+
 def main(argv: list[str]) -> int:
+    with _cleanup_on_termination():
+        return _sweep(argv)
+
+
+def _sweep(argv: list[str]) -> int:
     args = _parse_args(argv)
     budget = args.time_budget
     # 0 is the explicit "wait forever" escape hatch, for the slow link where a
@@ -908,23 +1045,28 @@ def main(argv: list[str]) -> int:
         print(f"Removed stale ./{LEGACY_CACHE_NAME} (predates structured results; "
               f"its packages will be re-scanned)", flush=True)
 
-    pairs = parse_requirements(req_path)
-    print(f"GuardDog v{guarddog_version} — {len(pairs)} packages to evaluate", flush=True)
+    found = parse_requirements(req_path, args.lock)
+    print(f"GuardDog v{guarddog_version} — {len(found)} packages to evaluate", flush=True)
 
-    tally = {CLEAN: 0, ADVISORY: 0, BLOCKED: 0, INCOMPLETE: 0}
+    tally = {CLEAN: 0, ADVISORY: 0, BLOCKED: 0, INCOMPLETE: 0, ACCEPTED: 0}
     problems: list[tuple[str, str, list[str], Path]] = []
     skipped: list[str] = []
     cached = scanned = 0
     started = time.monotonic()
 
     try:
-        for name, version in pairs:
-            label = f"{name}=={version}"
+        for source in found:
+            name, version = ((source.name, source.version) if source.kind == sources.REGISTRY
+                             else (source.key, None))
+            label = waiver_key(name, version)
             key = entry_key(name, version, guarddog_version)
             waived = waived_rules(accepted, name, version)
 
             entry = entries.get(key)
-            if entry_problem(entry):
+            if source.problem:
+                # Nothing to fetch or scan, so nothing to reuse either.
+                entry = {"issues": 0, "errors": dict([source.problem]), "risks": []}
+            elif entry_problem(entry):
                 entry = None  # absent or damaged: either way there is no result to reuse
             if entry is None and budget is not None and time.monotonic() - started >= budget:
                 # Keep going rather than break: cached packages cost nothing
@@ -933,17 +1075,23 @@ def main(argv: list[str]) -> int:
                 print(f"[skipped] {label} — time budget reached", flush=True)
                 continue
 
-            if entry is not None:
+            if source.problem:
+                print(f"[not scanned] {label}", flush=True)
+            elif entry is not None:
                 cached += 1
                 print(f"[cached] {label}", flush=True)
             else:
                 scanned += 1
                 print(f"[scanning] {label}", flush=True)
-                entry = scan_package(name, version, guarddog_version, scan_timeout)
+                if source.git:
+                    entry = scan_git(source, guarddog_version, scan_timeout)
+                else:
+                    entry = scan_package(name, version, guarddog_version, scan_timeout)
                 # Only complete scans are cached. An incomplete one is a
                 # non-result; freezing it would be the very bug this
-                # wrapper exists to avoid.
-                if not entry["errors"]:
+                # wrapper exists to avoid. Content a commit does not hold is
+                # the exception: that stays true of the commit.
+                if not set(entry["errors"]) - set(gitsource.CONTENT_NOT_SCANNED):
                     entries[key] = entry
                     save_cache(cache)
 
@@ -952,6 +1100,14 @@ def main(argv: list[str]) -> int:
             detail = render(label, entry, verdict, rules)
             if detail:
                 print(detail, flush=True)
+            for rule in sorted(set(_entry_errors(entry)) & NOT_SCANNED & waived):
+                print(f"  ⚠ ACCEPTED without being scanned — {label}: "
+                      f"{rule}: {entry['errors'][rule]}", flush=True)
+            if source.path_only:
+                print("  · a waiver for this covers the path, not what is in it: the same "
+                      "path in every repository on this machine", flush=True)
+            if source.kind == sources.GIT:
+                print(METADATA_NOTE, flush=True)
             if verdict in (BLOCKED, INCOMPLETE):
                 problems.append((label, verdict, rules,
                                  report_path(name, version, guarddog_version)))
@@ -966,12 +1122,15 @@ def main(argv: list[str]) -> int:
     print(f"\nSummary: {cached} cached, {scanned} scanned"
           f"{f', {len(skipped)} skipped' if skipped else ''}.")
     print(f"  clean {tally[CLEAN]} · advisory findings {tally[ADVISORY]} · "
-          f"BLOCKED {tally[BLOCKED]} · INCOMPLETE {tally[INCOMPLETE]}")
+          f"BLOCKED {tally[BLOCKED]} · INCOMPLETE {tally[INCOMPLETE]}"
+          f"{f' · accepted unscanned {tally[ACCEPTED]}' if tally[ACCEPTED] else ''}")
 
     if problems:
         print("\nNot passed:")
         for label, verdict, rules, report in problems:
             print(f"  {verdict.upper():10s} {label}  ({', '.join(rules)})")
+            if set(rules) & NOT_WAIVABLE:
+                print(f"  {'':10s} cannot be waived")
             # Entries cached before reports existed have none, and an
             # INCOMPLETE scan never had one; say nothing rather than name a
             # path that is not there.

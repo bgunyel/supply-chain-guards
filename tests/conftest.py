@@ -1,20 +1,28 @@
 """Fixtures shared by the tests: an isolated cache and fake external tools.
 
 Nothing here touches the network or the real machine-wide cache. Every test
-gets its own XDG_CACHE_HOME, and `guarddog`, `osv-scanner` and `uv` are
-replaced on PATH by small scripts that do what a test's plan tells them to
-and log every call, so a test can assert what was run as well as what came
-out.
+gets its own XDG_CACHE_HOME and reads no git configuration of the machine's,
+a test that runs a `guarddog`, `osv-scanner`, `uv` or `ssh` it did not fake
+fails, whether or not the machine has one, and the first three are replaced on
+PATH by small scripts
+that do what a test's plan tells them to and log every call, so a test can
+assert what was run as well as what came out. `git` is the real one: a git
+server is a directory of bare repositories behind a fake `ssh`.
 """
 from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
+import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+
+from supply_chain_guards import gitsource
 
 #: Exits that all mean "failed": what a tool returns for a finding, for a wrong
 #: call or an error of its own, and -9, which is `subprocess`'s way of saying
@@ -47,11 +55,28 @@ if args == ["--version"]:
     time.sleep(plan.get("version_sleep", 0))
     print(plan.get("version", "2.9.0"))
     leave(plan.get("version_exit", 0))
-name, version = args[2], args[4]
-item = plan["scans"].get(f"{name}=={version}")
+if args[3] == "--version":
+    name, version = args[2], args[4]
+    item = plan["scans"].get(f"{name}=={version}")
+    missing = f"no release {version}"
+else:
+    # A directory: note what is in it, then answer for the one folder at its top.
+    name, files = args[2], {}
+    for folder, folders, names in os.walk(name):
+        for entry in [*folders, *names]:
+            path = os.path.join(folder, entry)
+            relative = os.path.relpath(path, name)
+            if os.path.islink(path):
+                files[relative] = "-> " + os.readlink(path)
+            elif os.path.isfile(path):
+                files[relative] = open(path, errors="replace").read()
+    [top] = os.listdir(name)
+    with open(os.environ["FAKE_GUARDDOG_LOG"] + ".trees", "a") as log:
+        log.write(json.dumps({"args": args, "top": top, "files": files}) + "\\n")
+    item = plan["scans"].get(top)
+    missing = f"nothing planned for {top}"
 if item is None:
-    print(json.dumps({"package": name, "issues": 0,
-                      "errors": {"fetch": f"no release {version}"}}))
+    print(json.dumps({"package": name, "issues": 0, "errors": {"fetch": missing}}))
     sys.exit(0)
 time.sleep(item.get("sleep", 0))
 if "raw" in item:
@@ -67,7 +92,7 @@ leave(item.get("exit", 0))
 # working directory's uv.lock and the file that --lockfile names, then does what
 # the plan says for the first plan key that prefixes its arguments.
 FAKE_TOOL = LEAVE + """\
-import json, shutil
+import json, shutil, time
 tool = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
 lock = os.path.join(os.getcwd(), "uv.lock")
@@ -87,6 +112,7 @@ for prefix, action in plan.items():
             open(out, "w").write(action["write_output"])
         if "stdout" in action:
             sys.stdout.write(action["stdout"])
+        time.sleep(action.get("sleep", 0))
         leave(action.get("exit", 0))
 sys.exit(0)
 """
@@ -95,6 +121,48 @@ sys.exit(0)
 def _script(path: Path, body: str) -> None:
     path.write_text(f"#!{sys.executable}\n{body}")
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+#: What a test may only meet as a fake: a machine may have its own, or none.
+GUARDED = ("guarddog", "osv-scanner", "uv", "ssh")
+
+
+@pytest.fixture(scope="session")
+def guard_bin(tmp_path_factory):
+    """Stand-ins that say they were run."""
+    root = tmp_path_factory.mktemp("guard")
+    for name in GUARDED:
+        path = root / name
+        path.write_text(f'#!/bin/sh\necho {name} >> "$UNFAKED_LOG"\nexit 97\n')
+        path.chmod(0o755)
+    return root
+
+
+@pytest.fixture(autouse=True)
+def unfaked(guard_bin, tmp_path, monkeypatch):
+    """Put the stand-ins ahead of the machine's tools, and fail if one was run.
+
+    Autouse, so it comes before the fixtures that put their fakes ahead of it.
+    """
+    log = tmp_path / "unfaked.log"
+    monkeypatch.setenv("UNFAKED_LOG", str(log))
+    monkeypatch.setenv("PATH", f"{guard_bin}{os.pathsep}{os.environ['PATH']}")
+    yield log
+    assert not log.exists(), f"ran the real thing, not a fake: {log.read_text()}"
+
+
+@contextmanager
+def within(seconds: int):
+    """Fail if the block is still running after `seconds`, rather than wait."""
+    def late(*_):
+        raise AssertionError(f"still running after {seconds}s")
+    previous = signal.signal(signal.SIGALRM, late)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 @pytest.fixture(autouse=True)
@@ -136,13 +204,22 @@ class FakeGuardDog:
                raw: str | None = None, stderr: str = "", exit: int = 0,
                sleep: float = 0) -> None:
         """What a scan of one pin does: print `report`, or `raw` with `stderr`."""
+        self._plan(f"{name}=={version}", report, raw, stderr, exit, sleep)
+
+    def answer_tree(self, name: str, commit: str, report: dict | None = None, *,
+                    raw: str | None = None, stderr: str = "", exit: int = 0,
+                    sleep: float = 0) -> None:
+        """The same for the scan of a git source's checkout."""
+        self._plan(f"{name}-{commit[:12]}", report, raw, stderr, exit, sleep)
+
+    def _plan(self, scan: str, report, raw, stderr, exit, sleep) -> None:
         item: dict = {"exit": exit, "sleep": sleep}
         if raw is not None:
             item["raw"] = raw
             item["stderr"] = stderr
         else:
             item["report"] = report
-        self.plan["scans"][f"{name}=={version}"] = item
+        self.plan["scans"][scan] = item
         self._save()
 
     def scans(self) -> list[str]:
@@ -150,7 +227,110 @@ class FakeGuardDog:
         if not self.log_path.exists():
             return []
         calls = [json.loads(line) for line in self.log_path.read_text().splitlines()]
-        return [f"{c[2]}=={c[4]}" for c in calls if c[:2] == ["pypi", "scan"]]
+        return [f"{c[2]}=={c[4]}" for c in calls
+                if c[:2] == ["pypi", "scan"] and c[3] == "--version"]
+
+    def trees(self) -> list[dict]:
+        """Every directory scanned: its arguments, top folder and files."""
+        log = Path(f"{self.log_path}.trees")
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+FAKE_SSH = """\
+import json, os, shlex, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+plan = json.load(open(os.path.join(here, "plan.json")))
+with open(os.path.join(here, "log.jsonl"), "a") as log:
+    log.write(json.dumps({"args": sys.argv[1:], "env": dict(os.environ), "pid": os.getpid()}) + "\\n")
+time.sleep(plan.get("sleep", 0))
+if "stderr" in plan:
+    sys.stderr.write(plan["stderr"])
+    sys.exit(128)
+command, path = shlex.split(sys.argv[-1])
+os.execvp(command, [command, os.path.join(plan["repositories"], path.lstrip("/"))])
+"""
+
+
+@pytest.fixture(autouse=True)
+def isolated_git(tmp_path, monkeypatch):
+    """No test reads the machine's git configuration, keys or helpers.
+
+    Nor, run from inside a git hook, writes to the repository it is run for.
+    """
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    # git reads ignore and attributes files that no configuration names.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setenv("GIT_ATTR_NOSYSTEM", "1")
+    for variable in (*gitsource._REPOSITORY_VARIABLES, "GIT_CONFIG_PARAMETERS",
+                     "GIT_CONFIG_COUNT", "GIT_SSH", "GIT_SSH_COMMAND"):
+        monkeypatch.delenv(variable, raising=False)
+
+
+def git_in(directory: Path, *args: str, data: str | None = None) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main",
+         *args], cwd=directory, input=data, check=True, capture_output=True,
+        text=True).stdout.strip()
+
+
+class GitServer:
+    """Repositories reached as `ssh://git@example.test/<name>.git`."""
+
+    host = "ssh://git@example.test"
+
+    def __init__(self, root: Path, monkeypatch):
+        self.repositories = root / "repositories"
+        self.work = root / "work"
+        self.bin = root / "ssh"
+        for directory in (self.repositories, self.work, self.bin):
+            directory.mkdir(parents=True)
+        _script(self.bin / "ssh", FAKE_SSH)
+        monkeypatch.setenv("GIT_SSH_COMMAND", str(self.bin / "ssh"))
+        self.answer()
+
+    def answer(self, **plan) -> None:
+        """Serve, after `sleep` seconds; or fail, printing `stderr`."""
+        plan["repositories"] = str(self.repositories)
+        (self.bin / "plan.json").write_text(json.dumps(plan))
+
+    def url(self, name: str) -> str:
+        return f"{self.host}/{name}.git"
+
+    def commit(self, name: str, files: dict[str, str], *, links: dict[str, str] | None = None,
+               gitlinks: tuple[str, ...] = ()) -> str:
+        """Commit these to the repository `name`, and return the commit."""
+        work = self.work / name
+        if not work.exists():
+            work.mkdir()
+            git_in(work, "init", "-q")
+        for path, content in files.items():
+            (work / path).parent.mkdir(parents=True, exist_ok=True)
+            (work / path).write_text(content)
+        for path, target in (links or {}).items():
+            (work / path).parent.mkdir(parents=True, exist_ok=True)
+            (work / path).symlink_to(target)
+        git_in(work, "add", "-A")
+        for path in gitlinks:
+            git_in(work, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},{path}")
+        git_in(work, "commit", "-q", "--allow-empty", "-m", "c")
+        self.publish(name)
+        return git_in(work, "rev-parse", "HEAD")
+
+    def publish(self, name: str) -> None:
+        bare = self.repositories / f"{name}.git"
+        if not bare.exists():
+            git_in(self.repositories, "init", "-q", "--bare", str(bare))
+        git_in(self.work / name, "push", "-q", "--force", "--tags", str(bare), "HEAD:main")
+
+    def fetches(self) -> list[dict]:
+        log = self.bin / "log.jsonl"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+@pytest.fixture
+def server(tmp_path, monkeypatch):
+    return GitServer(tmp_path / "git-server", monkeypatch)
 
 
 @pytest.fixture

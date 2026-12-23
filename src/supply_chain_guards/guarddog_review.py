@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The review ledger: which stored reports a human has already adjudicated.
 
-`guarddog-cached` keeps a full GuardDog report for every package version it
-has scanned. Most carry nothing to decide. A few carry a finding that has to
+`guarddog-cached` keeps a full GuardDog report for every package version and
+git commit it has scanned. Most carry nothing to decide. A few carry a finding that has to
 be read by a person and either waived or acted on, and that reading is the
 expensive part — it means opening the rule, finding the matched text, and
 judging whether the detection is a defect or a real behaviour.
@@ -25,8 +25,8 @@ What makes a review stale
 -------------------------
 A review is of a *report*, not of a package. The same code scanned by a
 newer GuardDog can produce findings nobody has seen, so entries are keyed on
-the full cache key — (name, version, guarddog_version) — exactly like the
-report they describe.
+the full cache key — what was scanned and the GuardDog version — exactly like
+the report they describe.
 
 Within one key, the ledger stores a digest of the findings that were
 actually adjudicated: for each risk, its rule, severity and location, plus
@@ -265,10 +265,21 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv[1:])
 
 
+def _waiver_hint(cache_key: str) -> list[str]:
+    """For a source that is not a PyPI release, the key its waiver goes under.
+
+    A git URL holds an '@' of its own, so which part is the GuardDog version is
+    worth not leaving to the reader.
+    """
+    identity = cache_key.rpartition("@")[0]
+    return [f"waive under: {identity}"] if " @ " in identity else []
+
+
 def _report_lines(report: Report, prefix: str = "") -> list[str]:
     lines = [f"{prefix}{report.key}" + ("  ← fails the gate" if report.blocking else "")]
     lines.extend(f"{prefix}    {line}" for line in describe(report.subject))
     lines.append(f"{prefix}    report: {report.path}")
+    lines.extend(f"{prefix}    {line}" for line in _waiver_hint(report.key))
     return lines
 
 
@@ -288,6 +299,8 @@ def main(argv: list[str]) -> int:
         entry = record_review(ledger, match[0], args.outcome, args.note)
         save_reviewed(ledger)
         print(f"Recorded {args.record}: {entry['outcome']} — {entry['note']}")
+        for line in _waiver_hint(args.record):
+            print(line)
         if entry["outcome"] == "waived":
             # The ledger is bookkeeping; the gate reads accepted.json alone.
             print("Note: this records the review only. The finding still blocks "

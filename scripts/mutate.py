@@ -7,11 +7,14 @@ Run from the repository root, in its environment:
 
 Each mutant gets its own copy of src/, placed first on PYTHONPATH, so the
 working tree is never modified and mutants run in parallel. A mutant is
-caught only when the tests ran on it and some failed. Exit 0 when every
+caught only when the tests ran on it and some failed. The test files named for
+the mutated module run first, and the whole suite only when they do not catch
+it, so that most mutants are settled without the rest. Exit 0 when every
 mutant is caught; 1 when
 
-* the suite does not pass on an unmodified copy, which is checked first: no
-  mutant is run, because a suite that cannot pass cannot catch anything;
+* the suite, or one of those sets of files run by itself, does not pass on an
+  unmodified copy, which is checked first: no mutant is run, because tests that
+  cannot pass cannot catch anything;
 * a mutant is MISSED: the suite still passes;
 * a mutant's text is NOT FOUND exactly once;
 * a mutant is BROKEN: a module of the package can no longer be imported;
@@ -46,7 +49,18 @@ except BaseException as error:
     print("\nimport failed:", *f"{type(error).__name__}: {error}".split())
 """
 
+#: The whole suite, as pytest is given it.
+ALL = ("tests",)
 REPORT = "report.xml"
+
+
+def own_tests(filename: str) -> tuple[str, ...]:
+    """The test files named for a module: for cli.py, test_cli.py and test_cli_*.py."""
+    stem = Path(filename).stem
+    found = {path.relative_to(ROOT).as_posix()
+             for pattern in (f"test_{stem}.py", f"test_{stem}_*.py", f"test_*_{stem}.py")
+             for path in (ROOT / "tests").glob(pattern)}
+    return tuple(sorted(found))
 
 
 def python(src: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -57,25 +71,30 @@ def python(src: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def pytest(src: Path) -> subprocess.CompletedProcess[str]:
+def report_of(src: Path, tests: tuple[str, ...]) -> Path:
+    """Where pytest reports on these tests. Each set has its own, so none reads another's."""
+    return src.parent / (REPORT if tests == ALL else f"own-{REPORT}")
+
+
+def pytest(src: Path, tests: tuple[str, ...] = ALL) -> subprocess.CompletedProcess[str]:
     """Run the tests until one fails, with pytest's report written beside `src`."""
     return python(src, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
-                  f"--junitxml={src.parent / REPORT}", "tests")
+                  f"--junitxml={report_of(src, tests)}", *tests)
 
 
-def a_test_failed(src: Path) -> bool:
+def a_test_failed(src: Path, tests: tuple[str, ...] = ALL) -> bool:
     """Whether pytest's report names a failed test.
 
     Its exit 1 does not say so: a process that ends itself can exit 1 too, and
     so does -x when a test file cannot be collected and no test has run. An
     error in a fixture counts, since a test did run into the defect.
     """
-    report = src.parent / REPORT
+    report = report_of(src, tests)
     if not report.exists():
         return False
-    tests = ET.parse(report)
-    return tests.find(".//failure") is not None or any(
-        error.get("message") != "collection failure" for error in tests.iter("error"))
+    results = ET.parse(report)
+    return results.find(".//failure") is not None or any(
+        error.get("message") != "collection failure" for error in results.iter("error"))
 
 
 def import_problem(src: Path) -> str | None:
@@ -89,16 +108,24 @@ def import_problem(src: Path) -> str | None:
     return f"the import exited {proc.returncode}"
 
 
-def unmodified_problem() -> str | None:
-    """Why the suite does not pass on an unmodified copy, or None when it does."""
+def unmodified_run(tests: tuple[str, ...]) -> str | None:
+    """Why these tests do not pass on an unmodified copy, or None when they do."""
     with tempfile.TemporaryDirectory(prefix="unmodified-") as tmp:
         src = Path(tmp) / "src"
         shutil.copytree(ROOT / "src", src)
-        proc = pytest(src)
+        proc = pytest(src, tests)
     if proc.returncode == 0:
         return None
     output = (proc.stdout + proc.stderr).strip()
     return f"pytest exited {proc.returncode}:\n\n{output}"
+
+
+def unmodified_problem() -> str | None:
+    """The same for the suite, and for every set of files a mutant is first put to."""
+    sets = sorted({own_tests(filename) for _, filename, _, _ in MUTANTS} - {()})
+    with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
+        problems = [problem for problem in pool.map(unmodified_run, [ALL, *sets]) if problem]
+    return problems[0] if problems else None
 
 
 def check(mutant: tuple[str, str, str, str]) -> tuple[str, str]:
@@ -114,6 +141,9 @@ def check(mutant: tuple[str, str, str, str]) -> tuple[str, str]:
         problem = import_problem(src)
         if problem:
             return mid, f"BROKEN (the package cannot be imported: {problem})"
+        own = own_tests(filename)
+        if own and pytest(src, own).returncode == 1 and a_test_failed(src, own):
+            return mid, "caught"
         code = pytest(src).returncode
         if code == 0:
             return mid, "MISSED"
