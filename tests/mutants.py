@@ -106,15 +106,15 @@ MUTANTS = [
     ("budget-not-passed-on", "cli.py",
      "        if budget is not None:\n", "        if False:\n"),
     ("verify-ignores-audit", "cli.py",
-     "    status = osv()\n    if status != 0:\n        return status\n    return scan(args)",
-     "    osv()\n    return scan(args)"),
+     "    if not osv_passes():\n        return 1\n    return scan(args)",
+     "    osv_passes()\n    return scan(args)"),
     ("backup-overwritten", "cli.py",
      "    if BACKUP.exists():\n        say(", "    if False:\n        say("),
     ("lock-not-restored", "cli.py",
      "    finally:\n        if BACKUP.exists():", "    finally:\n        if False:"),
     ("adopted-past-osv", "cli.py",
-     "    if osv() != 0:\n        say(\"\", \"✗ Candidate fails OSV",
-     "    if osv() and False:\n        say(\"\", \"✗ Candidate fails OSV"),
+     '    if not osv_passes():\n        say("", "✗ Candidate fails OSV',
+     '    if not osv_passes() and False:\n        say("", "✗ Candidate fails OSV'),
     ("adopted-past-guarddog", "cli.py",
      "    if status != 0:\n        say(\"\", \"✗ Candidate fails GuardDog",
      "    if False:\n        say(\"\", \"✗ Candidate fails GuardDog"),
@@ -414,13 +414,14 @@ MUTANTS += [
      "    reviewed_path().parent.mkdir(parents=True, exist_ok=True)\n"
      "    reviewed_path().write_text(json.dumps(ledger))"),
     ("verify-ignores-the-scan", "cli.py",
-     "        return status\n    return scan(args)", "        return status\n    scan(args)\n    return 0"),
+     "        return 1\n    return scan(args)",
+     "        return 1\n    scan(args)\n    return 0"),
     ("verify-drops-the-scan-timeout", "cli.py",
-     "        return status\n    return scan(args)",
-     "        return status\n    args.scan_timeout = None\n    return scan(args)"),
+     "        return 1\n    return scan(args)",
+     "        return 1\n    args.scan_timeout = None\n    return scan(args)"),
     ("verify-drops-the-budget", "cli.py",
-     "        return status\n    return scan(args)",
-     "        return status\n    args.time_budget = None\n    return scan(args)"),
+     "        return 1\n    return scan(args)",
+     "        return 1\n    args.time_budget = None\n    return scan(args)"),
     ("upgrade-safe-drops-the-scan-timeout", "cli.py",
      "    status = guarddog_sweep(args.time_budget, args.scan_timeout)\n",
      "    status = guarddog_sweep(args.time_budget, None)\n"),
@@ -455,11 +456,14 @@ MUTANTS += [
 
     # --- every way to fail: only exit 1 noticed ---
     ("audit-fails-only-on-1", "cli.py",
-     '    need("osv-scanner")\n    need_lock()\n    return osv()\n',
-     '    need("osv-scanner")\n    need_lock()\n    return int(osv() == 1)\n'),
+     "    return 0 if osv_passes() else 1\n",
+     '    return int(run("osv-scanner", f"--lockfile={LOCK}") == 1)\n'),
     ("verify-stops-only-on-osv-1", "cli.py",
-     "    status = osv()\n    if status != 0:", "    status = osv()\n    if status == 1:"),
-    ("candidate-fails-only-on-osv-1", "cli.py", "    if osv() != 0:\n", "    if osv() == 1:\n"),
+     "    if not osv_passes():\n        return 1\n",
+     '    if run("osv-scanner", f"--lockfile={LOCK}") == 1:\n        return 1\n'),
+    ("candidate-fails-only-on-osv-1", "cli.py",
+     '    if not osv_passes():\n        say("", "✗ Candidate',
+     '    if run("osv-scanner", f"--lockfile={LOCK}") == 1:\n        say("", "✗ Candidate'),
     ("candidate-fails-only-on-guarddog-1", "cli.py",
      '    if status != 0:\n        say("", "✗ Candidate fails GuardDog',
      '    if status == 1:\n        say("", "✗ Candidate fails GuardDog'),
@@ -486,8 +490,11 @@ MUTANTS += [
 
     # --- every way to fail: a tool killed by a signal, a negative exit ---
     ("verify-passes-a-killed-osv", "cli.py",
-     "    status = osv()\n    if status != 0:", "    status = osv()\n    if status > 0:"),
-    ("candidate-passes-a-killed-osv", "cli.py", "    if osv() != 0:\n", "    if osv() > 0:\n"),
+     "    if not osv_passes():\n        return 1\n",
+     '    if run("osv-scanner", f"--lockfile={LOCK}") > 0:\n        return 1\n'),
+    ("candidate-passes-a-killed-osv", "cli.py",
+     '    if not osv_passes():\n        say("", "✗ Candidate',
+     '    if run("osv-scanner", f"--lockfile={LOCK}") > 0:\n        say("", "✗ Candidate'),
     ("killed-guarddog-passes", "guarddog_cached.py",
      "if proc.returncode != 0:", "if proc.returncode > 0:"),
     ("killed-version-check-passes", "guarddog_cached.py",
@@ -507,8 +514,73 @@ MUTANTS += [
     ("review-command-drops-its-exit", "guarddog_review.py",
      "    sys.exit(main(sys.argv))", "    main(sys.argv)"),
     ("upgrade-ignores-uvs-exit", "cli.py",
-     '    return run("uv", "sync", "--all-groups", "--upgrade", "--exclude-newer", cutoff)',
-     '    run("uv", "sync", "--all-groups", "--upgrade", "--exclude-newer", cutoff)\n    return 0'),
+     "    return 0 if status == 0 else 1\n",
+     "    return 0\n"),
+    ("upgrade-fails-only-on-1", "cli.py",
+     "    return 0 if status == 0 else 1\n",
+     "    return int(status == 1)\n"),
+    ("killed-upgrade-passes", "cli.py",
+     "    return 0 if status == 0 else 1\n",
+     "    return int(status > 0)\n"),
+]
+
+MUTANTS += [
+    # --- a tool's own exit code passed on, or not told apart ---
+    ("audit-passes-osvs-exit", "cli.py",
+     "    return 0 if osv_passes() else 1\n",
+     '    return run("osv-scanner", f"--lockfile={LOCK}")\n'),
+    ("verify-passes-osvs-exit", "cli.py",
+     "    if not osv_passes():\n        return 1\n",
+     '    status = run("osv-scanner", f"--lockfile={LOCK}")\n'
+     "    if status != 0:\n        return status\n"),
+    ("upgrade-passes-uvs-exit", "cli.py",
+     "    return 0 if status == 0 else 1\n",
+     "    return status\n"),
+    ("unfinished-scan-not-said", "cli.py",
+     '        say(f"✗ osv-scanner {ending}: the scan did not finish cleanly.")\n',
+     "        pass\n"),
+    ("finding-said-to-be-an-unfinished-scan", "cli.py",
+     "    if code not in (0, 1):\n",
+     "    if code != 0:\n"),
+    ("unfinished-scan-given-a-cause", "cli.py",
+     "the scan did not finish cleanly.\")\n",
+     "the scan did not finish cleanly. OSV could not be reached.\")\n"),
+    # The decision alone, with what is said of the scan left as it is.
+    ("osv-fails-only-on-1", "cli.py",
+     "    return code == 0\n", "    return code != 1\n"),
+    ("killed-osv-passes", "cli.py",
+     "    return code == 0\n", "    return code <= 0\n"),
+    ("interrupted-tool-taken-for-a-failed-one", "cli.py",
+     "    return subprocess.run(argv, stdout=out).returncode\n",
+     "    try:\n        return subprocess.run(argv, stdout=out).returncode\n"
+     "    except BaseException:\n        return 1\n"),
+    # uv's codes that mean something else from this command, one row a call.
+    ("export-passes-uvs-reserved-exit", "cli.py",
+     '        if run("uv", "export", "--frozen", "--no-hashes", "--all-groups", "--all-extras",\n'
+     '               "--all-packages", "-o", str(requirements), quiet=True) != 0:\n'
+     '            say("✗ uv export failed, so there is nothing to scan.")\n'
+     '            return 1\n',
+     '        if (code := run("uv", "export", "--frozen", "--no-hashes", "--all-groups",\n'
+     '                        "--all-extras", "--all-packages", "-o", str(requirements),\n'
+     '                        quiet=True)) != 0:\n'
+     '            say("✗ uv export failed, so there is nothing to scan.")\n'
+     '            return code if code in (75, 130, 143) else 1\n'),
+    ("lock-passes-uvs-reserved-exit", "cli.py",
+     '    if run("uv", "lock", "--upgrade") != 0:\n        return 1\n',
+     '    if (code := run("uv", "lock", "--upgrade")) != 0:\n'
+     "        return code if code in (75, 130, 143) else 1\n"),
+    ("sync-passes-uvs-reserved-exit", "cli.py",
+     '    if run("uv", "sync", "--all-groups") != 0:\n'
+     '        say("", f"✗ {LOCK} is updated, but uv sync failed: the environment is not in step",\n'
+     '            "  with it. Fix the error above and run uv sync --all-groups.")\n'
+     "        return 1\n",
+     '    if (code := run("uv", "sync", "--all-groups")) != 0:\n'
+     '        say("", f"✗ {LOCK} is updated, but uv sync failed: the environment is not in step",\n'
+     '            "  with it. Fix the error above and run uv sync --all-groups.")\n'
+     "        return code if code in (75, 130, 143) else 1\n"),
+    ("upgrade-passes-uvs-reserved-exit", "cli.py",
+     "    return 0 if status == 0 else 1\n",
+     "    return status if status in (75, 130, 143) else int(status != 0)\n"),
 ]
 
 MUTANTS += [
