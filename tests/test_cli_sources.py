@@ -5,6 +5,7 @@ result, both ways, and only the repository's own packages are quiet.
 """
 from __future__ import annotations
 
+import re
 import signal
 import subprocess
 import sys
@@ -13,7 +14,7 @@ import time
 import pytest
 
 from conftest import clean_report, git_in, risk
-from supply_chain_guards import cli
+from supply_chain_guards import cli, sources
 
 HASH = "3" * 64
 SHA = "1" * 40
@@ -263,6 +264,19 @@ def test_a_path_the_export_cannot_carry_is_reported_each_way(scan, capsys):
 # --- what the export leaves out -----------------------------------------------
 
 LOCKED = ("kept==1.0", "extra==2.0", "member==3.0+cpu")
+GAP = "uv export left out packages"
+#: Everything said of a gap: both causes, and what to do about each.
+GAP_OF_TWO = """\
+✗ uv export left out packages that uv.lock pins, so nothing was scanned:
+    extra==2.0
+    member==3.0+cpu
+  Known causes:
+  - UV_NO_DEV or UV_NO_GROUP is set, which leaves groups out even with
+    --all-groups. Unset it and run again.
+  - Nothing in uv.lock depends on the package, after a bad merge or a hand
+    edit. Remove it with uv lock --upgrade-package <name>: plain uv lock
+    keeps it.
+"""
 
 
 @pytest.mark.parametrize("command", ["scan", "verify", "upgrade-safe"])
@@ -274,17 +288,13 @@ def test_a_locked_package_the_export_left_out_fails_and_nothing_is_scanned(
     export_gives(tools, "kept==1.0")
     assert cli.main([command]) == 1
     out = capsys.readouterr().out
-    assert "    extra==2.0\n    member==3.0+cpu\n" in out
+    assert GAP_OF_TWO in out
     assert "kept==1.0" not in out
-    assert "UV_NO_DEV or UV_NO_GROUP" in out
-    assert "uv lock --upgrade-package <name>" in out
     assert guarddog.scans() == []
     if command == "upgrade-safe":
         assert (repo / "uv.lock").read_text() == old
         assert [c["args"][0] for c in tools.calls("uv")] == ["lock", "export"]
 
-
-GAP = "uv export left out packages"
 
 
 def test_of_two_locked_versions_the_one_not_exported_is_named(repo, tools, guarddog, capsys):
@@ -299,13 +309,20 @@ def test_of_two_locked_versions_the_one_not_exported_is_named(repo, tools, guard
     assert guarddog.scans() == []
 
 
-@pytest.mark.parametrize("in_lock, exported", [("Foo_Bar", "foo-bar"), ("foo-bar", "Foo_Bar")])
+#: `foo-bar` spelled every way that names the same package.
+SPELLINGS = ("Foo_Bar", "foo.bar", "FOO-BAR", "foo_-.bar")
+
+
+@pytest.mark.parametrize("in_lock, exported",
+                         [*((other, "foo-bar") for other in SPELLINGS),
+                          *(("foo-bar", other) for other in SPELLINGS)])
 def test_one_name_spelled_two_ways_is_not_a_gap(repo, tools, guarddog, capsys, in_lock, exported):
     (repo / "uv.lock").write_text(lock_of(pins=(f"{in_lock}==1.0",)))
     export_gives(tools, f"{exported}==1.0")
     guarddog.answer(exported.lower(), "1.0", clean_report("foo-bar"))
-    assert cli.main(["scan"]) == 0
-    assert GAP not in capsys.readouterr().out
+    cli.main(["scan"])
+    out = capsys.readouterr().out
+    assert "1 packages to evaluate" in out and GAP not in out
 
 
 @pytest.mark.parametrize("new", [("new==1.0",), ()], ids=["something new", "nothing new"])
@@ -318,22 +335,43 @@ def test_changed_since_fails_on_a_gap_the_base_already_pinned(pull_request, guar
     assert guarddog.scans() == []
 
 
-@pytest.mark.parametrize("source", [
-    '{ git = "https://h.test/p#' + SHA + '" }', '{ url = "https://h.test/p.tar.gz" }',
-    '{ path = "p.tar.gz" }', '{ directory = "p" }', '{ editable = "p" }', '{ virtual = "p" }',
-])
-def test_a_source_that_is_not_from_a_registry_is_not_a_gap(repo, tools, guarddog, capsys, source):
-    (repo / "uv.lock").write_text(lock_of(("elsewhere", source, "")))
+#: A `source` of each kind that is not a release from a registry.
+OTHER_KINDS = {
+    "git": f'git = "https://h.test/p#{SHA}"',
+    "url": 'url = "https://h.test/p.tar.gz"',
+    "path": 'path = "p.tar.gz"',
+    "directory": 'directory = "p"',
+    "editable": 'editable = "p"',
+    "virtual": 'virtual = "p"',
+}
+
+
+def test_every_kind_the_check_passes_over_is_tried():
+    assert sorted(OTHER_KINDS) == sorted(sources._NOT_REGISTRY_KINDS)
+
+
+@pytest.mark.parametrize("kind", OTHER_KINDS)
+def test_a_source_that_is_not_from_a_registry_is_not_a_gap(repo, tools, guarddog, capsys, kind):
+    (repo / "uv.lock").write_text(lock_of(("elsewhere", f"{{ {OTHER_KINDS[kind]} }}", "")))
     export_gives(tools)
     assert cli.main(["scan"]) == 0
     assert GAP not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("kind", OTHER_KINDS)
+def test_a_registry_key_counts_beside_any_other_kind(repo, tools, guarddog, capsys, kind):
+    """uv reads such an entry as a registry package."""
+    both = f'{{ registry = "https://pypi.org/simple", {OTHER_KINDS[kind]} }}'
+    (repo / "uv.lock").write_text(lock_of(("odd", both, "")))
+    export_gives(tools)
+    assert cli.main(["scan"]) == 1
+    assert "    odd==1.0\n" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("source", [
     'source = { registry = "https://pypi.org/simple" }\n', "",
     'source = { warehouse = "somewhere" }\n', 'source = "path"\n', "source = 1\n",
-    'source = { registry = "https://pypi.org/simple", virtual = "p" }\n',
-], ids=["registry", "none", "unknown kind", "a string", "a number", "registry beside another"])
+], ids=["registry", "none", "unknown kind", "a string", "a number"])
 def test_any_other_entry_counts_as_a_registry_package(repo, tools, guarddog, capsys, source):
     (repo / "uv.lock").write_text(
         lock_of() + f'[[package]]\nname = "odd"\nversion = "1.0"\n{source}')
@@ -342,19 +380,42 @@ def test_any_other_entry_counts_as_a_registry_package(repo, tools, guarddog, cap
     assert "    odd==1.0\n" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("lock", [
-    b"this is [not toml", b'version = "\xff"\n', b"a = " + b"[" * 100_000,
-    b"version = 1\n", b'package = "idna"\n', b'package = ["idna"]\n',
-    b'[[package]]\nversion = "1.0"\n', b'[[package]]\nname = "idna"\n',
-    b'[[package]]\nname = ""\nversion = "1.0"\n', b'[[package]]\nname = "idna"\nversion = 1\n',
+NO_LIST = "it has no package list"
+NOT_A_TABLE = "an entry in its package list is not a table"
+NAMELESS = "a registry package in it has no name or no version"
+
+
+@pytest.mark.parametrize("lock, reason", [
+    (b"this is [not toml", "at line 1"),
+    (b'version = "\xff"\n', "can't decode byte 0xff"),
+    (b"a = " + b"[" * 100_000, "recursion"),
+    (b"version = 1\n", NO_LIST),
+    (b'package = "idna"\n', NO_LIST),
+    (b'package = ["idna"]\n', NOT_A_TABLE),
+    (b'[[package]]\nversion = "1.0"\n', NAMELESS),
+    (b'[[package]]\nname = ""\nversion = "1.0"\n', NAMELESS),
+    (b'[[package]]\nname = 1\nversion = "1.0"\n', NAMELESS),
+    (b'[[package]]\nname = "idna"\n', NAMELESS),
+    (b'[[package]]\nname = "idna"\nversion = ""\n', NAMELESS),
+    (b'[[package]]\nname = "idna"\nversion = 1\n', NAMELESS),
 ], ids=["not toml", "not utf-8", "nested too deep", "no package list", "packages not a list",
-        "an entry not a table", "no name", "no version", "empty name", "version not text"])
-def test_a_lock_the_check_cannot_read_fails(repo, tools, guarddog, capsys, lock):
+        "an entry not a table", "no name", "empty name", "name not text", "no version",
+        "empty version", "version not text"])
+def test_a_lock_the_check_cannot_read_fails(repo, tools, guarddog, capsys, lock, reason):
     (repo / "uv.lock").write_bytes(lock)
     export_gives(tools, "idna==1.0")
     assert cli.main(["scan"]) == 1
-    assert "uv.lock cannot be read" in capsys.readouterr().out
+    said = re.search(r"uv\.lock cannot be read \((.+)\), so what uv export left out is unknown\.",
+                     capsys.readouterr().out)
+    assert said and reason in said[1]
     assert guarddog.scans() == []
+
+
+def test_a_lock_that_is_gone_after_the_export_fails(repo, capsys):
+    requirements = repo / "requirements.txt"
+    requirements.write_text("idna==1.0\n")
+    assert cli.all_exported(requirements) is False
+    assert "uv.lock cannot be read (" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("line", ["-e ./members/mem", "./members/mem"],

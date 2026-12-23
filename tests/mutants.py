@@ -1203,3 +1203,37 @@ MUTANTS += [
      '            raise ValueError("a registry package in it has no name or no version")',
      "            continue"),
 ]
+
+# A rule over a set is planted once for each member it could be narrowed to.
+MUTANTS += [
+    (f"registry-hidden-behind-{kind}", "sources.py",
+     '"registry" not in source', f'("registry" not in source or "{kind}" in source)')
+    for kind in ("git", "url", "path", "directory", "editable", "virtual")
+]
+
+MUTANTS += [
+    ("locked-name-folds-underscores-only", "sources.py",
+     "        pins.add((canonicalize_name(name), version))",
+     '        pins.add((name.lower().replace("_", "-"), version))'),
+    ("exported-name-folds-underscores-only", "sources.py",
+     "    exported = {(canonicalize_name(source.name), source.version)",
+     '    exported = {(source.name.lower().replace("_", "-"), source.version)'),
+    ("lock-name-need-not-be-text", "sources.py",
+     "all(isinstance(value, str) and value for value in (name, version))",
+     "all(isinstance(version, str) and value for value in (name, version))"),
+    ("lock-version-may-be-empty", "sources.py",
+     "all(isinstance(value, str) and value for value in (name, version))",
+     "all(isinstance(value, str) for value in (name, version)) and name"),
+    ("lock-gone-after-the-export-crashes", "cli.py",
+     "except (OSError, ValueError, RecursionError) as exc:",
+     "except (ValueError, RecursionError) as exc:"),
+    ("gap-message-without-the-second-cause", "cli.py",
+     '        "  - Nothing in uv.lock depends on the package, after a bad merge or a hand",\n', ""),
+    ("gap-message-without-what-to-unset", "cli.py",
+     " Unset it and run again.", ""),
+    ("gap-message-without-what-plain-lock-does", "cli.py",
+     ': plain uv lock",\n        "    keeps it.")', '.")'),
+    ("unreadable-lock-reason-not-said", "cli.py",
+     "cannot be read ({exc}), so what uv export left out",
+     "cannot be read, so what uv export left out"),
+]

@@ -53,7 +53,8 @@ did not pin at `REF`.
 
 Exit codes: 0 passed; 1 the gate failed; 2 the command cannot run here; 75
 unfinished; 130 interrupted; 143 terminated. Every ending of `upgrade-safe`
-except a pass leaves `uv.lock` as it was.
+except a pass leaves `uv.lock` as it was, unless `uv sync` fails after the new
+lock is adopted.
 
 A repository's Makefile can keep its targets as thin wrappers:
 
@@ -289,9 +290,9 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-807 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+822 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
-network and no access to the real cache. A mutation check plants 420
+network and no access to the real cache. A mutation check plants 435
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch,
 and the gate itself runs on this repository's own lock.
@@ -301,4 +302,7 @@ and the gate itself runs on this repository's own lock.
 Linux (macOS has not been tested), Python 3.13 or later, uv 0.5.4 or later, git,
 GuardDog and osv-scanner. A lock with conflicting extras or dependency groups
 needs uv 0.8.7 or later; an earlier one fails to export it, and the gate fails.
+With conflicting dependency groups, `upgrade-safe` and `upgrade` still fail at
+`uv sync --all-groups`, which uv refuses
+([#36](https://github.com/bgunyel/supply-chain-guards/issues/36)).
 The tests also need `openssl`.
