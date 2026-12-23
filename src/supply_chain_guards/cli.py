@@ -14,7 +14,8 @@ command, so a fix lands once.
 
 Exit codes: 0 passed; 1 the gate failed or a step it needs failed; 2 the
 command cannot run here; 75 the time budget ran out before every package
-was scanned, which is not a pass; 130 interrupted; 143 terminated.
+was scanned, which is not a pass; 130 interrupted; 143 terminated. The exit
+codes of osv-scanner and uv are not passed on.
 
 Two things the recipes did are done differently here, both on purpose:
 
@@ -94,8 +95,17 @@ def run(*argv: str, quiet: bool = False) -> int:
     return subprocess.run(argv, stdout=out).returncode
 
 
-def osv() -> int:
-    return run("osv-scanner", f"--lockfile={LOCK}")
+def osv() -> bool:
+    """Whether osv-scanner passed the lock. Its own code is not passed on.
+
+    0 is no findings and 1 is findings. After anything else there is no
+    verdict to read, and the output says so without guessing at a cause.
+    """
+    code = run("osv-scanner", f"--lockfile={LOCK}")
+    if code not in (0, 1):
+        ending = f"was ended by signal {-code}" if code < 0 else f"exited {code}"
+        say(f"✗ osv-scanner {ending}: the scan did not finish cleanly.")
+    return code == 0
 
 
 def locked_at(ref: str) -> sources.Baseline | None:
@@ -217,7 +227,7 @@ def unfinished_note() -> None:
 def audit(args: argparse.Namespace) -> int:
     need("osv-scanner")
     need_lock()
-    return osv()
+    return 0 if osv() else 1
 
 
 def scan(args: argparse.Namespace) -> int:
@@ -233,9 +243,8 @@ def scan(args: argparse.Namespace) -> int:
 def verify(args: argparse.Namespace) -> int:
     need("osv-scanner", "guarddog")
     need_lock()
-    status = osv()
-    if status != 0:
-        return status
+    if not osv():
+        return 1
     return scan(args)
 
 
@@ -266,7 +275,7 @@ def _upgrade_candidate(args: argparse.Namespace) -> int:
         return 1
 
     say("→ Tier 1 — OSV/GHSA known-advisory scan...")
-    if osv() != 0:
+    if not osv():
         say("", "✗ Candidate fails OSV/GHSA scan.",
             "  Skip an affected package: uv lock --upgrade-package <other> ...",
             "  Or pin a safe version in pyproject.toml and run upgrade-safe again.")
@@ -301,7 +310,8 @@ def upgrade(args: argparse.Namespace) -> int:
     cutoff = (datetime.now(timezone.utc) - QUARANTINE).strftime("%Y-%m-%dT%H:%M:%SZ")
     say("⚠ upgrade bypasses both scans: only releases older than 7 days are taken.",
         "  Prefer upgrade-safe.")
-    return run("uv", "sync", "--all-groups", "--upgrade", "--exclude-newer", cutoff)
+    status = run("uv", "sync", "--all-groups", "--upgrade", "--exclude-newer", cutoff)
+    return 0 if status == 0 else 1
 
 
 COMMANDS = {

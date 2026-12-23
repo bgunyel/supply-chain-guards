@@ -54,8 +54,11 @@ file it did not list, or an entry that did not pass at `REF`. A registry entry
 that can never be waived is reported even when `REF` had it: see
 [whose release a pin is](#whose-release-a-pin-is).
 
-Exit codes: 0 passed; 1 the gate failed; 2 the command cannot run here; 75
-unfinished; 130 interrupted; 143 terminated. Every ending of `upgrade-safe`
+Exit codes: 0 passed; 1 the gate failed or a step it needs failed; 2 the
+command cannot run here; 75 unfinished; 130 interrupted; 143 terminated. The
+exit codes of osv-scanner and uv are not passed on: a finding and a tool that
+failed are both 1. When osv-scanner ends with neither 0 nor 1, the output says
+that the scan did not finish cleanly. Every ending of `upgrade-safe`
 except a pass leaves `uv.lock` as it was, with two exceptions. If `uv sync`
 fails, or is interrupted or terminated, after the new lock is adopted, the new
 lock stays. A run that is killed outright, or whose terminal closes, restores

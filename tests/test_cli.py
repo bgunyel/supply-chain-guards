@@ -10,11 +10,12 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
-from conftest import FAILURES, clean_report, pypi_wheels, risk
+from conftest import FAILURES, clean_report, pypi_wheels, risk, within
 from supply_chain_guards import cli
 
 def toml_lock(*pins: str) -> str:
@@ -31,6 +32,10 @@ def candidate_lock(*pins: str) -> str:
     """The lock `uv lock --upgrade` leaves, told from the old one by its comment."""
     return "# candidate\n" + toml_lock(*pins)
 
+
+#: What osv-scanner can end with that is not a pass: also its own "no packages
+#: found", and the codes that mean something else coming from this command.
+OSV_FAILURES = (*FAILURES, 75, 128, 130, 143)
 
 OLD_LOCK = "# old\n" + toml_lock("a==1.0.1")
 NEW_LOCK = candidate_lock("a==1.0.1")
@@ -101,10 +106,10 @@ def test_a_command_is_required(capsys):
 
 # --- audit, scan, verify --------------------------------------------------------
 
-@pytest.mark.parametrize("exit", FAILURES)
-def test_audit_runs_osv_on_the_lock_and_returns_its_exit(repo, tools, exit):
+@pytest.mark.parametrize("exit, status", [(0, 0), *((exit, 1) for exit in OSV_FAILURES)])
+def test_audit_runs_osv_on_the_lock_and_exits_0_or_1(repo, tools, exit, status):
     tools.on("osv-scanner", "--lockfile", exit=exit)
-    assert cli.main(["audit"]) == exit
+    assert cli.main(["audit"]) == status
     assert commands(tools) == ["osv-scanner --lockfile=uv.lock"]
 
 
@@ -180,12 +185,31 @@ def test_however_the_sweep_ends_is_how_the_command_ends(repo, tools, guarddog, m
     assert cli.main([command]) == status
 
 
-@pytest.mark.parametrize("exit", FAILURES)
+@pytest.mark.parametrize("exit", OSV_FAILURES)
 def test_verify_stops_at_a_failed_audit(repo, tools, guarddog, exit):
     tools.on("osv-scanner", "--lockfile", exit=exit)
     export_gives(tools, "a==1.0.1")
-    assert cli.main(["verify"]) == exit
+    assert cli.main(["verify"]) == 1
     assert tools.calls("uv") == [] and guarddog.scans() == []
+
+
+@pytest.mark.parametrize("command", ["audit", "verify", "upgrade-safe"])
+@pytest.mark.parametrize("exit, ending", [
+    (0, None), (1, None), (2, "exited 2"), (75, "exited 75"), (127, "exited 127"),
+    (128, "exited 128"), (130, "exited 130"), (143, "exited 143"),
+    (-9, "was ended by signal 9"),
+])
+def test_a_scan_that_did_not_finish_is_not_taken_for_a_finding(repo, tools, guarddog, capsys,
+                                                              command, exit, ending):
+    candidate(tools, "a==1.0.1")
+    guarddog.answer("a", "1.0.1", clean_report("a"))
+    tools.on("osv-scanner", "--lockfile", exit=exit)
+    cli.main([command])
+    out = capsys.readouterr().out
+    if ending is None:
+        assert "did not finish cleanly" not in out
+    else:
+        assert f"✗ osv-scanner {ending}: the scan did not finish cleanly." in out
 
 
 def test_verify_runs_both(repo, tools, guarddog):
@@ -213,7 +237,7 @@ def test_a_clean_candidate_is_adopted_and_synced(repo, tools, guarddog, capsys):
     assert "✓ Clean across both tiers" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("exit", FAILURES)
+@pytest.mark.parametrize("exit", OSV_FAILURES)
 def test_a_candidate_osv_does_not_pass_is_not_adopted(repo, tools, guarddog, capsys, exit):
     candidate(tools, "a==1.0.1")
     tools.on("osv-scanner", "--lockfile", exit=exit)
@@ -331,9 +355,46 @@ def test_upgrade_takes_only_releases_older_than_a_week(repo, tools, capsys):
 
 
 @pytest.mark.parametrize("exit", FAILURES)
-def test_upgrade_returns_uvs_exit(repo, tools, exit):
+def test_upgrade_exits_1_when_uv_fails(repo, tools, exit):
     tools.on("uv", "sync", exit=exit)
-    assert cli.main(["upgrade"]) == exit
+    assert cli.main(["upgrade"]) == 1
+
+
+@pytest.mark.parametrize("command, tool, prefix", [
+    ("audit", "osv-scanner", "--lockfile"),
+    ("verify", "osv-scanner", "--lockfile"),
+    ("upgrade", "uv", "sync"),
+])
+@pytest.mark.parametrize("signum, to_the_group, status", [
+    # Ctrl-C reaches the tool as well as the command; a kill reaches only the command.
+    (signal.SIGINT, True, 130),
+    (signal.SIGTERM, False, 143),
+])
+def test_an_interrupted_or_terminated_command_keeps_its_own_exit(repo, tools, command, tool,
+                                                                 prefix, signum, to_the_group,
+                                                                 status):
+    """A real process: what stops the command is not mistaken for a failed tool."""
+    tools.on(tool, prefix, sleep=30)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "supply_chain_guards.cli", command], cwd=repo,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        # A test run in the background inherits SIGINT ignored.
+        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+    try:
+        with within(20):
+            while not tools.calls(tool):
+                time.sleep(0.01)
+        if to_the_group:
+            os.killpg(proc.pid, signum)
+        else:
+            proc.send_signal(signum)
+        out = proc.communicate(timeout=20)[0]
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+    code = proc.returncode
+    # A shell reports a process ended by signal n as 128 + n.
+    assert (128 - code if code < 0 else code) == status, out
 
 
 def test_the_command_exits_with_what_main_returns(repo, tools, guarddog):
