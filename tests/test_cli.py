@@ -14,14 +14,16 @@ from pathlib import Path
 
 import pytest
 
-from conftest import FAILURES, clean_report, risk
+from conftest import FAILURES, clean_report, pypi_wheels, risk
 from supply_chain_guards import cli
 
 def toml_lock(*pins: str) -> str:
     blocks = ['version = 1\n\n[[package]]\nname = "the-project"\nsource = { virtual = "." }\n']
     for pin in pins:
         name, version = pin.split("==")
-        blocks.append(f'[[package]]\nname = "{name}"\nversion = "{version}"\n')
+        blocks.append(f'[[package]]\nname = "{name}"\nversion = "{version}"\n'
+                      'source = { registry = "https://pypi.org/simple" }\n'
+                      f"{pypi_wheels(name, version)}\n")
     return "\n".join(blocks)
 
 

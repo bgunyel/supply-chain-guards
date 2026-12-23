@@ -14,6 +14,10 @@ the repository's own packages are left out, and only `uv.lock` (`--lock`) says
 which those are. `sources` says what each line is and the identity it goes by,
 which is what "a package" means below wherever it is not from PyPI.
 
+A pin is scanned only when the lock takes it from PyPI: the same name and
+version from another index, or from another file, is other code (`sources`).
+Without `--lock` nothing says which, and the run says so.
+
 PyPI's metadata rules (typosquatting, metadata_mismatch and others) need a
 PyPI release, so they do not run on a git source, and every run says so.
 
@@ -115,7 +119,7 @@ the gate.
 Accepted findings
 -----------------
 `accepted.json`, beside the cache, waives named rules for one identity
-machine-wide: a package version, or a git commit. The key does not include
+machine-wide: a PyPI package version, a git commit, or another index's files. The key does not include
 the GuardDog version, since the decision is about the code and that has not
 changed; a *new* version or commit is never covered by an old waiver. A
 directory's key holds only its relative path, so its waiver accepts that path
@@ -141,6 +145,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
@@ -964,6 +969,27 @@ def render(label: str, entry: dict, verdict: str, rules: list[str]) -> str:
 
 # --- driver --------------------------------------------------------------
 
+#: What `told` holds for the sweep run inside it.
+_TOLD: ContextVar[list[sources.Source] | None] = ContextVar("told", default=None)
+
+#: Said when nothing told this run which index and files the pins come from.
+NOT_CHECKED = ("Without --lock, which index and files each pin comes from was not "
+               "checked: each is judged as PyPI's release.")
+
+
+@contextmanager
+def told(found: list[sources.Source]) -> Iterator[None]:
+    """Have `main`, run inside, judge these entries rather than read its file.
+
+    For a caller that has read the file and its lock already, and may have cut
+    the entries down, which no requirements file can say.
+    """
+    token = _TOLD.set(found)
+    try:
+        yield
+    finally:
+        _TOLD.reset(token)
+
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog=Path(argv[0]).name,
@@ -974,8 +1000,9 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--lock", type=Path, default=None, metavar="UV_LOCK",
         help="the uv.lock the requirements were exported from. It says which local "
-             "lines are the repository's own, and the hashes that identify archives. "
-             "Without it, every local line is reported as not checked.",
+             "lines are the repository's own, the hashes that identify archives, and "
+             "which index and files each pin comes from. Without it, every local line "
+             "is reported as not checked, and every pin is judged as PyPI's release.",
     )
     parser.add_argument(
         "--time-budget", type=float, default=None, metavar="SECONDS",
@@ -1045,7 +1072,11 @@ def _sweep(argv: list[str]) -> int:
         print(f"Removed stale ./{LEGACY_CACHE_NAME} (predates structured results; "
               f"its packages will be re-scanned)", flush=True)
 
-    found = parse_requirements(req_path, args.lock)
+    found = _TOLD.get()
+    if found is None:
+        found = parse_requirements(req_path, args.lock)
+        if args.lock is None and any(source.kind == sources.REGISTRY for source in found):
+            print(NOT_CHECKED, flush=True)
     print(f"GuardDog v{guarddog_version} — {len(found)} packages to evaluate", flush=True)
 
     tally = {CLEAN: 0, ADVISORY: 0, BLOCKED: 0, INCOMPLETE: 0, ACCEPTED: 0}

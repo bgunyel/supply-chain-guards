@@ -13,7 +13,7 @@ import time
 
 import pytest
 
-from conftest import clean_report, git_in, risk
+from conftest import clean_report, git_in, pypi_wheels, risk
 from supply_chain_guards import cli, sources
 
 HASH = "3" * 64
@@ -44,8 +44,8 @@ def lock_of(*sources: tuple[str, str, str], pins: tuple[str, ...] = ()) -> str:
     """A lock with the project, one workspace member, and these (name, source, more)."""
     blocks = ['version = 1\n\n[manifest]\nmembers = ["mem", "proj"]\n']
     own = [(name, source, "") for name, (_, source) in OWN.items()]
-    registry = [(p.split("==")[0], '{ registry = "https://pypi.org/simple" }', "")
-                for p in pins]
+    registry = [(p.split("==")[0], '{ registry = "https://pypi.org/simple" }',
+                 pypi_wheels(*p.split("=="))) for p in pins]
     versions = dict(p.split("==") for p in pins)
     for name, source, more in (*own, *registry, *sources):
         blocks.append(f'[[package]]\nname = "{name}"\nversion = "{versions.get(name, "1.0")}"\n'

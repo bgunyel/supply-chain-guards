@@ -15,7 +15,7 @@ from pathlib import PurePosixPath
 
 import pytest
 
-from conftest import within
+from conftest import pypi_wheels, within
 from supply_chain_guards import guarddog_cached as gc
 from supply_chain_guards import sources
 
@@ -179,6 +179,9 @@ LOCKED = lock_text(
     package("nopath", '{ path = "dist/nopath.tar.gz" }'),
     package("twohash", '{ url = "https://h/twohash.tar.gz" }',
             'sdist = { hash = "sha256:1" }', 'wheels = [{ hash = "sha256:2" }]'),
+    "\n".join(["[[package]]", 'name = "idna"', 'version = "3.22"',
+               'source = { registry = "https://pypi.org/simple" }',
+               pypi_wheels("idna", "3.22"), ""]),
     members=("mem", "proj", "spaced"),
 )
 

@@ -11,6 +11,7 @@ server is a directory of bare repositories behind a fake `ssh`.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
@@ -21,6 +22,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from packaging.utils import canonicalize_name
 
 from supply_chain_guards import gitsource
 
@@ -368,6 +370,15 @@ class FakeTools:
 @pytest.fixture
 def tools(tmp_path, guarddog, monkeypatch):
     return FakeTools(tmp_path, guarddog.bin, monkeypatch)
+
+
+def pypi_wheels(name: str, version: str) -> str:
+    """The `wheels` line a lock has for a PyPI release, one per name and version."""
+    name = canonicalize_name(name).replace("-", "_")
+    digest = hashlib.sha256(f"{name} {version}".encode()).hexdigest()
+    url = (f"https://files.pythonhosted.org/packages/{digest[:2]}/{digest[2:4]}/"
+           f"{digest[4:]}/{name}-{version}-py3-none-any.whl")
+    return f'wheels = [{{ url = "{url}", hash = "sha256:{digest}" }}]'
 
 
 def clean_report(name: str, **extra) -> dict:

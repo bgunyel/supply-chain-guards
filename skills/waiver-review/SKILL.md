@@ -22,15 +22,16 @@ This procedure produces one of two outcomes per report, both deliberate:
 | Source | Key in `accepted.json` |
 |---|---|
 | PyPI release | `name==version` |
+| release from another index | `name==version @ registry+<index>#files-sha256=<digest>` |
 | git | `name @ git+https://host/path@<40-character commit>`, plus `#subdirectory=<dir>` if it has one |
 | URL archive | `name @ https://host/path/file#sha256=<hash from uv.lock>` |
 | local archive | `name @ path:<path as in uv.lock>#sha256=<hash from uv.lock>` |
 | local directory | `name @ path:<path as in uv.lock>` |
 
 The scan prints each of these as it names the package: copy it from there. For
-a finding in a git source, `guarddog-review` prints it as `waive under:`. Do
-not type a user name, password, token or query into a key; none of them is part
-of one.
+a finding in a git source, `guarddog-review` prints it as `waive under:`. Copy
+it as printed: the user information and query of a URL are not part of it, and
+a token written into an index's path is.
 
 ## The two ways this goes wrong
 
@@ -77,7 +78,7 @@ list; the decision is whether to use code nobody scanned.
 
 | Rule | What to tell the user before asking |
 |---|---|
-| `source-unreadable` | which archive or path it is. A directory's waiver covers the path, so whatever is put there later is accepted too, and so is the same path in every repository on this machine |
+| `source-unreadable` | which archive or path it is, or which index a release comes from and the files and hashes the run prints for it: that waiver accepts those files from that index, and a `name==version` waiver does not cover them. A directory's waiver covers the path, so whatever is put there later is accepted too, and so is the same path in every repository on this machine |
 | `git-access-refused` | the repository could not be read at all. Check first whether the user should have access |
 | `git-submodule`, `git-lfs`, `git-outward-link` | which paths were not read. The rest of the checkout was scanned and its findings still count |
 
@@ -88,7 +89,12 @@ longer `--scan-timeout` if the scan ran out of time; fix the dependency for the
 others.
 A
 `source-unidentified` that says the export cannot carry a path is mended by
-renaming the folder.
+renaming the folder. One that says `uv.lock` names PyPI and lists files that do
+not pass for PyPI's may be a tampered lock: tell the user the condition it gives
+for each file, and that they should find out how the entry got there before
+`uv lock --upgrade-package <name>` writes it again. A file that is PyPI's own,
+under a name the rule refuses, stays refused. One that says PyPI lists no file
+may be uv's own doing, from a marker that rules out every wheel.
 
 A waiver for any rule in the table above names that rule under the source's
 key, and every later run still says the source was accepted without being
