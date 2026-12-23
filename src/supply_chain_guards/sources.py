@@ -51,8 +51,9 @@ to these parts before the identity is built. No user, password, token or query
 is part of one, or of anything else here that is shown: see `scrub`.
 
 `--changed-since` compares a PyPI release by each file's name and hash as well:
-it is unchanged only if one entry of the base, of that name, version and index,
-lists every file it lists now.
+it is unchanged only if one entry of the base, of that name and version and
+itself PyPI's release by the rule above, lists every file it lists now. An entry
+the gate refuses vouches for nothing, so repairing one gets it scanned.
 
 Which local lines are the repository's own is read from `uv.lock`: the root
 package and the manifest's members, and only where they resolve inside the
@@ -174,7 +175,7 @@ class Source:
 class Baseline:
     """What one `uv.lock` pins, to tell what another adds to it."""
 
-    #: The files of each entry that names PyPI, by (canonical name, version).
+    #: The files of each entry that is PyPI's release, by (canonical name, version).
     registry: dict[tuple[str, str], list[frozenset[tuple[str, str]]]]
     keys: frozenset[str]
 
@@ -353,23 +354,38 @@ def _from_registry(source: object) -> bool:
     return not (len(kinds) == 1 and kinds <= set(_NOT_REGISTRY_KINDS))
 
 
+def _listed_packages(data: dict) -> list:
+    """What a lock lists as packages: none where it has no list at all.
+
+    uv writes none for a workspace root with no members.
+    """
+    packages = data.get("package", [])
+    if not isinstance(packages, list):
+        raise ValueError("it has no package list")
+    return packages
+
+
+def _registry_entry(package: object) -> tuple[str, str, dict] | None:
+    """(canonical name, version, entry) of a registry package, None for another.
+
+    Raises ValueError for an entry that cannot be read.
+    """
+    if not isinstance(package, dict):
+        raise ValueError("an entry in its package list is not a table")
+    if not _from_registry(package.get("source")):
+        return None
+    name, version = package.get("name"), package.get("version")
+    if not all(isinstance(value, str) and value for value in (name, version)):
+        raise ValueError("a registry package in it has no name or no version")
+    return canonicalize_name(name), version, package
+
+
 def _registry_entries(data: dict):
-    """(canonical name, version, entry) of every registry package a lock pins.
+    """`_registry_entry` of every registry package a lock pins.
 
     No entry is dropped: a lock that cannot be read raises ValueError.
     """
-    packages = data.get("package")
-    if not isinstance(packages, list):
-        raise ValueError("it has no package list")
-    for package in packages:
-        if not isinstance(package, dict):
-            raise ValueError("an entry in its package list is not a table")
-        if not _from_registry(package.get("source")):
-            continue
-        name, version = package.get("name"), package.get("version")
-        if not all(isinstance(value, str) and value for value in (name, version)):
-            raise ValueError("a registry package in it has no name or no version")
-        yield canonicalize_name(name), version, package
+    return filter(None, map(_registry_entry, _listed_packages(data)))
 
 
 def _listed_files(package: dict) -> list[tuple[str, str, object]]:
@@ -407,16 +423,13 @@ def _file_name(table: object) -> str | None:
 
 
 def _held(package: dict) -> frozenset[tuple[str, str]]:
-    """(file name, hash) of every file of an entry that has a URL and a hash.
+    """(file name, hash) of every file of an entry that passed the file rule.
 
     For comparing only, and never shown: no file may drop out of it for having
     a name that is not safe to show.
     """
-    return frozenset(
-        (unquote(table["url"].rpartition("/")[2]), table["hash"])
-        for _, _, table in _listed_files(package)
-        if isinstance(table, dict) and isinstance(table.get("url"), str)
-        and isinstance(table.get("hash"), str))
+    return frozenset((unquote(table["url"].rpartition("/")[2]), table["hash"])
+                     for _, _, table in _listed_files(package))
 
 
 def _is_sha256(digest: object) -> bool:
@@ -478,7 +491,8 @@ def _shown_index(index: object) -> str | None:
     if not parts.netloc and _may_hold_a_secret(parts.path):
         return None
     host = parts.netloc.rpartition("@")[2].lower()
-    return printable(f"{parts.scheme}://{host}{parts.path.rstrip('/')}")
+    scheme = f"{parts.scheme}:" if parts.scheme else ""
+    return printable(f"{scheme}//{host}{parts.path.rstrip('/')}")
 
 
 def _not_scanned(name: str, version: str, key: str, rule: str, message: str) -> Source:
@@ -505,7 +519,7 @@ def _judge(name: str, version: str, package: dict) -> Source:
            if (why := _refused_file(listed, table, name, version))]
     if files and not bad:
         return Source(REGISTRY, pin, pin, name, version, files=_held(package))
-    said = [f"{printable(filename or place)}: {why}" for filename, place, why in bad]
+    said = [f"{filename or place}: {why}" for filename, place, why in bad]
     lead = ("uv.lock names PyPI, and lists files that do not pass for PyPI's of this release"
             if bad else "uv.lock names PyPI and lists no file for it")
     return _not_scanned(name, version, key, UNIDENTIFIED, "\n          ".join(
@@ -520,7 +534,7 @@ def _other_index(name: str, version: str, key: str, files: list) -> Source:
             "uv.lock takes it from another index than PyPI, and without a sha256 for "
             "every file nothing says which files those are"))
     digest = hashlib.sha256("".join(f"{h}\n" for h in sorted(set(hashes))).encode())
-    listed = [f"{printable(_file_name(table) or place)}  {table['hash']}"
+    listed = [f"{_file_name(table) or place}  {table['hash']}"
               for _, place, table in files]
     return _not_scanned(name, version, f"{key}#files-sha256={digest.hexdigest()}", UNREADABLE,
                         "\n          ".join(
@@ -641,11 +655,15 @@ class _Lock:
 
 
 def baseline(data: dict) -> Baseline:
-    """Every identity a lock pins, leaving out what was never judged under it.
+    """Every identity a lock vouches for, leaving out what was never judged under it.
 
     That is the project and its members, which are left out quietly; a
-    `virtual` package, which the export does not write; and a path the export
-    cannot carry, which was never accepted as what it claims to be.
+    `virtual` package, which the export does not write; a path the export
+    cannot carry, which was never accepted as what it claims to be; and a
+    registry entry that the gate refuses or cannot read. What is left out here
+    is checked again.
+
+    Raises ValueError for a lock whose packages are not a list.
     """
     members = _members(data)
     unjudged = {(name, path) for name, kind, path, _, _ in _local_packages(data)
@@ -653,12 +671,18 @@ def baseline(data: dict) -> Baseline:
                 or _claims_own(name, kind, path, members)}
     registry: dict[tuple[str, str], list[frozenset[tuple[str, str]]]] = {}
     keys = set()
-    for name, version, package in _registry_entries(data):
-        source = package.get("source")
-        if (isinstance(source, dict) and set(source) == {"registry"}
-                and source["registry"] in PYPI_INDEXES):
-            registry.setdefault((name, version), []).append(_held(package))
-        elif (found := _judge(name, version, package)).exact:
+    for package in _listed_packages(data):
+        try:
+            entry = _registry_entry(package)
+        except ValueError:
+            continue
+        if entry is None:
+            continue
+        name, version, _ = entry
+        found = _judge(*entry)
+        if found.kind == REGISTRY:
+            registry.setdefault((name, version), []).append(found.files)
+        elif found.exact:
             keys.add(found.key)
     for name, source, package in _packages(data):
         if _from_registry(source):
@@ -689,7 +713,12 @@ def not_exported(lock: Path, found: list[Source]) -> list[str]:
     versions of one package, so both are compared, the name canonically.
     Raises OSError, ValueError or RecursionError for a lock that cannot be read.
     """
-    locked = _registry_pins(tomllib.loads(lock.read_text(encoding="utf-8")))
+    data = tomllib.loads(lock.read_text(encoding="utf-8"))
+    # Elsewhere a lock with no list pins nothing. Here it is not taken for one:
+    # nothing then says that the export is whole.
+    if "package" not in data:
+        raise ValueError("it has no package list")
+    locked = _registry_pins(data)
     exported = {(canonicalize_name(source.name), source.version)
                 for source in found if source.kind == REGISTRY}
     return sorted(printable(f"{name}=={version}") for name, version in locked - exported)
@@ -794,7 +823,7 @@ def parse_requirements(path: Path, lock: Path | None = None) -> list[Source]:
         return entries
     if read is None:
         # An entry of its own too: the lock fails the run whatever it exports.
-        unread = Source(UNKNOWN, printable(lock.name), "", problem=(
+        unread = Source(UNKNOWN, lock.name, "", problem=(
             UNIDENTIFIED, "not scanned: what it locks cannot be read"))
         return [_unproven(entry, "uv.lock cannot be read")
                 if entry.kind == REGISTRY else entry for entry in entries] + [unread]

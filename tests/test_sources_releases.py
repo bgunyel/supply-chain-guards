@@ -124,6 +124,9 @@ ROWS = {
     "another index, a hash that is not sha256": (
         entry(pypi(digest="sha512:" + "a" * 128), index=OTHER),
         f"demo==1.0 @ registry+{OTHER}", False),
+    "another index, a hash with more after it": (
+        entry(pypi(digest=f"sha256:{H1}\nsha256:{H2}"), index=OTHER),
+        f"demo==1.0 @ registry+{OTHER}", False),
     "another index, no file": (entry(index=OTHER), f"demo==1.0 @ registry+{OTHER}", False),
     "no source": (entry(pypi(), source=""), "demo==1.0 @ no registry", False),
     "an unknown kind": (entry(pypi(), source='{ warehouse = "w" }'),
@@ -257,6 +260,8 @@ BAD_WHEELS = {
     "another algorithm": (pypi(digest="sha1:" + "a" * 40), "has no sha256 hash"),
     "upper case hex": (pypi(digest="A" * 64), "has no sha256 hash"),
     "a short hash": (pypi(digest="a" * 63), "has no sha256 hash"),
+    "a long hash": (pypi(digest=f"sha256:{'a' * 65}"), "has no sha256 hash"),
+    "a second hash after it": (pypi(digest=f"sha256:{H1}\nsha256:{H2}"), "has no sha256 hash"),
     "a path for a url": (table(path=f"dist/{WHEEL}"), "has no URL"),
     "a filename for a url": (table(filename=WHEEL), "has no URL"),
     "not a table": ('"x"', "is not a table"),
@@ -283,6 +288,12 @@ def test_one_bad_wheel_among_good_ones_is_incomplete(run, guarddog, capsys, whee
 def test_a_bad_sdist_beside_good_wheels_is_incomplete(run, guarddog, capsys, sdist, condition):
     assert run(lock(entry(pypi(), sdist=sdist))) == 1
     assert condition in capsys.readouterr().out
+    assert guarddog.scans() == []
+
+
+def test_no_file_is_of_a_version_that_cannot_be_read(run, guarddog, capsys):
+    assert run(lock(entry(pypi(), version="one")), lines=("demo==one",)) == 1
+    assert f"{WHEEL}: it is a file of another version" in capsys.readouterr().out
     assert guarddog.scans() == []
 
 
@@ -346,10 +357,15 @@ def test_the_key_follows_the_distinct_hashes(run, isolated_cache, digests, same)
     ("https://u:pw9@Other.Example/simple/?token=s3cr3t#frag", OTHER),
     ("https://Other.Example:8443/A/Simple/", "https://other.example:8443/A/Simple"),
     ("../links/", "../links/"),
+    ("//t0ken@Other.Example/simple/", "//other.example/simple"),
+    ("../li\x1bnks", "../li?nks"),
+    ("https://other.example/si\x1bmple", "https://other.example/si?mple"),
 ])
 def test_the_key_names_the_index(run, capsys, index, named):
     assert run(lock(entry(table(path=f"x/{WHEEL}"), index=index))) == 1
-    assert f"INCOMPLETE {key(H1, index=named)}  " in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"INCOMPLETE {key(H1, index=named)}  " in out
+    assert "t0ken" not in out and "\x1b" not in out
 
 
 def test_each_accepted_file_is_printed_with_its_hash(run, capsys):
@@ -381,6 +397,38 @@ def test_no_credential_reaches_a_key_a_file_or_the_output(
     captured = capsys.readouterr()
     for secret in SECRETS:
         assert secret not in captured.out + captured.err + stored(isolated_cache)
+
+
+@pytest.mark.parametrize("entries, shown", [
+    ((entry(pypi(), version="1.0\\u001b"),), f"demo==1.0? @ registry+{PYPI}  "),
+    ((), "demo==1.0?  "),
+], ids=["judged", "with no entry"])
+def test_a_control_character_in_a_version_does_not_reach_the_terminal(
+        run, capsys, entries, shown):
+    assert run(lock(*entries), lines=("demo==1.0\x1b",)) == 1
+    out = capsys.readouterr().out
+    assert f"INCOMPLETE {shown}" in out and "\x1b" not in out
+
+
+def test_a_control_character_in_a_name_does_not_reach_the_terminal(
+        guarddog, tmp_path, capsys):
+    requirements, path = tmp_path / "requirements.txt", tmp_path / "uv.lock"
+    requirements.write_text("")
+    path.write_text(lock(entry(pypi(), name="de\\u001bmo")))
+    assert gc.main(["guarddog-cached", "--lock", str(path), str(requirements)]) == 1
+    out = capsys.readouterr().out
+    assert "uv lock --upgrade-package de?mo" in out and "\x1b" not in out
+
+
+def test_an_entry_no_line_names_is_still_judged_by_guarddog_cached(
+        guarddog, tmp_path, capsys):
+    guarddog.answer("good", "1.0", clean_report("good"))
+    requirements, path = tmp_path / "requirements.txt", tmp_path / "uv.lock"
+    requirements.write_text("good==1.0\n")
+    path.write_text(lock(entry(pypi("good-1.0-py3-none-any.whl"), name="good"),
+                         entry(table(f"https://evil.example/{WHEEL}"))))
+    assert gc.main(["guarddog-cached", "--lock", str(path), str(requirements)]) == 1
+    assert f"INCOMPLETE demo==1.0 @ registry+{PYPI}" in capsys.readouterr().out
 
 
 # --- entries and lines --------------------------------------------------------
@@ -497,8 +545,9 @@ def test_the_same_version_changed_is_never_nothing_to_scan(run, capsys, base, he
     (entry(pypi()), entry(table(f"{HOST}/packages/00/11/{'2' * 60}/{WHEEL}"))),
     (entry(pypi(), index=PYPI), entry(pypi(), index=PYPI + "/")),
     (entry(pypi(), index=PYPI + "/"), entry(pypi(), index=PYPI)),
+    (entry(pypi()), entry(pypi("demo-1.0-py3-none-an%79.whl"))),
 ], ids=["a file gone", "size and upload time", "another folder", "slash added",
-        "slash taken away"])
+        "slash taken away", "a name encoded another way"])
 def test_what_adds_no_file_is_no_change(run, guarddog, capsys, base, head):
     assert run(lock(head, head="version = 1\nrevision = 3\n"), *CHANGED, base=lock(base)) == 0
     assert "0 of 1 packages are new or changed since base." in capsys.readouterr().out
@@ -519,9 +568,63 @@ def test_without_a_lock_at_the_ref_everything_is_checked(repo, tools, guarddog, 
     assert f"INCOMPLETE {key(H2)}" in capsys.readouterr().out
 
 
-def test_a_base_lock_with_a_nameless_entry_stops(run, capsys):
-    assert run(lock(FROM_PYPI), *CHANGED, base='[[package]]\nversion = "1"\n') == 2
+#: What the gate refuses at the base, and the repair of it in the working lock.
+REPAIRED = {
+    "a bad file deleted": entry(pypi(), table(f"https://evil.example/{WHEEL}", H2)),
+    "a file moved to PyPI's host": entry(table(f"https://evil.example/{WHEEL}")),
+    "another project's file deleted": entry(pypi(), pypi("evil-1.0-py3-none-any.whl", H2)),
+    "a file with no hash deleted": entry(pypi(), pypi(SDIST, None)),
+    "a second kind of source taken away":
+        entry(pypi(), source=f'{{ registry = "{PYPI}", virtual = "v" }}'),
+    "a kind nobody knows taken away":
+        entry(pypi(), source=f'{{ registry = "{PYPI}", warehouse = "w" }}'),
+}
+
+
+@pytest.mark.parametrize("before", REPAIRED.values(), ids=REPAIRED)
+def test_a_repaired_entry_is_scanned(run, guarddog, capsys, before):
+    assert run(lock(FROM_PYPI), *CHANGED, base=lock(before)) == 0
+    assert "1 of 1 packages are new or changed since base." in capsys.readouterr().out
+    assert guarddog.scans() == ["demo==1.0"]
+
+
+#: What uv 0.12.5 writes for a workspace root with no members.
+NOTHING_LOCKED = 'version = 1\nrevision = 3\nrequires-python = ">=3.14"\n'
+
+
+def test_a_base_that_locks_nothing_vouches_for_nothing(run, guarddog, capsys):
+    assert run(lock(FROM_PYPI), *CHANGED, base=NOTHING_LOCKED) == 0
+    assert "1 of 1 packages are new or changed since base." in capsys.readouterr().out
+    assert guarddog.scans() == ["demo==1.0"]
+
+
+@pytest.mark.parametrize("bad", [
+    '[[package]]\nversion = "1"\n', '[[package]]\nname = "x"\n',
+], ids=["no name", "no version"])
+def test_a_base_entry_that_cannot_be_read_takes_nothing_from_the_others(run, capsys, bad):
+    assert run(lock(FROM_PYPI), *CHANGED, base=lock(bad, FROM_PYPI)) == 0
+    assert "0 of 1 packages are new or changed since base." in capsys.readouterr().out
+
+
+def test_a_base_entry_that_is_not_a_table_vouches_for_nothing(run, capsys):
+    assert run(lock(FROM_PYPI), *CHANGED, base="version = 1\npackage = [1]\n") == 0
+    assert "1 of 1 packages are new or changed since base." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("base", [
+    b"this is [not toml", b'version = "\xff"\n', b"a = " + b"[" * 100_000,
+    b'version = 1\npackage = "x"\n', b"version = 1\npackage = 1\n",
+], ids=["not toml", "not utf-8", "nested too deep", "packages a string", "packages a number"])
+def test_a_base_lock_that_cannot_be_read_stops(repo, tools, guarddog, capsys, base):
+    (repo / "uv.lock").write_bytes(base)
+    git_in(repo, "add", "uv.lock")
+    git_in(repo, "commit", "-q", "-m", "base")
+    git_in(repo, "tag", "base")
+    commit(repo, lock(FROM_PYPI))
+    tools.on("uv", "export", write_output="demo==1.0\n")
+    assert cli.main(["scan", *CHANGED]) == 2
     assert "uv.lock at base cannot be read" in capsys.readouterr().out
+    assert guarddog.scans() == []
 
 
 # --- upgrade-safe -------------------------------------------------------------
@@ -540,7 +643,7 @@ def test_a_candidate_with_other_code_is_not_adopted(repo, tools, guarddog, capsy
 
 UNREADABLE = {
     "not toml": "this is [not toml",
-    "no package list": "version = 1\n",
+    "packages not a list": 'version = 1\npackage = "x"\n',
     "a nameless entry": '[[package]]\nversion = "1.0"\n',
     "a name that is not text": '[[package]]\nname = 1\nversion = "1.0"\n',
     "nested too deep": "a = " + "[" * 100_000,
@@ -563,6 +666,24 @@ def test_an_unreadable_lock_passes_no_pin_to_guarddog_cached(
     assert gc.main(["guarddog-cached", "--lock", str(path), str(requirements)]) == 1
     out = capsys.readouterr().out
     assert "demo==1.0  (source-unidentified)" in out
+    assert guarddog.scans() == []
+
+
+def test_a_lock_that_locks_nothing_is_read_by_guarddog_cached(guarddog, tmp_path, capsys):
+    requirements, path = tmp_path / "requirements.txt", tmp_path / "uv.lock"
+    requirements.write_text("")
+    path.write_text(NOTHING_LOCKED)
+    assert gc.main(["guarddog-cached", "--lock", str(path), str(requirements)]) == 0
+    assert "could not be read" not in capsys.readouterr().out
+
+
+def test_a_lock_that_locks_nothing_vouches_for_no_pin(run, guarddog, tmp_path, capsys):
+    assert run(NOTHING_LOCKED) == 1  # the export is not known to be whole
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("demo==1.0\n")
+    capsys.readouterr()
+    assert gc.main(["guarddog-cached", "--lock", "uv.lock", str(requirements)]) == 1
+    assert "demo==1.0  (source-unidentified)" in capsys.readouterr().out
     assert guarddog.scans() == []
 
 
@@ -590,6 +711,13 @@ def test_without_a_lock_it_says_once_that_sources_were_not_checked(
     requirements.write_text("demo==1.0\ngood==1.0\n")
     assert gc.main(["guarddog-cached", str(requirements)]) == exit_
     assert capsys.readouterr().out.count(NOT_CHECKED) == 1
+
+
+def test_without_a_pin_there_is_no_source_to_say_was_unchecked(guarddog, tmp_path, capsys):
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("./somewhere\n")
+    assert gc.main(["guarddog-cached", str(requirements)]) == 1
+    assert NOT_CHECKED not in capsys.readouterr().out
 
 
 def test_with_a_lock_nothing_is_said_of_unchecked_sources(run, capsys, tmp_path):
@@ -629,6 +757,8 @@ SECRET_AS_FILE = {
     "a slash in the password": "https://u:x/pw9@host-1.0.tar.gz",
     "no scheme": "//u:pw9@host-1.0.zip",
     "an encoded at sign": "https://files.test/pw9%40host-1.0.tar.gz",
+    "a query that holds a slash": "https://files.test/f?t=x/pw9",
+    "a fragment that holds a slash": "https://files.test/f#x/pw9",
 }
 
 
