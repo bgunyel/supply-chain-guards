@@ -476,13 +476,16 @@ def test_another_index_the_base_had_is_left_to_a_full_scan(run, guarddog, capsys
     (entry(pypi()), entry(pypi(), sdist=pypi(SDIST, H2))),
     (entry(pypi()), entry(pypi("demo-1.0-py2-none-any.whl"))),
     (entry(pypi(), index=OTHER), entry(pypi())),
-    (entry(pypi(digest=H1)) + entry(pypi(SDIST, H2)),
-     entry(pypi(digest=H1), pypi(SDIST, H2))),
+    (entry(pypi(digest=H1)) + entry(sdist=pypi(SDIST, H2)),
+     entry(pypi(digest=H1), sdist=pypi(SDIST, H2))),
+    (entry(pypi()), entry(pypi(), version="1.0.0")),
 ], ids=["index", "hash from another index", "from one other index to another",
         "file from another index", "file URL and hash", "hash", "one more file",
-        "another file name", "back to PyPI", "files the base split over two entries"])
+        "another file name", "back to PyPI", "files the base split over two entries",
+        "the version written another way"])
 def test_the_same_version_changed_is_never_nothing_to_scan(run, capsys, base, head):
-    run(lock(head), *CHANGED, base=lock(base))
+    pin = "demo==1.0.0" if 'version = "1.0.0"' in head else "demo==1.0"
+    run(lock(head), *CHANGED, base=lock(base), lines=(pin,))
     out = capsys.readouterr().out
     assert "Nothing to scan." not in out
     assert "0 of" not in out
