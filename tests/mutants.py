@@ -1189,8 +1189,11 @@ MUTANTS += [
      '_NOT_REGISTRY_KINDS = ("git", "url", *_LOCAL_KINDS)',
      '_NOT_REGISTRY_KINDS = ("git", "url")'),
     ("unknown-source-kind-passed-over", "sources.py",
-     "        if isinstance(source, dict) and any(kind in source for kind in _NOT_REGISTRY_KINDS):",
+     '''        if (isinstance(source, dict) and "registry" not in source
+                and any(kind in source for kind in _NOT_REGISTRY_KINDS)):''',
      '        if source is not None and "registry" not in source:'),
+    ("registry-entry-hidden-by-another-kind", "sources.py",
+     'isinstance(source, dict) and "registry" not in source', "isinstance(source, dict)"),
     ("lock-without-a-package-list-is-empty", "sources.py",
      '    packages = data.get("package")\n', '    packages = data.get("package", [])\n'),
     ("lock-entry-not-a-table-skipped", "sources.py",

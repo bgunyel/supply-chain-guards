@@ -123,8 +123,8 @@ def locked_at(ref: str) -> sources.Baseline | None:
 def all_exported(requirements: Path) -> bool:
     """Whether every registry package in uv.lock is in the export of it.
 
-    What the export leaves out is never scanned, so a gap is named and fails
-    the gate. No flag or waiver passes it.
+    One the export leaves out is never scanned, so each is named and the gate
+    fails. No flag or waiver passes it. Other sources are not compared.
     """
     found = guarddog_cached.parse_requirements(requirements)
     try:

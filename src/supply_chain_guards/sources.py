@@ -35,6 +35,10 @@ looked up as one, and a `..` in it is left for the file system to apply: taken
 as text, it can turn a URL, or a path through a link, into `.`. Without a lock no local line
 can be told apart, so every one of them is reported.
 
+An export can also leave a locked package out, and then there is no line to
+judge. `not_exported` names each registry package the lock pins that no line
+pins.
+
 The export writes a path into its line unescaped, and drops some control
 characters from it, so a path can make its own line read as another: a folder
 named `. ; d` as the project. Each path in `uv.lock` that no line can be relied
@@ -396,8 +400,10 @@ def _registry_pins(data: dict) -> set[tuple[str, str]]:
     """(canonical name, version) of every registry package a lock pins.
 
     A registry package is anything whose source is not one of the other kinds,
-    so that a kind nobody has heard of cannot be passed over. For the same
-    reason no entry is dropped: a lock that cannot be read raises ValueError.
+    so that a kind nobody has heard of cannot be passed over. A `registry` key
+    counts whatever stands beside it, since uv reads such an entry as a
+    registry package. No entry is dropped either: a lock that cannot be read
+    raises ValueError.
     """
     packages = data.get("package")
     if not isinstance(packages, list):
@@ -407,7 +413,8 @@ def _registry_pins(data: dict) -> set[tuple[str, str]]:
         if not isinstance(package, dict):
             raise ValueError("an entry in its package list is not a table")
         source = package.get("source")
-        if isinstance(source, dict) and any(kind in source for kind in _NOT_REGISTRY_KINDS):
+        if (isinstance(source, dict) and "registry" not in source
+                and any(kind in source for kind in _NOT_REGISTRY_KINDS)):
             continue
         name, version = package.get("name"), package.get("version")
         if not all(isinstance(value, str) and value for value in (name, version)):

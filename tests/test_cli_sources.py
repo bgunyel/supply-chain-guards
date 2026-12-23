@@ -332,7 +332,8 @@ def test_a_source_that_is_not_from_a_registry_is_not_a_gap(repo, tools, guarddog
 @pytest.mark.parametrize("source", [
     'source = { registry = "https://pypi.org/simple" }\n', "",
     'source = { warehouse = "somewhere" }\n', 'source = "path"\n', "source = 1\n",
-], ids=["registry", "none", "unknown kind", "a string", "a number"])
+    'source = { registry = "https://pypi.org/simple", virtual = "p" }\n',
+], ids=["registry", "none", "unknown kind", "a string", "a number", "registry beside another"])
 def test_any_other_entry_counts_as_a_registry_package(repo, tools, guarddog, capsys, source):
     (repo / "uv.lock").write_text(
         lock_of() + f'[[package]]\nname = "odd"\nversion = "1.0"\n{source}')
