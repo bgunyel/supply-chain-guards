@@ -1223,7 +1223,7 @@ MUTANTS += [
      "all(isinstance(version, str) and value for value in (name, version))"),
     ("lock-version-may-be-empty", "sources.py",
      "all(isinstance(value, str) and value for value in (name, version))",
-     "all(isinstance(value, str) for value in (name, version)) and name"),
+     "(all(isinstance(value, str) for value in (name, version)) and name)"),
     ("lock-gone-after-the-export-crashes", "cli.py",
      "except (OSError, ValueError, RecursionError) as exc:",
      "except (ValueError, RecursionError) as exc:"),
