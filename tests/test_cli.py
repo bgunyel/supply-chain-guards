@@ -289,7 +289,7 @@ def test_an_interrupt_restores_the_lock(repo, tools, guarddog, monkeypatch, caps
 
     def interrupted(*args):
         raise KeyboardInterrupt
-    monkeypatch.setattr(cli, "osv", interrupted)
+    monkeypatch.setattr(cli, "osv_passes", interrupted)
     assert cli.main(["upgrade-safe"]) == 130
     assert lock(repo) == OLD_LOCK and not (repo / "uv.lock.preupgrade").exists()
     assert "Interrupted — nothing adopted" in capsys.readouterr().out

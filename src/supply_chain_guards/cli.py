@@ -95,7 +95,7 @@ def run(*argv: str, quiet: bool = False) -> int:
     return subprocess.run(argv, stdout=out).returncode
 
 
-def osv() -> bool:
+def osv_passes() -> bool:
     """Whether osv-scanner passed the lock. Its own code is not passed on.
 
     0 is no findings and 1 is findings. After anything else there is no
@@ -227,7 +227,7 @@ def unfinished_note() -> None:
 def audit(args: argparse.Namespace) -> int:
     need("osv-scanner")
     need_lock()
-    return 0 if osv() else 1
+    return 0 if osv_passes() else 1
 
 
 def scan(args: argparse.Namespace) -> int:
@@ -243,7 +243,7 @@ def scan(args: argparse.Namespace) -> int:
 def verify(args: argparse.Namespace) -> int:
     need("osv-scanner", "guarddog")
     need_lock()
-    if not osv():
+    if not osv_passes():
         return 1
     return scan(args)
 
@@ -275,7 +275,7 @@ def _upgrade_candidate(args: argparse.Namespace) -> int:
         return 1
 
     say("→ Tier 1 — OSV/GHSA known-advisory scan...")
-    if not osv():
+    if not osv_passes():
         say("", "✗ Candidate fails OSV/GHSA scan.",
             "  Skip an affected package: uv lock --upgrade-package <other> ...",
             "  Or pin a safe version in pyproject.toml and run upgrade-safe again.")
