@@ -385,8 +385,9 @@ files agree and the version is one step above the latest tag.
 and the real `git` fetching from repositories on the same machine, with no
 network and no access to the real cache. A mutation check plants 560
 known defects in the code, one at a time, and requires the tests to catch
-each one: to run, and to fail. Both run on every push to a `dev-NN` branch,
-and the gate itself runs on this repository's own lock.
+each one: to run, and to fail. Both run on every push to a `dev-NN` branch and
+every pull request into one or into main, and the gate itself runs on this
+repository's own lock.
 
 ## Requirements
 
