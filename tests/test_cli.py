@@ -10,14 +10,28 @@ import os
 import signal
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 from conftest import FAILURES, clean_report, risk
 from supply_chain_guards import cli
 
-OLD_LOCK = "old lock\n"
-NEW_LOCK = "candidate lock\n"
+def toml_lock(*pins: str) -> str:
+    blocks = ['version = 1\n\n[[package]]\nname = "the-project"\nsource = { virtual = "." }\n']
+    for pin in pins:
+        name, version = pin.split("==")
+        blocks.append(f'[[package]]\nname = "{name}"\nversion = "{version}"\n')
+    return "\n".join(blocks)
+
+
+def candidate_lock(*pins: str) -> str:
+    """The lock `uv lock --upgrade` leaves, told from the old one by its comment."""
+    return "# candidate\n" + toml_lock(*pins)
+
+
+OLD_LOCK = "# old\n" + toml_lock("a==1.0.1")
+NEW_LOCK = candidate_lock("a==1.0.1")
 
 
 @pytest.fixture
@@ -29,13 +43,19 @@ def repo(tmp_path, monkeypatch, tools):
     return root
 
 
-def export_gives(tools, *pins: str) -> None:
+def uv_exports(tools, *pins: str) -> None:
     tools.on("uv", "export", write_output="".join(f"{pin}\n" for pin in pins))
 
 
+def export_gives(tools, *pins: str) -> None:
+    """A uv.lock that pins these, and uv exporting them."""
+    Path("uv.lock").write_text(toml_lock(*pins))
+    uv_exports(tools, *pins)
+
+
 def candidate(tools, *pins: str) -> None:
-    tools.on("uv", "lock --upgrade", write_lock=NEW_LOCK)
-    export_gives(tools, *pins)
+    tools.on("uv", "lock --upgrade", write_lock=candidate_lock(*pins))
+    uv_exports(tools, *pins)
 
 
 def lock(repo) -> str:
@@ -92,7 +112,8 @@ def test_scan_exports_the_frozen_lock_and_scans_every_pin(repo, tools, guarddog)
     guarddog.answer("b", "2.0.1", clean_report("b"))
     assert cli.main(["scan"]) == 0
     [export] = tools.calls("uv")
-    assert export["args"][:4] == ["export", "--frozen", "--no-hashes", "--all-groups"]
+    assert export["args"][:6] == ["export", "--frozen", "--no-hashes", "--all-groups",
+                                  "--all-extras", "--all-packages"]
     assert guarddog.scans() == ["a==1.0.1", "b==2.0.1"]
 
 
@@ -259,8 +280,7 @@ def test_however_a_guarddog_sweep_fails_the_lock_is_restored(repo, tools, guardd
 
 def test_a_terminated_upgrade_restores_the_lock(repo, tools, guarddog):
     """SIGTERM to a real process: the lock comes back and the exit is 143."""
-    tools.on("uv", "lock --upgrade", write_lock=NEW_LOCK)
-    export_gives(tools, "slow==1.0.1")
+    candidate(tools, "slow==1.0.1")
     guarddog.answer("slow", "1.0.1", clean_report("slow"), sleep=30)
     proc = subprocess.Popen([sys.executable, "-m", "supply_chain_guards.cli", "upgrade-safe"],
                             cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -336,14 +356,6 @@ def test_the_command_is_installed_under_its_name():
 def git(repo, *args):
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo,
                    check=True, capture_output=True)
-
-
-def toml_lock(*pins: str) -> str:
-    blocks = ['version = 1\n\n[[package]]\nname = "the-project"\nsource = { virtual = "." }\n']
-    for pin in pins:
-        name, version = pin.split("==")
-        blocks.append(f'[[package]]\nname = "{name}"\nversion = "{version}"\n')
-    return "\n".join(blocks)
 
 
 @pytest.fixture

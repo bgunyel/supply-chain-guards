@@ -35,6 +35,10 @@ looked up as one, and a `..` in it is left for the file system to apply: taken
 as text, it can turn a URL, or a path through a link, into `.`. Without a lock no local line
 can be told apart, so every one of them is reported.
 
+An export can also leave a locked package out, and then there is no line to
+judge. `not_exported` names each registry package the lock pins that no line
+pins.
+
 The export writes a path into its line unescaped, and drops some control
 characters from it, so a path can make its own line read as another: a folder
 named `. ; d` as the project. Each path in `uv.lock` that no line can be relied
@@ -285,6 +289,9 @@ def _local(name: str, source: dict, package: dict, line: str) -> Source:
 
 _LOCAL_KINDS = ("path", "directory", "editable", "virtual")
 
+#: The `source` kinds that are not a release from a registry.
+_NOT_REGISTRY_KINDS = ("git", "url", *_LOCAL_KINDS)
+
 
 def _export_carries(path: str) -> bool:
     """Whether the line the export writes for `path` can be read back as it.
@@ -387,6 +394,46 @@ def baseline(data: dict) -> Baseline:
         if found.exact:
             keys.add(found.key)
     return Baseline(frozenset(registry), frozenset(keys))
+
+
+def _registry_pins(data: dict) -> set[tuple[str, str]]:
+    """(canonical name, version) of every registry package a lock pins.
+
+    A registry package is anything whose source is not one of the other kinds,
+    so that a kind nobody has heard of cannot be passed over. A `registry` key
+    counts whatever stands beside it, since uv reads such an entry as a
+    registry package. No entry is dropped either: a lock that cannot be read
+    raises ValueError.
+    """
+    packages = data.get("package")
+    if not isinstance(packages, list):
+        raise ValueError("it has no package list")
+    pins = set()
+    for package in packages:
+        if not isinstance(package, dict):
+            raise ValueError("an entry in its package list is not a table")
+        source = package.get("source")
+        if (isinstance(source, dict) and "registry" not in source
+                and any(kind in source for kind in _NOT_REGISTRY_KINDS)):
+            continue
+        name, version = package.get("name"), package.get("version")
+        if not all(isinstance(value, str) and value for value in (name, version)):
+            raise ValueError("a registry package in it has no name or no version")
+        pins.add((canonicalize_name(name), version))
+    return pins
+
+
+def not_exported(lock: Path, found: list[Source]) -> list[str]:
+    """`name==version` for every registry package `lock` pins and `found` lacks.
+
+    `found` is what was read from that lock's export. A lock can hold two
+    versions of one package, so both are compared, the name canonically.
+    Raises OSError, ValueError or RecursionError for a lock that cannot be read.
+    """
+    locked = _registry_pins(tomllib.loads(lock.read_text(encoding="utf-8")))
+    exported = {(canonicalize_name(source.name), source.version)
+                for source in found if source.kind == REGISTRY}
+    return sorted(printable(f"{name}=={version}") for name, version in locked - exported)
 
 
 def _read_lock(path: Path | None) -> _Lock | None:

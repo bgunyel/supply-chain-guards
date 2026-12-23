@@ -120,6 +120,32 @@ def locked_at(ref: str) -> sources.Baseline | None:
         raise Stop(2)
 
 
+def all_exported(requirements: Path) -> bool:
+    """Whether every registry package in uv.lock is in the export of it.
+
+    One the export leaves out is never scanned, so each is named and the gate
+    fails. No flag or waiver passes it. Other sources are not compared.
+    """
+    found = guarddog_cached.parse_requirements(requirements)
+    try:
+        missing = sources.not_exported(LOCK, found)
+    except (OSError, ValueError, RecursionError) as exc:
+        say(f"✗ {LOCK} cannot be read ({exc}), so what uv export left out is unknown.")
+        return False
+    if not missing:
+        return True
+    say("✗ uv export left out packages that uv.lock pins, so nothing was scanned:",
+        *(f"    {pin}" for pin in missing),
+        "  Known causes:",
+        "  - UV_NO_DEV or UV_NO_GROUP is set, which leaves groups out even with",
+        "    --all-groups. Unset it and run again.",
+        "  - Nothing in uv.lock depends on the package, after a bad merge or a hand",
+        "    edit. Delete the [[package]] entry with that name and version from",
+        "    uv.lock. Plain uv lock keeps it, and uv lock --upgrade-package can",
+        "    upgrade a version of that name you use.")
+    return False
+
+
 def keep_changed(requirements: Path, ref: str) -> int:
     """Cut the requirements down to what uv.lock did not already pin at `ref`.
 
@@ -143,6 +169,9 @@ def guarddog_sweep(budget: float | None, scan_timeout: float | None,
                    changed_since: str | None = None) -> int:
     """Flatten uv.lock and scan every package it locks, through the cache.
 
+    Every dependency group, extra and workspace member is exported, and the
+    scan starts only if no registry package in uv.lock is missing from that.
+
     `uv export --frozen` is load-bearing: without it, an export from a lock
     that has drifted from pyproject.toml re-resolves and rewrites uv.lock, so
     a read-only command would edit the lock and then scan a resolution nobody
@@ -155,9 +184,11 @@ def guarddog_sweep(budget: float | None, scan_timeout: float | None,
     """
     with tempfile.TemporaryDirectory(prefix="supply-chain-guards-") as workdir:
         requirements = Path(workdir) / "requirements.txt"
-        if run("uv", "export", "--frozen", "--no-hashes", "--all-groups",
-               "-o", str(requirements), quiet=True) != 0:
+        if run("uv", "export", "--frozen", "--no-hashes", "--all-groups", "--all-extras",
+               "--all-packages", "-o", str(requirements), quiet=True) != 0:
             say("✗ uv export failed, so there is nothing to scan.")
+            return 1
+        if not all_exported(requirements):
             return 1
         if changed_since is not None and keep_changed(requirements, changed_since) == 0:
             say("Nothing to scan.")

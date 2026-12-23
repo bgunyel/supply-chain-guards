@@ -53,7 +53,11 @@ did not pin at `REF`.
 
 Exit codes: 0 passed; 1 the gate failed; 2 the command cannot run here; 75
 unfinished; 130 interrupted; 143 terminated. Every ending of `upgrade-safe`
-except a pass leaves `uv.lock` as it was.
+except a pass leaves `uv.lock` as it was, with two exceptions. If `uv sync`
+fails, or is interrupted or terminated, after the new lock is adopted, the new
+lock stays. A run that is killed outright, or whose terminal closes, restores
+nothing: `uv.lock` may then hold the unscanned candidate, with the lock from
+before it in `uv.lock.preupgrade`.
 
 A repository's Makefile can keep its targets as thin wrappers:
 
@@ -102,10 +106,27 @@ folder.
 | path outside the repository, or a directory that is not a member | INCOMPLETE: not scanned |
 | a line that is none of these | INCOMPLETE: named |
 
-This covers what `uv export --all-groups` writes. A package locked only under an
-extra, or only for a workspace member, is not in the export and is not scanned,
-whatever its source
-([#10](https://github.com/bgunyel/supply-chain-guards/issues/10)).
+**The dependencies of every extra, workspace member and dependency group are
+scanned**: the export is `uv export --all-groups --all-extras --all-packages`. A
+lock with conflicting workspace members cannot be exported that way, so the
+gate fails on it with uv's message.
+
+**A registry package the export leaves out fails the gate.** Every one in
+`uv.lock`, name and version, has to be among the pins in the export. If one is
+not, the command exits 1, names each missing `name==version` and scans nothing,
+with `--changed-since` too. There is no waiver or flag for this. Two causes are
+known:
+
+- `UV_NO_DEV` or `UV_NO_GROUP` is set, which leaves groups out even with
+  `--all-groups`. Unset it.
+- Nothing in the lock depends on the package, after a bad merge or a hand edit.
+  Delete the `[[package]]` entry with that name and version from `uv.lock`.
+  `uv lock --check` accepts a lock with such an entry and plain `uv lock` keeps
+  it. `uv lock --upgrade-package <name>` is not for this: it can upgrade a
+  version of that name that you use.
+
+The check is for registry packages only: a git, URL or path source that the
+export left out is not noticed.
 
 **A git source** is fetched over https or ssh only, at exactly the locked
 commit: no branch or tag is resolved. Nothing in it is built, installed or
@@ -180,6 +201,11 @@ only what it adds or moves (CI starts with no cache, and a scan can
 take minutes per package), and on other events the whole lock. The check is
 named `supply-chain`. A waiver written on a laptop does not reach CI, so a
 finding waived there still fails the check.
+
+**After moving from 0.1.x, run one full `supply-chain-guards scan`.** Those
+releases did not scan what was locked only for an extra or a workspace member.
+Such a package already on the base branch is not new to a pull request, so no
+pull request check reads it.
 
 ### Every day on main, too
 
@@ -274,14 +300,19 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-773 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+822 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
-network and no access to the real cache. A mutation check plants 401
+network and no access to the real cache. A mutation check plants 436
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch,
 and the gate itself runs on this repository's own lock.
 
 ## Requirements
 
-Linux (macOS has not been tested), Python 3.13 or later, uv, git, GuardDog and
-osv-scanner. The tests also need `openssl`.
+Linux (macOS has not been tested), Python 3.13 or later, uv 0.5.4 or later, git,
+GuardDog and osv-scanner. A lock with conflicting extras or dependency groups
+needs uv 0.8.7 or later; an earlier one fails to export it, and the gate fails.
+With conflicting dependency groups, `upgrade-safe` and `upgrade` still fail at
+`uv sync --all-groups`, which uv refuses
+([#36](https://github.com/bgunyel/supply-chain-guards/issues/36)).
+The tests also need `openssl`.
