@@ -117,13 +117,16 @@ Accepted findings
 `accepted.json`, beside the cache, waives named rules for one identity
 machine-wide: a package version, or a git commit. The key does not include
 the GuardDog version, since the decision is about the code and that has not
-changed; a *new* version or commit is never covered by an old waiver.
+changed; a *new* version or commit is never covered by an old waiver. A
+directory's key holds only its relative path, so its waiver accepts that path
+in any repository, whatever is there.
 
 A rule can also say that something was not scanned. Waiving one does not make
 it clean: it is named on every run as accepted without being scanned. Where
 there is no exact thing to accept, or fetching it is unsafe, or running again
-may read it (a failed fetch, a git scan that did not finish), the rule cannot
-be waived at all (`NOT_WAIVABLE`).
+may read it (a failed fetch, a git scan that did not finish), or the scanner
+cannot reach what was written, the rule cannot be waived at all
+(`NOT_WAIVABLE`).
 """
 from __future__ import annotations
 
@@ -192,7 +195,7 @@ ACCEPTED = "accepted"
 #: Rules that did not run which no waiver clears.
 NOT_WAIVABLE = frozenset({
     sources.UNIDENTIFIED, sources.NOT_UNDERSTOOD, sources.REFUSED, gitsource.FETCH_FAILED,
-    gitsource.SCAN_INCOMPLETE,
+    gitsource.SCAN_INCOMPLETE, gitsource.OUT_OF_REACH,
 })
 
 #: Rules that say some code was not read at all.
@@ -788,6 +791,11 @@ def scan_package(name: str, version: str, guarddog_version: str | None = None,
     return entry
 
 
+def _not_read(rule: str, message: str) -> dict:
+    """The entry of a git source that nothing was learnt about."""
+    return {"issues": 0, "errors": {rule: message}, "risks": []}
+
+
 def scan_git(source: sources.Source, guarddog_version: str | None = None,
              timeout: float | None = SCAN_TIMEOUT_SECONDS) -> dict:
     """Fetch one git source, scan its checkout, and return the facts.
@@ -802,19 +810,27 @@ def scan_git(source: sources.Source, guarddog_version: str | None = None,
     failed in a scan that did finish keeps its own name, as for a package.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
-    with tempfile.TemporaryDirectory(prefix="guarddog-cached-git-") as work:
-        # One folder down, as an sdist unpacks, so that rules written for
-        # `*/setup.py` see the one at the top of the repository.
-        tree = Path(work) / "tree"
-        try:
-            not_scanned = gitsource.checkout(
-                source.git, tree / f"{source.name}-{source.git.commit[:12]}", deadline)
-        except gitsource.FetchError as exc:
-            return {"issues": 0, "errors": {exc.rule: exc.message}, "risks": []}
-        except OSError as exc:  # no git here, or no room for what it writes
-            return {"issues": 0, "risks": [], "errors": {
-                gitsource.FETCH_FAILED: sources.printable(f"could not be fetched: {exc}")}}
-        entry, report = _scan_once(str(tree), None, timeout)
+    try:
+        with tempfile.TemporaryDirectory(prefix="guarddog-cached-git-") as work:
+            # One folder down, as an sdist unpacks, so that rules written for
+            # `*/setup.py` see the one at the top of the repository. Resolved,
+            # as GuardDog resolves what it is given: the paths checked for
+            # length are then the ones it walks.
+            tree = Path(os.path.realpath(work)) / "tree"
+            try:
+                not_scanned = gitsource.checkout(
+                    source.git, tree / f"{source.name}-{source.git.commit[:12]}", deadline)
+            except gitsource.FetchError as exc:
+                return _not_read(exc.rule, exc.message)
+            except OSError as exc:  # no git here, or no room for what it writes
+                return _not_read(gitsource.FETCH_FAILED,
+                                 sources.printable(f"could not be fetched: {exc}"))
+            entry, report = _scan_once(str(tree), None, timeout)
+    except (OSError, RecursionError) as exc:
+        # Making or removing the checkout, or starting GuardDog. It must not
+        # end the sweep, and what it left of this source cannot be relied on.
+        return _not_read(gitsource.SCAN_INCOMPLETE,
+                         sources.printable(f"the scan did not finish: {exc}. Run it again"))
 
     unfinished = entry["errors"].pop("guarddog-cached", None)
     # What GuardDog prints for a scan that failed has errors and no results.
@@ -1088,7 +1104,8 @@ def _sweep(argv: list[str]) -> int:
                 print(f"  ⚠ ACCEPTED without being scanned — {label}: "
                       f"{rule}: {entry['errors'][rule]}", flush=True)
             if source.path_only:
-                print("  · a waiver for this covers the path, not what is in it", flush=True)
+                print("  · a waiver for this covers the path, not what is in it: the same "
+                      "path in every repository on this machine", flush=True)
             if source.kind == sources.GIT:
                 print(METADATA_NOTE, flush=True)
             if verdict in (BLOCKED, INCOMPLETE):

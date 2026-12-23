@@ -267,10 +267,11 @@ def isolated_git(tmp_path, monkeypatch):
         monkeypatch.delenv(variable, raising=False)
 
 
-def git_in(directory: Path, *args: str) -> str:
+def git_in(directory: Path, *args: str, data: str | None = None) -> str:
     return subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main",
-         *args], cwd=directory, check=True, capture_output=True, text=True).stdout.strip()
+         *args], cwd=directory, input=data, check=True, capture_output=True,
+        text=True).stdout.strip()
 
 
 class GitServer:

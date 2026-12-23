@@ -20,6 +20,14 @@ A submodule, a file kept in Git LFS and a symbolic link that leads out of the
 checkout are all code, or can be, that is not here to be read. Each is
 reported as not scanned. Links that lead out are removed first, because
 GuardDog follows a link to a file and would read this machine's files.
+
+What the scanner cannot reach
+-----------------------------
+git writes a checkout by relative path; GuardDog walks it by absolute path,
+and passes over in silence what it cannot open. So a path too long for that is
+code on the disk that is never read. A commit that lists one, or one too deep
+to walk and remove, is refused before anything is written, and after the
+checkout everything listed must be there to be walked.
 """
 from __future__ import annotations
 
@@ -31,6 +39,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 from supply_chain_guards.sources import GIT_SCHEMES, GitRef, printable, scrub
@@ -47,6 +56,12 @@ LFS = "git-lfs"
 OUTWARD_LINK = "git-outward-link"
 # The checkout was not read to the end, so it cannot be waived either.
 SCAN_INCOMPLETE = "git-scan-incomplete"
+# Nor was it here: some of it lies where the scanner cannot reach.
+OUT_OF_REACH = "git-path-unreachable"
+
+#: Folders in folders: more than any real project has, and few enough to
+#: remove again, which holds a file open for each.
+_MAX_DEPTH = 200
 
 #: Facts about what a commit holds. They stay true, so a scan whose only errors
 #: are these is cached like any other.
@@ -233,14 +248,57 @@ def _is_lfs_pointer(head: bytes) -> bool:
     return False
 
 
-def _tree(git: _Git) -> tuple[list[str], list[str]]:
+def _entries(git: _Git, revision: str) -> Iterator[tuple[bytes, bytes, bytes]]:
+    """(mode, object, path) of all a commit lists.
+
+    By way of a file: a hostile tree can list more than memory holds.
+    """
+    with tempfile.TemporaryFile() as listing:
+        git.output("ls-tree", "-r", "-z", revision, stdout=listing)
+        listing.seek(0)
+        rest = b""
+        while chunk := listing.read(1 << 16):
+            *records, rest = (rest + chunk).split(b"\0")
+            for record in records:
+                about, _, path = record.partition(b"\t")
+                mode, _, oid = about.split()
+                yield mode, oid, path
+
+
+def _out_of_reach(path: bytes) -> FetchError:
+    shown = printable(path[:60].decode("utf-8", errors="replace")) + "…" * (len(path) > 60)
+    return FetchError(OUT_OF_REACH, (
+        f"not scanned: the scanner cannot reach {shown} "
+        f"(length {len(path)}, folders {path.count(b'/')})"))
+
+
+def _refuse_what_cannot_be_reached(git: _Git, into: Path) -> None:
+    """Before anything is written: a path too long to open, or too deep."""
+    # PATH_MAX counts the closing NUL, and a "/" joins the two.
+    room = os.pathconf(into, "PC_PATH_MAX") - len(os.fsencode(into)) - 2
+    for _, _, path in _entries(git, "FETCH_HEAD"):
+        if len(path) > room or path.count(b"/") > _MAX_DEPTH:
+            raise _out_of_reach(path)
+
+
+def _require_reached(into: Path, entries: list[tuple[bytes, bytes, bytes]]) -> None:
+    """Everything listed must turn up in a walk like the scanner's.
+
+    Whatever the reason it would not: the walk says nothing of what it skips.
+    """
+    root = os.fsencode(into)
+    walked = {os.path.join(folder, name) for folder, folders, files in os.walk(root)
+              for name in (*folders, *files)}
+    for _, _, path in entries:
+        full = os.path.join(root, path)
+        if full not in walked or not os.path.lexists(full):
+            raise _out_of_reach(path)
+
+
+def _tree(git: _Git, entries: list[tuple[bytes, bytes, bytes]]) -> tuple[list[str], list[str]]:
     """The paths of the commit's submodules, and of its LFS pointers."""
     submodules, files = [], []
-    for record in git.output("ls-tree", "-r", "-z", "HEAD").split(b"\0"):
-        if not record:
-            continue
-        about, _, path = record.partition(b"\t")
-        mode, _, oid = about.split()
+    for mode, oid, path in entries:
         name = path.decode("utf-8", errors="replace")
         if mode == b"160000":
             submodules.append(name)
@@ -298,15 +356,18 @@ def checkout(source: GitRef, into: Path, deadline: float | None) -> dict[str, st
                              "--", source.url, source.commit)
     if status != 0:
         raise _fetch_error(err, source.secrets)
+    _refuse_what_cannot_be_reached(git, into)
     git.output("checkout", "-q", "--detach", "FETCH_HEAD")
     head = git.output("rev-parse", "--verify", "HEAD").decode().strip()
     if head != source.commit:
         raise FetchError(FETCH_FAILED,
                          f"what was fetched is {head[:40]}, not the locked commit")
 
-    submodules, pointers = _tree(git)
+    entries = list(_entries(git, "HEAD"))
+    submodules, pointers = _tree(git, entries)
     # GuardDog reads hidden directories too, and this one is git's own.
     shutil.rmtree(into / ".git")
+    _require_reached(into, entries)
     outward = _remove_links(into)
 
     not_scanned = {}

@@ -102,6 +102,11 @@ folder.
 | path outside the repository, or a directory that is not a member | INCOMPLETE: not scanned |
 | a line that is none of these | INCOMPLETE: named |
 
+This covers what `uv export --all-groups` writes. A package locked only under an
+extra, or only for a workspace member, is not in the export and is not scanned,
+whatever its source
+([#10](https://github.com/bgunyel/supply-chain-guards/issues/10)).
+
 **A git source** is fetched over https or ssh only, at exactly the locked
 commit: no branch or tag is resolved. Nothing in it is built, installed or
 imported, nothing can prompt, and GuardDog runs on it inside its sandbox. Your
@@ -109,6 +114,10 @@ git and ssh configuration serves the fetch as it serves uv, except that hooks
 and LFS are off. PyPI's metadata rules (`typosquatting`, `metadata_mismatch`
 and others) need a PyPI release, so they do not run, and every run says so: a
 git scan is not a full scan.
+
+A commit with a path the scanner cannot open (too long once it is under the
+temporary directory) or more than 200 folders deep is not checked out or
+scanned at all: GuardDog would pass over the file without saying so.
 
 A submodule, a Git LFS pointer and a symbolic link that leads out of the
 checkout are content that is not there to read. Each makes the source
@@ -128,7 +137,10 @@ PyPI release: it can stay the same while a commit moves. These are the keys in
 | local directory | `name @ path:<path as in uv.lock>` |
 
 No user name, password, token or query of a URL is part of a key, or is shown.
-A directory has no hash, so its waiver covers the path and not what is in it.
+A directory has no hash, so its waiver covers the path and not what is in it,
+and the key's path is relative: it accepts the same path in every repository on
+this machine
+([#32](https://github.com/bgunyel/supply-chain-guards/issues/32)).
 
 **Which of these can be waived.** A waiver names the rule. A single GuardDog
 rule that failed in a scan of a checkout that did finish is waived by its name,
@@ -142,7 +154,8 @@ it as `accepted unscanned`, not as clean.
 | `git-access-refused` | access refused, or the repository is private or does not exist | yes |
 | `git-submodule`, `git-lfs`, `git-outward-link` | content the checkout does not hold | yes |
 | `git-fetch-failed` | timeout, network, a commit the server does not have, anything else | no: run it again |
-| `git-scan-incomplete` | GuardDog ran out of time on the checkout, or failed | no: run it again, with a longer `--scan-timeout` if need be |
+| `git-scan-incomplete` | GuardDog ran out of time on the checkout, or failed, or the checkout could not be removed | no: run it again, with a longer `--scan-timeout` if need be |
+| `git-path-unreachable` | a path too long or too deep for the scanner | no |
 | `git-source-refused` | not https or ssh, or not a full commit hash | no |
 | `source-unidentified` | no hash in `uv.lock`, no lock to say what a path is, or a path the export cannot carry | no |
 | `line-not-understood` | not a line the gate understands | no |
@@ -261,9 +274,9 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-759 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+773 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
-network and no access to the real cache. A mutation check plants 386
+network and no access to the real cache. A mutation check plants 401
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch,
 and the gate itself runs on this repository's own lock.

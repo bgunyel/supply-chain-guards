@@ -106,7 +106,9 @@ def test_a_source_that_cannot_be_read_is_incomplete_and_named(scan, capsys, kind
     assert f"INCOMPLETE {KEY[kind]}  (source-unreadable)" in out
     for secret in ("pw9", "s3cr3t", "user:"):
         assert secret not in out
-    assert ("covers the path, not what is in it" in out) is (kind in ("directory", "outside"))
+    reach = ("a waiver for this covers the path, not what is in it: the same path in every "
+             "repository on this machine")
+    assert (reach in out) is (kind in ("directory", "outside"))
 
 
 def test_a_git_source_is_scanned(scan, server, guarddog, capsys):

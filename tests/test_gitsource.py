@@ -748,3 +748,152 @@ def test_a_tool_no_test_faked_is_noticed(unfaked):
 def test_what_a_server_says_costs_no_more_than_its_length(said):
     with within(10):
         gitsource._fetch_error(said, ())
+
+
+# --- what the scanner cannot reach ---------------------------------------------------
+
+def commit_of(server, folders: list[str], leaf: str = "evil.py", mode: str = "100644") -> str:
+    """A commit with one entry under `folders`, made from objects alone: a
+    filesystem would not take the longest of these paths from a test."""
+    server.commit("pkg", {"a.py": "a\n"})
+    work = server.work / "pkg"
+    entry = f"{mode} blob {git_in(work, 'hash-object', '-w', '--stdin', data='a.py')}\t{leaf}\n"
+    for folder in reversed(folders):
+        entry = f"040000 tree {git_in(work, 'mktree', data=entry)}\t{folder}\n"
+    listing = git_in(work, "ls-tree", "HEAD") + "\n" + entry
+    tree = git_in(work, "mktree", data=listing)
+    git_in(work, "update-ref", "HEAD", git_in(work, "commit-tree", tree, "-m", "deep"))
+    server.publish("pkg")
+    return git_in(work, "rev-parse", "HEAD")
+
+
+def room_in(into: Path) -> int:
+    """The longest a path under `into` can be, and still be opened."""
+    return os.pathconf(into.parent, "PC_PATH_MAX") - len(os.fsencode(into)) - 2
+
+
+def parts_of(length: int) -> tuple[list[str], str]:
+    """Folders and a name that together make a path of `length`."""
+    folders = ["d" * 200] * ((length - 1) // 201)
+    return folders, "f" * (length - 201 * len(folders))
+
+
+def checked_out(server, commit: str, into: Path) -> dict:
+    return gitsource.checkout(gitsource.GitRef(server.url("pkg"), commit), into, None)
+
+
+def test_a_path_just_short_enough_to_open_is_checked_out(server, tmp_path):
+    into = tmp_path / "co"
+    folders, leaf = parts_of(room_in(into))
+    assert checked_out(server, commit_of(server, folders, leaf), into) == {}
+    assert os.path.exists(os.path.join(into, *folders, leaf))
+
+
+@pytest.mark.parametrize("how", ["a path too long", "too many folders"])
+def test_what_cannot_be_reached_is_never_written(server, tmp_path, how):
+    into = tmp_path / "co"
+    folders, leaf = parts_of(room_in(into) + 1) if how == "a path too long" else (["a"] * 201, "f")
+    commit = commit_of(server, folders, leaf)
+    with pytest.raises(gitsource.FetchError) as refused:
+        checked_out(server, commit, into)
+    assert refused.value.rule == gitsource.OUT_OF_REACH
+    assert [path.name for path in into.iterdir()] == [".git"]
+
+
+def test_200_folders_are_not_too_many(server, tmp_path):
+    assert checked_out(server, commit_of(server, ["a"] * 200), tmp_path / "co") == {}
+
+
+@pytest.mark.parametrize("what", ["a folder's path", "a name's end", "a link"])
+def test_what_was_written_out_of_reach_is_noticed_after_the_checkout(
+        server, tmp_path, monkeypatch, what):
+    """Without the check before it, so that this one stands by itself."""
+    monkeypatch.setattr(gitsource, "_refuse_what_cannot_be_reached", lambda git, into: None)
+    into = tmp_path / "co"
+    folders, leaf = parts_of(room_in(into) + 20)
+    mode = "120000" if what == "a link" else "100644"
+    if what == "a name's end":  # the folder opens, and the file in it does not
+        folders, _ = parts_of(room_in(into) - 100)
+        folders, leaf = [*folders, "e" * 40], "f" * 200
+    with pytest.raises(gitsource.FetchError) as refused:
+        checked_out(server, commit_of(server, folders, leaf, mode), into)
+    assert refused.value.rule == gitsource.OUT_OF_REACH
+
+
+def test_what_a_walk_passes_over_is_noticed_whatever_the_reason(server, tmp_path, monkeypatch):
+    commit = server.commit("pkg", {"d/a.py": "a\n"})
+    real = os.walk
+    monkeypatch.setattr(gitsource.os, "walk",
+                        lambda top: (step for step in real(top) if not step[0].endswith(b"/d")))
+    with pytest.raises(gitsource.FetchError) as refused:
+        checked_out(server, commit, tmp_path / "co")
+    assert refused.value.rule == gitsource.OUT_OF_REACH
+
+
+def test_a_long_listing_is_read_whole(server, guarddog, requirements):
+    """More than one read's worth of names."""
+    files = {f"folder/{n:04d}-{'x' * 60}.py": "a\n" for n in range(1500)}
+    commit = server.commit("pkg", files)
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    assert run(requirements(line(server, commit))) == 0
+    assert len(scanned(guarddog, commit)) == 1500
+
+
+def test_a_source_the_scanner_cannot_reach_cannot_be_waived(
+        server, guarddog, requirements, isolated_cache, capsys):
+    commit = commit_of(server, *parts_of(4060))
+    waive(isolated_cache, key(commit), "git-path-unreachable", "guarddog-cached")
+    assert run(requirements(line(server, commit))) == 1
+    out = capsys.readouterr().out
+    assert "git-path-unreachable: not scanned: " in out and "cannot be waived" in out
+    assert guarddog.trees() == [] and gc.load_cache()["entries"] == {}
+
+
+def test_the_scanner_is_given_the_path_it_will_walk(
+        server, guarddog, requirements, tmp_path, monkeypatch):
+    """GuardDog resolves links, so a length is checked on the resolved path."""
+    real, short = tmp_path / ("x" * 200), tmp_path / "t"
+    real.mkdir()
+    short.symlink_to(real)
+    monkeypatch.setenv("TMPDIR", str(short))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    assert run(requirements(line(server, commit))) == 0
+    [tree] = guarddog.trees()
+    assert "x" * 200 in tree["args"][2]
+
+
+@pytest.mark.parametrize("error", [OSError(24, "Too many open files"), RecursionError("deep")])
+def test_a_checkout_that_cannot_be_removed_is_incomplete_and_the_sweep_goes_on(
+        server, guarddog, requirements, isolated_cache, monkeypatch, capsys, error):
+    class Stuck(tempfile.TemporaryDirectory):
+        def __exit__(self, *exc_info):
+            super().__exit__(*exc_info)
+            raise error
+    monkeypatch.setattr(gc.tempfile, "TemporaryDirectory", Stuck)
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    guarddog.answer("idna", "1.0", clean_report("idna"))
+    waive(isolated_cache, key(commit), "git-scan-incomplete", "guarddog-cached")
+    assert run(requirements(line(server, commit), "idna==1.0")) == 1
+    out = capsys.readouterr().out
+    assert "git-scan-incomplete: the scan did not finish: " in out and "cannot be waived" in out
+    assert guarddog.scans() == ["idna==1.0"]
+    assert list(gc.load_cache()["entries"]) == ["idna==1.0@2.9.0"]
+
+
+def test_a_machine_that_checks_out_sparsely_gets_nothing_passed_in_part(
+        server, guarddog, requirements, tmp_path, monkeypatch):
+    """A template can carry the patterns, and then git writes only what they match."""
+    commit = server.commit("pkg", {"a.py": "a\n", "d/b.py": "b\n"})
+    patterns = tmp_path / "template" / "info" / "sparse-checkout"
+    patterns.parent.mkdir(parents=True)
+    patterns.write_text("/a.py\n")
+    config = tmp_path / "gitconfig"
+    config.write_text(f"[init]\n\ttemplateDir = {tmp_path / 'template'}\n"
+                      "[core]\n\tsparseCheckout = true\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    assert run(requirements(line(server, commit))) == 0
+    assert set(scanned(guarddog, commit)) == {"a.py", "d/b.py"}
