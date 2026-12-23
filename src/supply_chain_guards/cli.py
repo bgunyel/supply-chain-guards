@@ -175,8 +175,8 @@ def guarddog_sweep(budget: float | None, scan_timeout: float | None,
     a read-only command would edit the lock and then scan a resolution nobody
     chose, and `verify` would audit one lock and scan another.
 
-    With `changed_since`, only what uv.lock did not already pin at that ref is
-    scanned, and whatever cannot be told apart from it: what a pull request
+    With `changed_since`, only what uv.lock did not already pin at that ref, as
+    something the gate accepts, is scanned, and whatever cannot be told apart from it: what a pull request
     adds. That is what makes the
     scan affordable in CI, which starts with no cache.
     """
@@ -334,8 +334,9 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         if name == "scan":
             sub.add_argument(
                 "--changed-since", metavar="REF",
-                help="scan only what uv.lock did not pin at REF, such as a "
-                     "pull request's base branch; all of it if REF has no uv.lock")
+                help="scan what changed in uv.lock since REF, such as a pull "
+                     "request's base branch, not the whole lock (see the README); "
+                     "all of it if REF has no uv.lock")
     return parser.parse_args(argv)
 
 

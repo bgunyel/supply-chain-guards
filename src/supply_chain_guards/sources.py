@@ -47,8 +47,9 @@ can stay the same while a git commit moves.
     local directory  name @ path:<path as in uv.lock>
 
 `uv.lock` and the export spell one git source differently, so both are reduced
-to these parts before the identity is built. No user, password, token or query
-is part of one, or of anything else here that is shown: see `scrub`.
+to these parts before the identity is built. The user, password or token before
+a URL's host is part of none, and is not shown, nor is a query (`scrub`). A path
+is kept, with any token written into it.
 
 `--changed-since` compares a PyPI release by each file's name and hash as well:
 it is unchanged only if one entry of the base, of that name and version and
@@ -124,7 +125,18 @@ _SHOWN_NAME_RE = re.compile(r"[A-Za-z0-9._+!-]+")
 
 #: The way out of a PyPI entry with a file that is not PyPI's.
 _WAY_OUT = ("Find out how this entry got into uv.lock; then `uv lock --upgrade-package "
-            "{name}` or `uv lock --upgrade` lists PyPI's files in it")
+            "{name}` or `uv lock --upgrade` lists PyPI's files in it. One that is PyPI's "
+            "own, under a name this rule refuses, stays refused")
+
+#: Said of a PyPI entry with no file. uv writes some itself: upgrading is no way out.
+_NO_FILE = ("uv.lock names PyPI and lists no file for it. uv writes such an entry itself "
+            "when a marker rules out every wheel of a release with no sdist, and upgrading "
+            "then changes nothing. If that is not why, find out how this entry got into "
+            "uv.lock")
+
+#: The longest file name that is parsed. Parsing a wheel's name costs the cube of
+#: the number of its tags, and no usual file system stores a longer one.
+_LONGEST_NAME = 255
 
 # A line comes from a lock that a pull request can write, so no pattern here may
 # cost more than the line's length: two neighbours that could share the same
@@ -188,7 +200,9 @@ class Baseline:
 
 
 def scrub(text: str, secrets: Iterable[str] = ()) -> str:
-    """`text` without any user, password, token or query, for showing.
+    """`text` for showing, without the user information or query of a URL.
+
+    A token written into a URL's path stays.
 
     Text quoted from git or from a line nobody understood can hold anything, so
     control characters go too.
@@ -436,8 +450,20 @@ def _is_sha256(digest: object) -> bool:
     return isinstance(digest, str) and bool(_SHA256_RE.fullmatch(digest))
 
 
-def _refused_file(listed: str, table: object, name: str, version: str) -> str | None:
-    """Why one file of an entry is not one PyPI hosts for this release."""
+def _parsed_version(version: str) -> Version | None:
+    try:
+        return Version(version)
+    except ValueError:
+        return None
+
+
+def _refused_file(listed: str, table: object, name: str,
+                  locked: Version | None) -> str | None:
+    """Why one file of an entry is not one PyPI hosts for this release.
+
+    `locked` is the entry's version, None for one that does not parse. It is read
+    once for the entry: per file, the cost would be its length times their number.
+    """
     if not isinstance(table, dict):
         return "it is not a table"
     url = table.get("url")
@@ -449,6 +475,8 @@ def _refused_file(listed: str, table: object, name: str, version: str) -> str | 
     filename = unquote(match[1])  # once
     if not filename.isprintable() or any(c in "%/\\" or c.isspace() for c in filename):
         return "its name decodes to one with %, a slash, a space or a control character"
+    if len(filename) > _LONGEST_NAME:
+        return f"its name is longer than {_LONGEST_NAME} characters"
     wheel = listed == "wheel"
     try:
         found = (parse_wheel_filename if wheel else parse_sdist_filename)(filename)
@@ -456,11 +484,7 @@ def _refused_file(listed: str, table: object, name: str, version: str) -> str | 
         return f"its name is not that of {'a wheel' if wheel else 'an sdist'}"
     if found[0] != name:
         return "it is a file of another project"
-    try:
-        same = found[1] == Version(version)
-    except ValueError:
-        same = False
-    if not same:
+    if found[1] != locked:
         return "it is a file of another version"
     if not _is_sha256(table.get("hash")):
         return "it has no sha256 hash"
@@ -509,21 +533,24 @@ def _judge(name: str, version: str, package: dict) -> Source:
     key = f"{pin} @ {f'registry+{index}' if index else 'no registry'}"
     if set(source) != {"registry"} or index is None:
         return _not_scanned(name, version, key, UNIDENTIFIED, (
-            "uv.lock does not give it one registry and nothing else as its source. "
+            "uv.lock does not give it one registry that can be shown, and nothing else, "
+            "as its source. "
             "Find out how this entry got into uv.lock"))
     files = _listed_files(package)
     if source["registry"] not in PYPI_INDEXES:
         return _other_index(name, version, key, files)
 
+    locked = _parsed_version(version)
     bad = [(_file_name(table), place, why) for listed, place, table in files
-           if (why := _refused_file(listed, table, name, version))]
+           if (why := _refused_file(listed, table, name, locked))]
     if files and not bad:
         return Source(REGISTRY, pin, pin, name, version, files=_held(package))
+    if not files:
+        return _not_scanned(name, version, key, UNIDENTIFIED, _NO_FILE)
     said = [f"{filename or place}: {why}" for filename, place, why in bad]
-    lead = ("uv.lock names PyPI, and lists files that do not pass for PyPI's of this release"
-            if bad else "uv.lock names PyPI and lists no file for it")
     return _not_scanned(name, version, key, UNIDENTIFIED, "\n          ".join(
-        [lead, *said, _WAY_OUT.format(name=printable(name))]))
+        ["uv.lock names PyPI, and lists files that do not pass for PyPI's of this release",
+         *said, _WAY_OUT.format(name=printable(name))]))
 
 
 def _other_index(name: str, version: str, key: str, files: list) -> Source:
@@ -531,8 +558,8 @@ def _other_index(name: str, version: str, key: str, files: list) -> Source:
     hashes = [table.get("hash") if isinstance(table, dict) else None for _, _, table in files]
     if not files or not all(map(_is_sha256, hashes)):
         return _not_scanned(name, version, key, UNIDENTIFIED, (
-            "uv.lock takes it from another index than PyPI, and without a sha256 for "
-            "every file nothing says which files those are"))
+            "uv.lock takes it from another index than PyPI, and lists no file, or one "
+            "without a sha256, so nothing says which files those are"))
     digest = hashlib.sha256("".join(f"{h}\n" for h in sorted(set(hashes))).encode())
     listed = [f"{_file_name(table) or place}  {table['hash']}"
               for _, place, table in files]
@@ -660,8 +687,8 @@ def baseline(data: dict) -> Baseline:
     That is the project and its members, which are left out quietly; a
     `virtual` package, which the export does not write; a path the export
     cannot carry, which was never accepted as what it claims to be; and a
-    registry entry that the gate refuses or cannot read. What is left out here
-    is checked again.
+    registry entry that the gate refuses or cannot read. None of those vouches
+    for anything.
 
     Raises ValueError for a lock whose packages are not a list.
     """

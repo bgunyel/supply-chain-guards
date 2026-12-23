@@ -13,6 +13,7 @@ import re
 import tomllib
 
 import pytest
+from packaging.version import Version
 
 from conftest import clean_report, git_in, risk
 from supply_chain_guards import cli, sources
@@ -330,6 +331,44 @@ def test_a_file_of_the_release_is_accepted_however_it_is_spelled(
     assert guarddog.scans() == [f"{name.lower()}=={version}"]
 
 
+# --- what judging may cost -----------------------------------------------------
+
+def wheel_of(length: int) -> str:
+    """A wheel's name of this release, `length` characters long."""
+    head, tail = "demo-1.0-py3-none-", ".whl"
+    return head + "a" * (length - len(head) - len(tail)) + tail
+
+
+@pytest.mark.parametrize("filename", [
+    wheel_of(255), wheel_of(255).replace("a.whl", "%61.whl"),
+], ids=["as written", "longer until decoded"])
+def test_a_file_name_of_255_characters_is_parsed(run, guarddog, filename):
+    assert run(lock(entry(pypi(filename)))) == 0
+    assert guarddog.scans() == ["demo==1.0"]
+
+
+@pytest.mark.parametrize("list_, filename", [
+    ("wheels", wheel_of(256)), ("sdist", f"demo-1.0{'.0' * 130}.tar.gz"),
+], ids=["a wheel", "an sdist"])
+def test_a_longer_file_name_is_refused_without_parsing_it(
+        run, guarddog, capsys, monkeypatch, list_, filename):
+    """Parsing a wheel's name costs the cube of the number of its tags."""
+    for parser in ("parse_wheel_filename", "parse_sdist_filename"):
+        monkeypatch.setattr(sources, parser, lambda name: pytest.fail(f"parsed {len(name)}"))
+    file = pypi(filename)
+    assert run(lock(entry(file) if list_ == "wheels" else entry(sdist=file))) == 1
+    assert "its name is longer than 255 characters" in capsys.readouterr().out
+    assert guarddog.scans() == []
+
+
+def test_the_locks_version_is_read_once_however_many_files(run, monkeypatch):
+    """Read for each file, it would cost its length times the number of them."""
+    read = []
+    monkeypatch.setattr(sources, "Version", lambda text: read.append(text) or Version(text))
+    assert run(lock(entry(pypi(), pypi(), sdist=pypi(SDIST, H2)))) == 0
+    assert read == ["1.0"]
+
+
 # --- what is said -------------------------------------------------------------
 
 def test_the_file_and_the_condition_are_named_and_how_to_get_out(run, capsys):
@@ -342,6 +381,7 @@ def test_the_file_and_the_condition_are_named_and_how_to_get_out(run, capsys):
     assert "wheel 4: its URL is not a file URL of files.pythonhosted.org" in out
     assert "lists files that do not pass" in out and "lists no file" not in out
     assert "Find out how" in out and "uv lock --upgrade-package demo" in out
+    assert "under a name this rule refuses, stays refused" in out
     assert not re.search(r"uv lock(?! --upgrade)", out) and "evil.example" not in out
 
 
@@ -349,6 +389,13 @@ def test_an_entry_with_no_file_says_so(run, capsys):
     assert run(lock(entry())) == 1
     out = capsys.readouterr().out
     assert "lists no file for it" in out and "do not pass" not in out
+    assert "a marker rules out every wheel" in out and "find out how" in out
+    assert "--upgrade" not in out and "lists PyPI's files" not in out
+
+
+def test_another_index_with_no_file_says_so(run, capsys):
+    assert run(lock(entry(index=OTHER))) == 1
+    assert "lists no file, or one without a sha256" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("wheel, said", [
@@ -397,6 +444,17 @@ def test_the_key_names_the_index(run, capsys, index, named):
     out = capsys.readouterr().out
     assert f"INCOMPLETE {key(H1, index=named)}  " in out
     assert "t0ken" not in out and "\x1b" not in out
+
+
+@pytest.mark.parametrize("index, named", [
+    ("https://dl.example/t0ken/org/python/simple/",
+     "https://dl.example/t0ken/org/python/simple"),
+    ("name@h.test/simple", "name@h.test/simple"),
+], ids=["a token in the path", "a name before an at sign, with no scheme"])
+def test_what_a_path_holds_is_part_of_the_key_and_printed(run, capsys, index, named):
+    """As the README says: what is kept out is before a URL's host, or a query."""
+    assert run(lock(entry(table(path=f"x/{WHEEL}"), index=index))) == 1
+    assert f"INCOMPLETE {key(H1, index=named)}  " in capsys.readouterr().out
 
 
 def test_each_accepted_file_is_printed_with_its_hash(run, capsys):
@@ -913,6 +971,7 @@ def test_an_index_that_is_nearly_a_url_is_not_shown(run, capsys, index):
     assert run(lock(entry(pypi(), source=f"{{ registry = '{index}' }}"))) == 1
     out = capsys.readouterr().out
     assert "demo==1.0 @ no registry  (source-unidentified)" in out and "pw9" not in out
+    assert "one registry that can be shown" in out
 
 
 def test_a_local_index_keeps_an_at_sign_in_its_path(run, capsys):

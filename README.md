@@ -134,8 +134,8 @@ another project's file included, while `source` still says PyPI.
 | another index, a file without one, or no file | INCOMPLETE | no |
 | no source, an unknown kind, or two kinds | INCOMPLETE | no |
 
-**With `--changed-since`**, an entry that cannot be waived is reported even if
-`REF` has it unchanged. Another index's release is left out when `REF` has the
+**With `--changed-since`**, a registry entry that cannot be waived is reported
+even if `REF` has it unchanged. Another index's release is left out when `REF` has the
 same key, so only a full `scan` reports it. A PyPI release is left out when one
 entry of `REF`, of that name and version and itself PyPI's release by the rule
 above, lists every file it lists now, by filename and hash. So an entry that
@@ -149,7 +149,13 @@ export with no registry entry is INCOMPLETE too.
 
 For a PyPI entry with a file that is not PyPI's, find out how it got into the
 lock. `uv lock --upgrade-package <name>` or `uv lock --upgrade` then lists
-PyPI's files; a plain `uv lock` keeps the entry.
+PyPI's files; a plain `uv lock` keeps the entry. A file that is PyPI's own,
+under a name the rule refuses (an old `.tar.bz2` sdist, say, or a name longer
+than 255 characters), stays refused.
+
+An entry with no file may be uv's own doing: it writes one when a marker rules
+out every wheel of a release that has no sdist. Upgrading changes nothing then,
+and the way past the gate is to change the dependency or its marker.
 
 **What this does not prove.** The check reads the lock and asks PyPI nothing. It
 shows that the lock points at PyPI's file host, under a filename for that name
@@ -220,11 +226,18 @@ PyPI release as well, by name and hash:
 | local archive | `name @ path:<path as in uv.lock>#sha256=<hash from uv.lock>` |
 | local directory | `name @ path:<path as in uv.lock>` |
 
-No user name, password, token or query of a URL is part of a key, or is shown.
-`<index>` is the index as in `uv.lock`: a URL without those or a fragment, its
-host in lower case and with no trailing slash, a local index's path as written. `<digest>` is
-the SHA-256 of the entry's distinct hashes (`sha256:<hex>`), sorted, each
-followed by a newline, so a file added, removed or replaced needs a new waiver.
+The user name, password or token before a URL's host is never part of a key, or
+shown. Neither is a query, apart from a git source's `subdirectory`. A path is
+kept as it is: a token written into one (`https://dl.example/<token>/simple/`)
+is in the key and is printed. An index with no `://` or leading `//` is read as
+a path, so `name@host/simple` is kept and printed too; with a password there it
+is not shown.
+
+`<index>` is the index as in `uv.lock`: a URL without its user information,
+query or fragment, its host in lower case and with no trailing slash, a local
+index's path as written. `<digest>` is the SHA-256 of the entry's distinct
+hashes (`sha256:<hex>`), sorted, each followed by a newline, so any change to
+that set of hashes needs a new waiver.
 The run prints the key, and each file with its hash.
 A directory has no hash, so its waiver covers the path and not what is in it,
 and the key's path is relative: it accepts the same path in every repository on
@@ -368,9 +381,9 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-1126 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+1134 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
-network and no access to the real cache. A mutation check plants 546
+network and no access to the real cache. A mutation check plants 560
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch,
 and the gate itself runs on this repository's own lock.

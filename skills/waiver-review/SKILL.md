@@ -29,9 +29,9 @@ This procedure produces one of two outcomes per report, both deliberate:
 | local directory | `name @ path:<path as in uv.lock>` |
 
 The scan prints each of these as it names the package: copy it from there. For
-a finding in a git source, `guarddog-review` prints it as `waive under:`. Do
-not type a user name, password, token or query into a key; none of them is part
-of one.
+a finding in a git source, `guarddog-review` prints it as `waive under:`. Copy
+it as printed: the user information and query of a URL are not part of it, and
+a token written into an index's path is.
 
 ## The two ways this goes wrong
 
@@ -92,7 +92,9 @@ A
 renaming the folder. One that says `uv.lock` names PyPI and lists files that do
 not pass for PyPI's may be a tampered lock: tell the user the condition it gives
 for each file, and that they should find out how the entry got there before
-`uv lock --upgrade-package <name>` replaces it.
+`uv lock --upgrade-package <name>` writes it again. A file that is PyPI's own,
+under a name the rule refuses, stays refused. One that says PyPI lists no file
+may be uv's own doing, from a marker that rules out every wheel.
 
 A waiver for any rule in the table above names that rule under the source's
 key, and every later run still says the source was accepted without being
