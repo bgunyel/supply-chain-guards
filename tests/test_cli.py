@@ -38,6 +38,9 @@ def candidate_lock(*pins: str) -> str:
 #: "no packages found".
 TOOL_FAILURES = (*FAILURES, 75, 128, 130, 143)
 
+#: Said after a resolution fails, and only then.
+NO_BUILD_NOTE = "a build runs the package's code before either scan has read it"
+
 OLD_LOCK = "# old\n" + toml_lock("a==1.0.1")
 NEW_LOCK = candidate_lock("a==1.0.1")
 
@@ -230,13 +233,15 @@ def test_a_clean_candidate_is_adopted_and_synced(repo, tools, guarddog, capsys):
     assert cli.main(["upgrade-safe"]) == 0
     assert lock(repo) == NEW_LOCK
     assert not (repo / "uv.lock.preupgrade").exists()
+    assert commands(tools)[0] == "uv lock --upgrade --no-build --binary"
     assert commands(tools)[-1] == "uv sync --all-groups"
     # Both scanners read the candidate, not the lock from before: osv-scanner
     # the file it is pointed at, GuardDog what uv exports from the directory.
     assert [c["lockfile"] for c in tools.calls("osv-scanner")] == [NEW_LOCK]
     [export] = [c for c in tools.calls("uv") if c["args"][0] == "export"]
     assert export["lock"] == NEW_LOCK
-    assert "✓ Clean across both tiers" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "✓ Clean across both tiers" in out and NO_BUILD_NOTE not in out
 
 
 @pytest.mark.parametrize("exit", TOOL_FAILURES)
@@ -272,11 +277,16 @@ def test_an_unfinished_candidate_is_not_adopted(repo, tools, guarddog, capsys):
 
 
 @pytest.mark.parametrize("exit", TOOL_FAILURES)
-def test_a_failed_resolution_restores_the_lock(repo, tools, guarddog, exit):
-    tools.on("uv", "lock --upgrade", write_lock="half-written\n", exit=exit)
+def test_a_failed_resolution_restores_the_lock(repo, tools, guarddog, capfd, exit):
+    tools.on("uv", "lock --upgrade", write_lock="half-written\n", stdout="uv says why\n",
+             exit=exit)
     assert cli.main(["upgrade-safe"]) == 1
     assert lock(repo) == OLD_LOCK
-    assert tools.calls("osv-scanner") == []
+    assert tools.calls("osv-scanner") == [] and guarddog.scans() == []
+    # The note sends the reader to uv's message, so it has to come after it, and
+    # it cannot say that a refused build is why this one failed.
+    out = capfd.readouterr().out
+    assert out.index("uv says why") < out.index("If it says that") < out.index(NO_BUILD_NOTE)
 
 
 def test_a_failed_export_restores_the_lock(repo, tools, guarddog):

@@ -7,7 +7,8 @@ fails, whether or not the machine has one, and the first three are replaced on
 PATH by small scripts
 that do what a test's plan tells them to and log every call, so a test can
 assert what was run as well as what came out. `git` is the real one: a git
-server is a directory of bare repositories behind a fake `ssh`.
+server is a directory of bare repositories behind a fake `ssh`. So is the `uv`
+of test_cli_build.py, which puts it ahead of the fake.
 """
 from __future__ import annotations
 

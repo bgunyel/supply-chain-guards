@@ -480,7 +480,7 @@ MUTANTS += [
      "text=True,\n        timeout=timeout,\n    )\n"
      "    if out.returncode == 1:\n        out.check_returncode()\n"),
     ("resolution-fails-only-on-1", "cli.py",
-     'run("uv", "lock", "--upgrade") != 0', 'run("uv", "lock", "--upgrade") == 1'),
+     '"--no-build", "--binary") != 0', '"--no-build", "--binary") == 1'),
     ("sync-fails-only-on-1", "cli.py",
      'if run("uv", "sync", "--all-groups") != 0', 'if run("uv", "sync", "--all-groups") == 1'),
     ("export-fails-only-on-2", "cli.py",
@@ -502,7 +502,7 @@ MUTANTS += [
      "text=True,\n        timeout=timeout,\n    )\n"
      "    if out.returncode > 0:\n        out.check_returncode()\n"),
     ("killed-resolution-passes", "cli.py",
-     'run("uv", "lock", "--upgrade") != 0', 'run("uv", "lock", "--upgrade") > 0'),
+     '"--no-build", "--binary") != 0', '"--no-build", "--binary") > 0'),
     ("killed-export-passes", "cli.py",
      '"-o", str(requirements), quiet=True) != 0', '"-o", str(requirements), quiet=True) > 0'),
     ("killed-sync-passes", "cli.py",
@@ -566,9 +566,10 @@ MUTANTS += [
      '            say("✗ uv export failed, so there is nothing to scan.")\n'
      '            return code if code in (75, 130, 143) else 1\n'),
     ("lock-passes-uvs-reserved-exit", "cli.py",
-     '    if run("uv", "lock", "--upgrade") != 0:\n        return 1\n',
-     '    if (code := run("uv", "lock", "--upgrade")) != 0:\n'
-     "        return code if code in (75, 130, 143) else 1\n"),
+     '    if run("uv", "lock", "--upgrade", "--no-build", "--binary") != 0:\n',
+     '    if (code := run("uv", "lock", "--upgrade", "--no-build", "--binary")) != 0:\n'
+     "        if code in (75, 130, 143):\n"
+     "            return code\n"),
     ("sync-passes-uvs-reserved-exit", "cli.py",
      '    if run("uv", "sync", "--all-groups") != 0:\n'
      '        say("", f"✗ {LOCK} is updated, but uv sync failed: the environment is not in step",\n'
@@ -1685,4 +1686,17 @@ MUTANTS += [
     ("index-path-left-out-of-the-key", "sources.py",
      "return printable(f\"{scheme}//{host}{parts.path.rstrip('/')}\")",
      "return printable(f\"{scheme}//{host}\")"),
+]
+
+MUTANTS += [
+    # --- a resolution builds nothing ---
+    ("resolution-may-build", "cli.py",
+     '"--upgrade", "--no-build", "--binary"', '"--upgrade", "--binary"'),
+    ("no-binary-turns-builds-back-on", "cli.py",
+     '"--upgrade", "--no-build", "--binary"', '"--upgrade", "--no-build"'),
+    ("refused-build-not-explained", "cli.py",
+     '        say("", "✗ uv did not resolve an upgrade. If it says that a package has no usable",\n'
+     '            "  wheels, or that building from source is disabled, that is on purpose:",\n'
+     '            "  a build runs the package\'s code before either scan has read it.")\n',
+     ""),
 ]

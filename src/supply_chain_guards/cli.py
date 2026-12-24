@@ -17,7 +17,7 @@ command cannot run here; 75 the time budget ran out before every package
 was scanned, which is not a pass; 130 interrupted; 143 terminated. The exit
 codes of osv-scanner and uv are not passed on.
 
-Two things the recipes did are done differently here, both on purpose:
+Three things the recipes did are done differently here, all on purpose:
 
 * The flattened requirements go to a private temporary directory, unique to
   each run, rather than to a fixed `tmp/flat-requirements.txt`. The recipes
@@ -29,6 +29,9 @@ Two things the recipes did are done differently here, both on purpose:
   process runs no cleanup), and the recipe's first act was to copy the
   candidate lock over it, destroying the one copy of the lock a person had
   chosen.
+* `upgrade-safe` resolves the candidate without building any package, so one
+  that needs a build is refused. The recipe's `uv lock` built it, which ran
+  its code before either scan had read it.
 
 GuardDog runs in this process, not through `uv run guarddog-cached`. The
 recipes needed `uv run --frozen --no-sync` so that uv would not install a
@@ -271,7 +274,17 @@ def upgrade_safe(args: argparse.Namespace) -> int:
 
 def _upgrade_candidate(args: argparse.Namespace) -> int:
     say("→ Resolving candidate upgrade...")
-    if run("uv", "lock", "--upgrade") != 0:
+    # --no-build: uv builds a package that has no wheel and no static metadata,
+    # which runs the package's code before either scan has read it.
+    # --binary: it is not in uv's help, and without it `no-binary-package` in
+    # [tool.uv] or UV_NO_BINARY_PACKAGE turns that package's build back on,
+    # --no-build notwithstanding, with no warning.
+    if run("uv", "lock", "--upgrade", "--no-build", "--binary") != 0:
+        # Much besides a refused build fails this, and uv's messages are not
+        # parsed to tell which, so the note only says what one of them means.
+        say("", "✗ uv did not resolve an upgrade. If it says that a package has no usable",
+            "  wheels, or that building from source is disabled, that is on purpose:",
+            "  a build runs the package's code before either scan has read it.")
         return 1
 
     say("→ Tier 1 — OSV/GHSA known-advisory scan...")
