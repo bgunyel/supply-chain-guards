@@ -55,6 +55,8 @@ from supply_chain_guards import guarddog_cached, sources
 
 LOCK = Path("uv.lock")
 BACKUP = Path("uv.lock.preupgrade")
+#: The configuration osv-scanner would take from beside the lock. It is not read.
+REPOSITORY_OSV_CONFIG = LOCK.with_name("osv-scanner.toml")
 
 #: How old a release must be before `upgrade` will take it.
 QUARANTINE = timedelta(days=7)
@@ -104,8 +106,15 @@ def osv_passes() -> bool:
 
     0 is no findings and 1 is findings. After anything else there is no
     verdict to read, and the output says so without guessing at a cause.
+
+    `--config` is load-bearing: without it, osv-scanner reads an
+    osv-scanner.toml that stands beside the lock, so a repository could hide
+    its own advisories, with no reason and no end date. A file that is there is
+    said not to be read, and is never opened.
     """
-    code = run("osv-scanner", f"--lockfile={LOCK}")
+    if REPOSITORY_OSV_CONFIG.is_file():
+        say(f"⚠ {REPOSITORY_OSV_CONFIG} is there and is not read.")
+    code = run("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null")
     if code not in (0, 1):
         ending = f"was ended by signal {-code}" if code < 0 else f"exited {code}"
         say(f"✗ osv-scanner {ending}: the scan did not finish cleanly.")

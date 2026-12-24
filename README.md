@@ -65,6 +65,22 @@ lock stays. A run that is killed outright, or whose terminal closes, restores
 nothing: `uv.lock` may then hold the unscanned candidate, with the lock from
 before it in `uv.lock.preupgrade`.
 
+### A repository's `osv-scanner.toml` is not read
+
+osv-scanner takes its configuration from an `osv-scanner.toml` beside the lock,
+which can ignore one advisory, or every one, with no reason and no end date. So
+`audit`, `verify` and `upgrade-safe` give it an empty configuration
+(`--config=/dev/null`). When there is such a file, each of them says so,
+whether the scan passes or fails:
+
+```
+⚠ osv-scanner.toml is there and is not read.
+```
+
+The gate does not open the file, and its being there changes no verdict and no
+exit code. No flag or setting brings it back. A lock that passed only because of
+it now fails: upgrade the package, or pin a safe version.
+
 A repository's Makefile can keep its targets as thin wrappers:
 
 ```make
@@ -429,11 +445,11 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-1198 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+1234 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
 network and no access to the real cache. The two that depend on what uv does
 when told to build nothing run the real `uv`, offline and with a cache and
-settings of their own. A mutation check plants 582
+settings of their own. A mutation check plants 587
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch and
 every pull request into one or into main, and the gate itself runs on this

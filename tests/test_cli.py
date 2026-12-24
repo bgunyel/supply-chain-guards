@@ -119,7 +119,7 @@ def test_a_command_is_required(capsys):
 def test_audit_runs_osv_on_the_lock_and_exits_0_or_1(repo, tools, exit, status):
     tools.on("osv-scanner", "--lockfile", exit=exit)
     assert cli.main(["audit"]) == status
-    assert commands(tools) == ["osv-scanner --lockfile=uv.lock"]
+    assert commands(tools) == ["osv-scanner --lockfile=uv.lock --config=/dev/null"]
 
 
 def test_scan_exports_the_frozen_lock_and_scans_every_pin(repo, tools, guarddog):
@@ -226,8 +226,67 @@ def test_verify_runs_both(repo, tools, guarddog):
     export_gives(tools, "a==1.0.1")
     guarddog.answer("a", "1.0.1", clean_report("a"))
     assert cli.main(["verify"]) == 0
-    assert commands(tools)[0] == "osv-scanner --lockfile=uv.lock"
+    assert commands(tools)[0] == "osv-scanner --lockfile=uv.lock --config=/dev/null"
     assert guarddog.scans() == ["a==1.0.1"]
+
+
+# --- a repository's osv-scanner.toml --------------------------------------------
+
+#: The three commands that run osv-scanner.
+OSV_COMMANDS = ["audit", "verify", "upgrade-safe"]
+
+
+def clean_candidate(tools, guarddog) -> None:
+    """A lock and a candidate that GuardDog passes, whichever command reads it."""
+    candidate(tools, "a==1.0.1")
+    guarddog.answer("a", "1.0.1", clean_report("a"))
+
+
+@pytest.mark.parametrize("command", OSV_COMMANDS)
+def test_osv_is_given_a_configuration_of_our_own(repo, tools, guarddog, command):
+    clean_candidate(tools, guarddog)
+    assert cli.main([command]) == 0
+    assert [c["args"] for c in tools.calls("osv-scanner")] == [
+        ["--lockfile=uv.lock", "--config=/dev/null"]]
+
+
+#: Said of a repository's own file. Whole: it quotes nothing from the file.
+NOT_READ = "⚠ osv-scanner.toml is there and is not read."
+
+#: What a repository's file can be. None of it may reach the output: the
+#: second is not TOML, and the last cannot be opened by whoever runs this
+#: (except by root), so a command that read it would not get past it.
+REPOSITORY_CONFIGS = {
+    "ignores-everything": ("[[PackageOverrides]]\nignore = true\nreason = 'SECRET-7f3a'\n", 0o644),
+    "not-toml": ("[[IgnoredVulns\nSECRET-7f3a ===\n", 0o644),
+    "cannot-be-opened": ("SECRET-7f3a\n", 0),
+}
+
+
+@pytest.mark.parametrize("command", OSV_COMMANDS)
+@pytest.mark.parametrize("config", REPOSITORY_CONFIGS)
+@pytest.mark.parametrize("exit, status", [(0, 0), (1, 1), (127, 1)])
+def test_a_repositorys_file_is_said_not_to_be_read_and_changes_no_verdict(
+        repo, tools, guarddog, capsys, command, config, exit, status):
+    clean_candidate(tools, guarddog)
+    tools.on("osv-scanner", "--lockfile", exit=exit)
+    text, mode = REPOSITORY_CONFIGS[config]
+    (repo / "osv-scanner.toml").write_text(text)
+    (repo / "osv-scanner.toml").chmod(mode)
+    assert cli.main([command]) == status
+    out = capsys.readouterr().out
+    assert out.splitlines().count(NOT_READ) == 1
+    assert "SECRET-7f3a" not in out
+
+
+@pytest.mark.parametrize("command", OSV_COMMANDS)
+@pytest.mark.parametrize("exit, status", [(0, 0), (1, 1)])
+def test_without_a_repositorys_file_nothing_is_said_of_one(repo, tools, guarddog, capsys,
+                                                           command, exit, status):
+    clean_candidate(tools, guarddog)
+    tools.on("osv-scanner", "--lockfile", exit=exit)
+    assert cli.main([command]) == status
+    assert "osv-scanner.toml" not in capsys.readouterr().out
 
 
 # --- upgrade-safe ---------------------------------------------------------------
