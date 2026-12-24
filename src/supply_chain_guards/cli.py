@@ -29,9 +29,10 @@ Three things the recipes did are done differently here, all on purpose:
   process runs no cleanup), and the recipe's first act was to copy the
   candidate lock over it, destroying the one copy of the lock a person had
   chosen.
-* `upgrade-safe` resolves the candidate without building any package, so one
-  that needs a build is refused. The recipe's `uv lock` built it, which ran
-  its code before either scan had read it.
+* `upgrade-safe` resolves the candidate with builds turned off, so a
+  dependency that needs one is refused. The recipe's `uv lock` built it, which
+  ran its code before either scan had read it. uv still builds some local
+  directories, by version: see the README.
 
 GuardDog runs in this process, not through `uv run guarddog-cached`. The
 recipes needed `uv run --frozen --no-sync` so that uv would not install a
@@ -275,7 +276,9 @@ def upgrade_safe(args: argparse.Namespace) -> int:
 def _upgrade_candidate(args: argparse.Namespace) -> int:
     say("→ Resolving candidate upgrade...")
     # --no-build: uv builds a package that has no wheel and no static metadata,
-    # which runs the package's code before either scan has read it.
+    # which runs the package's code before either scan has read it. Some local
+    # directories are built whatever the flags, depending on uv's version: code
+    # that neither scan reads anyway (the README has the table).
     # --binary: it is not in uv's help, and without it `no-binary-package` in
     # [tool.uv] or UV_NO_BINARY_PACKAGE turns that package's build back on,
     # --no-build notwithstanding, with no warning.
@@ -283,7 +286,7 @@ def _upgrade_candidate(args: argparse.Namespace) -> int:
         # Much besides a refused build fails this, and uv's messages are not
         # parsed to tell which, so the note only says what one of them means.
         say("", "✗ uv did not resolve an upgrade. If it says that a package has no usable",
-            "  wheels, or that building from source is disabled, that is on purpose:",
+            "  wheels, or that building is disabled, that is on purpose:",
             "  a build runs the package's code before either scan has read it.")
         return 1
 

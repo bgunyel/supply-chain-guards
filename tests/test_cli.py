@@ -38,8 +38,13 @@ def candidate_lock(*pins: str) -> str:
 #: "no packages found".
 TOOL_FAILURES = (*FAILURES, 75, 128, 130, 143)
 
-#: Said after a resolution fails, and only then.
-NO_BUILD_NOTE = "a build runs the package's code before either scan has read it"
+#: Said after a resolution fails, and only then. Whole: it may not come to say
+#: that a refused build is why this one failed.
+NO_BUILD_NOTE = """\
+✗ uv did not resolve an upgrade. If it says that a package has no usable
+  wheels, or that building is disabled, that is on purpose:
+  a build runs the package's code before either scan has read it.
+"""
 
 OLD_LOCK = "# old\n" + toml_lock("a==1.0.1")
 NEW_LOCK = candidate_lock("a==1.0.1")
@@ -253,27 +258,31 @@ def test_a_candidate_osv_does_not_pass_is_not_adopted(repo, tools, guarddog, cap
     assert guarddog.scans() == []
     out = capsys.readouterr().out
     assert "Candidate fails OSV/GHSA scan" in out and "restored" in out
+    assert NO_BUILD_NOTE not in out
 
 
-def test_a_candidate_guarddog_blocks_is_not_adopted(repo, tools, guarddog):
+def test_a_candidate_guarddog_blocks_is_not_adopted(repo, tools, guarddog, capsys):
     candidate(tools, "bad==1.0.1")
     guarddog.answer("bad", "1.0.1", clean_report("bad", risks=[risk("high")]))
     assert cli.main(["upgrade-safe"]) == 1
     assert lock(repo) == OLD_LOCK
     assert "uv sync --all-groups" not in commands(tools)
+    assert NO_BUILD_NOTE not in capsys.readouterr().out
 
 
-def test_an_incompletely_scanned_candidate_is_not_adopted(repo, tools, guarddog):
+def test_an_incompletely_scanned_candidate_is_not_adopted(repo, tools, guarddog, capsys):
     candidate(tools, "gone==1.0.1")
     assert cli.main(["upgrade-safe"]) == 1
     assert lock(repo) == OLD_LOCK
+    assert NO_BUILD_NOTE not in capsys.readouterr().out
 
 
 def test_an_unfinished_candidate_is_not_adopted(repo, tools, guarddog, capsys):
     candidate(tools, "a==1.0.1")
     assert cli.main(["upgrade-safe", "--time-budget", "0"]) == 75
     assert lock(repo) == OLD_LOCK
-    assert "adopted only once a run gets all the way through" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "adopted only once a run gets all the way through" in out and NO_BUILD_NOTE not in out
 
 
 @pytest.mark.parametrize("exit", TOOL_FAILURES)
@@ -283,17 +292,17 @@ def test_a_failed_resolution_restores_the_lock(repo, tools, guarddog, capfd, exi
     assert cli.main(["upgrade-safe"]) == 1
     assert lock(repo) == OLD_LOCK
     assert tools.calls("osv-scanner") == [] and guarddog.scans() == []
-    # The note sends the reader to uv's message, so it has to come after it, and
-    # it cannot say that a refused build is why this one failed.
+    # The note sends the reader to uv's message, so it has to come after it.
     out = capfd.readouterr().out
-    assert out.index("uv says why") < out.index("If it says that") < out.index(NO_BUILD_NOTE)
+    assert out.index("uv says why") < out.index(NO_BUILD_NOTE)
 
 
-def test_a_failed_export_restores_the_lock(repo, tools, guarddog):
+def test_a_failed_export_restores_the_lock(repo, tools, guarddog, capsys):
     tools.on("uv", "lock --upgrade", write_lock=NEW_LOCK)
     tools.on("uv", "export", exit=2)
     assert cli.main(["upgrade-safe"]) == 1
     assert lock(repo) == OLD_LOCK
+    assert NO_BUILD_NOTE not in capsys.readouterr().out
 
 
 def test_an_interrupt_restores_the_lock(repo, tools, guarddog, monkeypatch, capsys):
@@ -304,16 +313,18 @@ def test_an_interrupt_restores_the_lock(repo, tools, guarddog, monkeypatch, caps
     monkeypatch.setattr(cli, "osv_passes", interrupted)
     assert cli.main(["upgrade-safe"]) == 130
     assert lock(repo) == OLD_LOCK and not (repo / "uv.lock.preupgrade").exists()
-    assert "Interrupted — nothing adopted" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Interrupted — nothing adopted" in out and NO_BUILD_NOTE not in out
 
 
 @pytest.mark.parametrize("status, exit", [(1, 1), (2, 1), (75, 75), (130, 130)])
 def test_however_a_guarddog_sweep_fails_the_lock_is_restored(repo, tools, guarddog, monkeypatch,
-                                                             status, exit):
+                                                             status, exit, capsys):
     candidate(tools, "a==1.0.1")
     monkeypatch.setattr(cli.guarddog_cached, "main", lambda argv: status)
     assert cli.main(["upgrade-safe"]) == exit
     assert lock(repo) == OLD_LOCK
+    assert NO_BUILD_NOTE not in capsys.readouterr().out
 
 
 def test_a_terminated_upgrade_restores_the_lock(repo, tools, guarddog):
@@ -349,7 +360,8 @@ def test_a_failed_sync_keeps_the_adopted_lock_and_fails(repo, tools, guarddog, c
     guarddog.answer("a", "1.0.1", clean_report("a"))
     assert cli.main(["upgrade-safe"]) == 1
     assert lock(repo) == NEW_LOCK
-    assert "uv sync failed" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "uv sync failed" in out and NO_BUILD_NOTE not in out
 
 
 # --- upgrade --------------------------------------------------------------------

@@ -1696,7 +1696,20 @@ MUTANTS += [
      '"--upgrade", "--no-build", "--binary"', '"--upgrade", "--no-build"'),
     ("refused-build-not-explained", "cli.py",
      '        say("", "✗ uv did not resolve an upgrade. If it says that a package has no usable",\n'
-     '            "  wheels, or that building from source is disabled, that is on purpose:",\n'
+     '            "  wheels, or that building is disabled, that is on purpose:",\n'
      '            "  a build runs the package\'s code before either scan has read it.")\n',
      ""),
+    ("note-blames-a-build", "cli.py",
+     "✗ uv did not resolve an upgrade. If it says that a package has no usable",
+     "✗ uv refused to build a package. If it says that a package has no usable"),
+    ("note-loses-its-middle", "cli.py",
+     '            "  wheels, or that building is disabled, that is on purpose:",\n', ""),
+    ("note-calls-the-refusal-a-bug", "cli.py",
+     "that is on purpose:", "that is a uv bug:"),
+    ("note-follows-a-failed-scan", "cli.py",
+     '        say("", "✗ Candidate fails OSV/GHSA scan.",\n',
+     '        say("", "✗ uv did not resolve an upgrade. If it says that a package has no usable",\n'
+     '            "  wheels, or that building is disabled, that is on purpose:",\n'
+     '            "  a build runs the package\'s code before either scan has read it.")\n'
+     '        say("", "✗ Candidate fails OSV/GHSA scan.",\n'),
 ]

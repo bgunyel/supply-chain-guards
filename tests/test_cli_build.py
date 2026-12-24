@@ -1,4 +1,4 @@
-"""`upgrade-safe` builds no package: a build runs code neither scan has read.
+"""`upgrade-safe` builds no dependency it downloads: a build runs its code.
 
 The one place the tests use the real `uv`, because what is at stake is what uv
 does with these flags. It is run offline, on a cache and settings of the test's
@@ -119,8 +119,10 @@ def test_a_source_only_package_stops_the_upgrade_before_its_code_runs(built, too
     assert Path("uv.lock").read_text() == LOCK_BEFORE
     assert not Path("uv.lock.preupgrade").exists()
     assert tools.calls("osv-scanner") == [] and not guarddog.log_path.exists()
-    # uv's own message is what names the package.
-    assert "marks-when-built" in capfd.readouterr().err
+    # uv's own message names the package, and says what the note tells a reader
+    # to look for. Without that, any failure naming the package would do.
+    message = " ".join(capfd.readouterr().err.split())
+    assert "marks-when-built" in message and "no usable wheels" in message
 
 
 def test_without_binary_the_same_resolution_runs_the_packages_code(built):
