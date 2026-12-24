@@ -65,6 +65,15 @@ lock stays. A run that is killed outright, or whose terminal closes, restores
 nothing: `uv.lock` may then hold the unscanned candidate, with the lock from
 before it in `uv.lock.preupgrade`.
 
+A repository's Makefile can keep its targets as thin wrappers:
+
+```make
+audit:        ; supply-chain-guards audit
+scan:         ; supply-chain-guards scan
+verify:       ; supply-chain-guards verify
+upgrade-safe: ; supply-chain-guards upgrade-safe
+```
+
 ### What `upgrade-safe` will not build
 
 To read the metadata of a package that has no wheel and no static metadata, uv
@@ -74,28 +83,22 @@ builds a package to resolve the upgrade: it runs
 therefore refused, before either scan and with `uv.lock` restored:
 
 - a release from an index that has no wheel, only a source archive;
-- a git dependency that does not state its metadata statically (one with a
-  static `[project]` table still locks);
+- a git or directory dependency, or a source archive given by URL or path,
+  whose metadata uv cannot get without building it. A git dependency with a
+  static `[project]` table still locks, and so does one whose metadata you
+  state in `[[tool.uv.dependency-metadata]]`, since nothing is built;
 - your own project, or a workspace member, whose version or dependencies are
   `dynamic`.
 
-uv's message names the package. There is no exception for a package you trust.
+uv's message names the package. No setting lets `upgrade-safe` build a package
+you trust.
 
 **When a newer release is source-only and an older one has a wheel, uv takes
 the older one without saying so.** An upgrade can pass and leave a package
 behind.
 
 This covers the resolution only. After both scans pass, `uv sync` still builds
-the source packages in the lock, and `upgrade` builds them with no scan at all.
-
-A repository's Makefile can keep its targets as thin wrappers:
-
-```make
-audit:        ; supply-chain-guards audit
-scan:         ; supply-chain-guards scan
-verify:       ; supply-chain-guards verify
-upgrade-safe: ; supply-chain-guards upgrade-safe
-```
+the source packages it installs, and `upgrade` does with no scan at all.
 
 ## How the GuardDog verdict is decided
 
