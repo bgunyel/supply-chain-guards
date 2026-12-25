@@ -41,7 +41,7 @@ In the root of a repository with a `uv.lock`:
 | `supply-chain-guards audit` | OSV/GHSA advisories against the committed `uv.lock` |
 | `supply-chain-guards scan` | GuardDog on every package in `uv.lock`, through the cache |
 | `supply-chain-guards verify` | `audit`, then `scan` |
-| `supply-chain-guards upgrade-safe` | Resolve an upgrade, run both scans on the candidate, adopt it only if both pass |
+| `supply-chain-guards upgrade-safe` | Resolve an upgrade with builds turned off, run both scans on the candidate, adopt it only if both pass |
 | `supply-chain-guards upgrade` | Upgrade to releases older than 7 days, with no scan |
 
 `scan`, `verify` and `upgrade-safe` take `--time-budget SECONDS`, which stops
@@ -73,6 +73,51 @@ scan:         ; supply-chain-guards scan
 verify:       ; supply-chain-guards verify
 upgrade-safe: ; supply-chain-guards upgrade-safe
 ```
+
+### What `upgrade-safe` will not build
+
+To read the metadata of a package that has no wheel and no static metadata, uv
+builds it, and a build runs the package's own code. So `upgrade-safe` resolves
+with `uv lock --upgrade --no-build --binary`, which builds no dependency from an
+index, a git repository or a source archive. One that would need it is refused,
+before either scan and with `uv.lock` restored:
+
+- a release from an index that has no wheel, only a source archive, even where
+  its metadata is static or stated in `[[tool.uv.dependency-metadata]]`;
+- a git dependency, or a source archive given by URL or path, whose metadata
+  uv cannot get without building it. A git dependency with a
+  static `[project]` table still locks, and so does one whose metadata you
+  state in `[[tool.uv.dependency-metadata]]`, since nothing is built.
+
+uv's message names the package. No setting lets `upgrade-safe` build a
+dependency from an index or git.
+
+**Local directories depend on uv's version.** A path dependency that is not
+editable is refused like those above. For the rest, where the version or
+dependencies are `dynamic` and, for your project and its workspace members,
+there is a `[build-system]`:
+
+| uv | your project and workspace members | editable path dependency |
+|---|---|---|
+| before 0.11.14 | built | built |
+| 0.11.14 to 0.12.19 | refused | refused |
+| 0.12.20 and later (measured to 0.12.24) | built | refused |
+
+Neither scan reads any of this code, on any version: your project and its
+members are left out, and a path dependency that is not a member is INCOMPLETE.
+Such a build also installs its build requirements and runs them, and they are
+not in `uv.lock`, so neither scan reads those either. `upgrade-safe` does not
+check uv's version.
+
+**When a newer release is source-only and an older one has a wheel, uv takes
+the older one and does not say that it passed over the newer.** An upgrade can
+pass and leave a package where it was, or move it back to an older release.
+
+Unset `UV_NO_BINARY`: a current uv will not take it beside `--binary`, whatever
+its value, so every `upgrade-safe` fails.
+
+This covers the resolution only. After both scans pass, `uv sync` still builds
+the source packages it installs, and `upgrade` does with no scan at all.
 
 ## How the GuardDog verdict is decided
 
@@ -384,9 +429,11 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-1196 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+1198 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
-network and no access to the real cache. A mutation check plants 575
+network and no access to the real cache. The two that depend on what uv does
+when told to build nothing run the real `uv`, offline and with a cache and
+settings of their own. A mutation check plants 582
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch and
 every pull request into one or into main, and the gate itself runs on this
@@ -395,7 +442,9 @@ repository's own lock.
 ## Requirements
 
 Linux (macOS has not been tested), Python 3.13 or later, uv 0.5.4 or later, git,
-GuardDog and osv-scanner. A lock with conflicting extras or dependency groups
+GuardDog and osv-scanner. `upgrade-safe` needs uv 0.5.8 or later: an earlier
+one, told to build nothing, can refuse your own project, and the upgrade fails.
+A lock with conflicting extras or dependency groups
 needs uv 0.8.7 or later; an earlier one fails to export it, and the gate fails.
 With conflicting dependency groups, `upgrade-safe` and `upgrade` still fail at
 `uv sync --all-groups`, which uv refuses

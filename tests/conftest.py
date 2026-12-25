@@ -2,12 +2,13 @@
 
 Nothing here touches the network or the real machine-wide cache. Every test
 gets its own XDG_CACHE_HOME and reads no git configuration of the machine's,
-a test that runs a `guarddog`, `osv-scanner`, `uv` or `ssh` it did not fake
-fails, whether or not the machine has one, and the first three are replaced on
-PATH by small scripts
-that do what a test's plan tells them to and log every call, so a test can
-assert what was run as well as what came out. `git` is the real one: a git
-server is a directory of bare repositories behind a fake `ssh`.
+a test that runs a `guarddog`, `osv-scanner`, `uv` or `ssh` it did not fake or
+ask for fails, whether or not the machine has one, and the first three are
+replaced on PATH by small scripts that do what a test's plan tells them to and
+log every call, so a test can assert what was run as well as what came out.
+`git` is the real one: a git server is a directory of bare repositories behind
+a fake `ssh`. In test_cli_build.py `uv` is the real one too, put ahead of the
+fake by the test that asks for it.
 """
 from __future__ import annotations
 
