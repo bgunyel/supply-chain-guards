@@ -62,7 +62,8 @@ The shared cache
 A scan result is a fact about code — package X at version Y, or a git commit,
 judged by GuardDog Z — not a fact about any one project, so results are cached in
 `$XDG_CACHE_HOME/guarddog-cached/cache.json` and every project on the
-machine reuses every other project's scans. This module lives in
+machine reuses every other project's scans. Only an absolute
+`$XDG_CACHE_HOME` is used; otherwise it is `~/.cache`. This module lives in
 supply-chain-guards, installed once per machine with `uv tool install`, so a
 project gets the wrapper without copying a script into its own `scripts/`
 and without depending on a library whose upgrades the wrapper vets.
@@ -278,9 +279,15 @@ VERSION_TIMEOUT_SECONDS = 60.0
 # --- locations -----------------------------------------------------------
 
 def cache_path() -> Path:
-    """Location of the shared cache, honouring XDG_CACHE_HOME."""
-    xdg = os.environ.get("XDG_CACHE_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".cache"
+    """Location of the shared cache: in XDG_CACHE_HOME only if that is absolute.
+
+    A relative value, an unexpanded `~` included, would be resolved against the
+    working directory, which is the repository being scanned. That repository
+    could then supply its own waivers, scan results and reports. The XDG
+    specification says to ignore such a value.
+    """
+    xdg = os.environ.get("XDG_CACHE_HOME", "")
+    base = Path(xdg) if os.path.isabs(xdg) else Path.home() / ".cache"
     return base / "guarddog-cached" / "cache.json"
 
 

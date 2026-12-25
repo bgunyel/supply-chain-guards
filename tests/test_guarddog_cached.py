@@ -179,6 +179,29 @@ def test_without_xdg_cache_home_they_are_in_the_home_directory(tmp_path, monkeyp
     assert gc.accepted_path() == tmp_path / "home/.cache/guarddog-cached/accepted.json"
 
 
+#: Values of XDG_CACHE_HOME that would each name a directory in the working one.
+#: Neither `~` nor `$HOME` is expanded: the two `elsewhere` values show it, since
+#: `~/.cache` expanded would be the default location anyway.
+RELATIVE = [".cache", "./.cache", "cache", "~/.cache", "~/elsewhere", "$HOME/elsewhere"]
+
+
+@pytest.mark.parametrize("value", RELATIVE)
+def test_a_relative_xdg_cache_home_is_ignored(tmp_path, monkeypatch, value):
+    monkeypatch.setenv("XDG_CACHE_HOME", value)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    kept = tmp_path / "home/.cache/guarddog-cached"
+    assert gc.cache_path() == kept / "cache.json"
+    assert gc.accepted_path() == kept / "accepted.json"
+    assert gc.reports_dir() == kept / "reports"
+    assert gr.reviewed_path() == kept / "reviewed.json"
+
+
+def test_an_empty_xdg_cache_home_is_ignored(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", "")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    assert gc.accepted_path() == tmp_path / "home/.cache/guarddog-cached/accepted.json"
+
+
 def test_an_ordinary_key_is_its_own_report_filename(isolated_cache):
     assert gc.report_path("requests", "2.32.3", "2.9.0") == (
         isolated_cache / "reports" / "requests==2.32.3@2.9.0.json")
@@ -901,6 +924,41 @@ def test_a_withdrawn_waiver_blocks_again_without_rescanning(
     (isolated_cache / "accepted.json").unlink()
     assert run(path) == 1
     assert guarddog.scans() == ["bad==1.0"]
+
+
+#: What a repository could commit to pass a package with a high-severity risk.
+PLANTED = {
+    "accepted.json": {"schema": 1, "accepted": {
+        "bad==1.0": {"rules": ["threat-network-exfiltration"]}}},
+    "cache.json": {"schema": gc.CACHE_SCHEMA, "entries": {
+        "bad==1.0@2.9.0": {"errors": {}, "risks": []}}},
+}
+
+
+@pytest.mark.parametrize("planted", PLANTED)
+@pytest.mark.parametrize("value", RELATIVE)
+def test_a_relative_xdg_cache_home_reads_nothing_from_the_repository(
+        guarddog, requirements, tmp_path, monkeypatch, capsys, value, planted):
+    """The `requirements` fixture makes `tmp_path` the working directory: the repository."""
+    monkeypatch.setenv("XDG_CACHE_HOME", value)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    theirs = tmp_path / value / "guarddog-cached" / planted
+    theirs.parent.mkdir(parents=True)
+    theirs.write_text(json.dumps(PLANTED[planted]))
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    assert run(requirements("bad==1.0")) == 1
+    assert guarddog.scans() == ["bad==1.0"]
+    assert "BLOCKED    bad==1.0" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("planted", PLANTED)
+def test_what_is_planted_would_pass_the_package_where_it_is_read(
+        guarddog, requirements, isolated_cache, planted):
+    """Without this a planted file could go stale, and the test above pass anyway."""
+    isolated_cache.mkdir(parents=True)
+    (isolated_cache / planted).write_text(json.dumps(PLANTED[planted]))
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    assert run(requirements("bad==1.0")) == 0
 
 
 def test_an_incomplete_scan_fails_and_is_not_cached(guarddog, requirements):
