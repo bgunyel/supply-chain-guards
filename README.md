@@ -524,7 +524,7 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-1614 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+1622 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
 network and no access to the real cache. The two that depend on what uv does
 when told to build nothing run the real `uv`, offline and with a cache and

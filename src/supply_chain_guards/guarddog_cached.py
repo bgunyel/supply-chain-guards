@@ -281,10 +281,10 @@ VERSION_TIMEOUT_SECONDS = 60.0
 def cache_path() -> Path:
     """Location of the shared cache: in XDG_CACHE_HOME only if that is absolute.
 
-    A relative value, an unexpanded `~` included, would name a directory in the
-    working one, which is the repository being scanned, and that repository
-    would supply its own waivers, scan results and reports. The XDG
-    specification says to ignore it.
+    A relative value, an unexpanded `~` included, would be resolved against the
+    working directory, which is the repository being scanned. That repository
+    could then supply its own waivers, scan results and reports. The XDG
+    specification says to ignore such a value.
     """
     xdg = os.environ.get("XDG_CACHE_HOME", "")
     base = Path(xdg) if os.path.isabs(xdg) else Path.home() / ".cache"

@@ -180,9 +180,9 @@ def test_without_xdg_cache_home_they_are_in_the_home_directory(tmp_path, monkeyp
 
 
 #: Values of XDG_CACHE_HOME that would each name a directory in the working one.
-#: `~` is not expanded: `~/elsewhere` shows it, since `~/.cache` expanded would
-#: be the default location anyway.
-RELATIVE = [".cache", "./.cache", "~/.cache", "~/elsewhere"]
+#: Neither `~` nor `$HOME` is expanded: the two `elsewhere` values show it, since
+#: `~/.cache` expanded would be the default location anyway.
+RELATIVE = [".cache", "./.cache", "cache", "~/.cache", "~/elsewhere", "$HOME/elsewhere"]
 
 
 @pytest.mark.parametrize("value", RELATIVE)
@@ -937,7 +937,7 @@ PLANTED = {
 
 @pytest.mark.parametrize("planted", PLANTED)
 @pytest.mark.parametrize("value", RELATIVE)
-def test_a_repository_cannot_supply_what_the_sweep_reads(
+def test_a_relative_xdg_cache_home_reads_nothing_from_the_repository(
         guarddog, requirements, tmp_path, monkeypatch, capsys, value, planted):
     """The `requirements` fixture makes `tmp_path` the working directory: the repository."""
     monkeypatch.setenv("XDG_CACHE_HOME", value)
@@ -949,6 +949,16 @@ def test_a_repository_cannot_supply_what_the_sweep_reads(
     assert run(requirements("bad==1.0")) == 1
     assert guarddog.scans() == ["bad==1.0"]
     assert "BLOCKED    bad==1.0" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("planted", PLANTED)
+def test_what_is_planted_would_pass_the_package_where_it_is_read(
+        guarddog, requirements, isolated_cache, planted):
+    """Without this a planted file could go stale, and the test above pass anyway."""
+    isolated_cache.mkdir(parents=True)
+    (isolated_cache / planted).write_text(json.dumps(PLANTED[planted]))
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    assert run(requirements("bad==1.0")) == 0
 
 
 def test_an_incomplete_scan_fails_and_is_not_cached(guarddog, requirements):
