@@ -115,6 +115,8 @@ for prefix, action in plan.items():
             open(out, "w").write(action["write_output"])
         if "stdout" in action:
             sys.stdout.write(action["stdout"])
+        if "stderr" in action:
+            sys.stderr.write(action["stderr"])
         time.sleep(action.get("sleep", 0))
         leave(action.get("exit", 0))
 sys.exit(0)

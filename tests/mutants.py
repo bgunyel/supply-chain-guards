@@ -2087,3 +2087,85 @@ MUTANTS += [
      "    cutoff = (datetime.now(timezone.utc)",
      "    accepted_advisories()\n    cutoff = (datetime.now(timezone.utc)"),
 ]
+
+MUTANTS += [
+    # --- accepted advisories: text of the report or the base file, printed raw ---
+    ("unreadable-report-message-printed-raw", "cli.py",
+     '            say(advisories.shown("✗ osv-scanner found something, and its report cannot be "\n'
+     '                                 f"read ({exc}), so nothing is accepted."))\n',
+     '            say("✗ osv-scanner found something, and its report cannot be "\n'
+     '                f"read ({exc}), so nothing is accepted.")\n'),
+    ("base-message-printed-raw", "cli.py",
+     '        say(advisories.shown(f"⚠ {advisories.FILE} at {ref} is malformed, so the entries "\n'
+     '                             f"cannot be compared with it: {exc}"))\n',
+     '        say(f"⚠ {advisories.FILE} at {ref} is malformed, so the entries "\n'
+     '            f"cannot be compared with it: {exc}")\n'),
+
+    # --- accepted advisories: whose fixed version, and a report that says less ---
+    ("fix-of-another-ecosystem-shown", "advisories.py",
+     'if (package.get("ecosystem") != "PyPI"\n                    or ', "if ("),
+    ("fix-name-not-canonical", "advisories.py",
+     'or canonicalize_name(_text(package.get("name"))) != name):',
+     'or _text(package.get("name")) != name):'),
+    ("affected-without-a-package-unreadable", "advisories.py",
+     'package = affected.get("package") or {}', 'package = affected["package"]'),
+    ("record-without-affected-unreadable", "advisories.py",
+     'record.get("affected") or []', 'record["affected"]'),
+    ("affected-without-ranges-unreadable", "advisories.py",
+     'affected.get("ranges") or []', 'affected["ranges"]'),
+    ("range-without-events-unreadable", "advisories.py",
+     'span.get("events") or []', 'span["events"]'),
+    ("group-without-severity-unreadable", "advisories.py",
+     'str(group.get("max_severity") or "")', 'str(group["max_severity"])'),
+
+    # --- accepted advisories: what a line says ---
+    ("unused-without-its-end-date", "advisories.py",
+     'f"⚠ Unused until {entry.expires}, it', 'f"⚠ Unused, it'),
+    ("unused-without-its-reason", "advisories.py",
+     'Remove it from {FILE}. Reason: {entry.reason}")', 'Remove it from {FILE}.")'),
+    ("unused-without-its-advice", "advisories.py",
+     " Remove it from {FILE}. Reason:", " Reason:"),
+    ("expired-without-its-end-date", "advisories.py",
+     "its last day was {entry.expires}: ", "it is over: "),
+    ("expired-without-its-reason", "advisories.py",
+     'f"Reason: {entry.reason}")\n\n\ndef _unused', 'f"")\n\n\ndef _unused'),
+    ("expired-without-its-advice", "advisories.py",
+     "Renew it in a new pull request, or remove it. ", ""),
+    ("fix-without-its-advice", "advisories.py",
+     ", so remove this entry once you can take a fixed version.", "."),
+    ("accepted-ids-named-twice", "advisories.py",
+     "ids = tuple(dict.fromkeys(i for finding in used for i in finding.ids))",
+     "ids = tuple(i for finding in used for i in finding.ids)"),
+    ("accepted-fix-named-twice", "advisories.py",
+     "fixed = list(dict.fromkeys(version for finding in used for version in finding.fixed))",
+     "fixed = [version for finding in used for version in finding.fixed]"),
+    ("finding-listed-twice", "advisories.py",
+     "refused = [finding for finding in dict.fromkeys(findings)",
+     "refused = [finding for finding in findings"),
+    ("all-accepted-not-said", "advisories.py",
+     '        lines.append(f"✓ Every advisory osv-scanner found is accepted in {FILE}.")\n',
+     "        pass\n"),
+    ("all-accepted-said-of-a-failed-run", "advisories.py",
+     '        lines.append("")\n    elif findings:', '        lines.append("")\n    if findings:'),
+    ("none-found-said-of-findings", "cli.py",
+     "    else:\n        try:\n            findings = advisories.read_report(report)",
+     '    else:\n        say("✓ osv-scanner found no advisory.")\n'
+     "        try:\n            findings = advisories.read_report(report)"),
+    ("advice-without-the-file", "advisories.py",
+     "puts its entry in {FILE}, in place", "puts its entry, in place"),
+    ("advice-without-the-expired-one", "advisories.py",
+     '"expired one for it, writes', '"one, writes'),
+    ("advice-without-the-review", "advisories.py",
+     ', writes the reason, and has the change reviewed:"', ':"'),
+
+    # --- accepted advisories: what a failed step says, and the base file ---
+    ("osv-stderr-hidden", "cli.py",
+     '"--format=json"), stdout=subprocess.PIPE)', '"--format=json"), capture_output=True)'),
+    ("base-git-cannot-list-is-no-file", "cli.py",
+     "if listed.returncode == 0 and not listed.stdout:", "if not listed.stdout:"),
+    ("base-git-cannot-read-is-empty", "cli.py",
+     '            raise advisories.Malformed("it cannot be read")\n', "            pass\n"),
+    ("base-judged-on-another-date", "cli.py",
+     "return advisories.parse(held.stdout, today())",
+     "return advisories.parse(held.stdout, date.max)"),
+]

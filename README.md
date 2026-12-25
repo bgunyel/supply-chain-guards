@@ -132,9 +132,9 @@ date breaks a rule above; or when two entries have the same `id`, `package` and
 
 **What a run says.** With the file there, the gate asks osv-scanner for a report
 and prints its own list in place of osv-scanner's table. When the scan finishes,
-every entry is named, with its reason and end date, and so is every advisory nothing covers, with an
-entry ready to paste. Its `reason` is empty, so it is malformed until a person
-writes one. **For the first advisory, commit a file that holds only
+every entry is named, with its reason and end date, and so is every advisory
+nothing covers, with an entry ready to paste. Its `reason` is empty, so it is
+malformed until a person writes one. **For the first advisory, commit a file that holds only
 `schema = 1`** to get that list. With no file, osv-scanner prints as before.
 
 An entry never passes a scan that did not finish: osv-scanner ending in anything

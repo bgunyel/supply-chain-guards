@@ -131,6 +131,34 @@ def test_a_matching_entry_lets_the_command_pass_and_is_named(repo, tools, guardd
         assert part in line
 
 
+def test_what_a_run_says_of_each_entry(repo, tools, capsys):
+    """Whole lines: the README says what a person reads in each of them."""
+    finds(tools, pillow(advisory(PILLOW, aliases=(PILLOW_CVE,), fixed=("13.1.0",))))
+    past, last = TODAY - DAY, TODAY + 30 * DAY
+    accept(repo, entry(), entry(id=OTHER),
+           entry(id=THIRD, accepted=TODAY - 9 * DAY, expires=past))
+    assert cli.main(["audit"]) == 0
+    assert output(capsys) == [
+        f"⚠ Accepted until {last}: {PILLOW} (also {PILLOW_CVE}) in pillow 13.0.0. Fixed in "
+        f"13.1.0, so remove this entry once you can take a fixed version. Reason: {REASON}",
+        f"⚠ Unused until {last}, it matches nothing osv-scanner found: {OTHER} in pillow "
+        f"13.0.0. Remove it from supply-chain/accepted-advisories.toml. Reason: {REASON}",
+        f"⚠ Expired, its last day was {past}: {THIRD} in pillow 13.0.0 accepts nothing. "
+        f"Renew it in a new pull request, or remove it. Reason: {REASON}",
+        "✓ Every advisory osv-scanner found is accepted in supply-chain/accepted-advisories.toml.",
+    ]
+
+
+def test_an_entry_for_two_advisories_names_each_id_and_fix_once(repo, tools, capsys):
+    shared = ("CVE-2026-1", "CVE-2026-2")
+    finds(tools, pillow(advisory(PILLOW, aliases=shared, fixed=("13.1.0",)),
+                        advisory(OTHER, aliases=shared, fixed=("13.1.0",))))
+    accept(repo, entry(id=shared[0]))
+    assert cli.main(["audit"]) == 0
+    line = line_about(output(capsys), "⚠ Accepted")
+    assert [line.count(part) for part in (PILLOW, OTHER, shared[1], "13.1.0")] == [1, 1, 1, 1]
+
+
 # --- what an entry covers ---------------------------------------------------------
 
 @pytest.mark.parametrize("other", [
@@ -258,13 +286,39 @@ def test_findings_whose_report_cannot_be_read_are_not_accepted(repo, tools, guar
     assert not any("Accepted" in line for line in out)
 
 
+def without(found: dict, part: str) -> dict:
+    """The pillow package with one thing fewer said of it."""
+    record = found["vulnerabilities"][0]
+    listed = record["affected"][0]
+    holder, key = {"max_severity": (found["groups"][0], "max_severity"),
+                   "affected": (record, "affected"), "package": (listed, "package"),
+                   "ranges": (listed, "ranges"), "events": (listed["ranges"][0], "events")}[part]
+    del holder[key]
+    return found
+
+
+@pytest.mark.parametrize("part", ["max_severity", "affected", "package", "ranges", "events"])
+def test_a_report_that_says_less_of_an_advisory_is_still_read(repo, tools, part):
+    finds(tools, without(pillow(advisory(PILLOW)), part))
+    accept(repo, entry())
+    assert cli.main(["audit"]) == 0
+
+
+def test_what_osv_says_of_a_failed_scan_is_not_hidden(repo, tools, capfd):
+    tools.on("osv-scanner", "--lockfile", stderr="could not read the lock\n", exit=127)
+    accept(repo, entry())
+    assert cli.main(["audit"]) == 1
+    assert "could not read the lock" in capfd.readouterr().err
+
+
 @pytest.mark.parametrize("command", OSV_COMMANDS)
 def test_no_finding_passes_with_the_file_there(repo, tools, guarddog, capsys, command):
     clean_candidate(tools, guarddog)
     finds(tools, exit=0)
     accept(repo, entry())
     assert cli.main([command]) == 0
-    assert "✓ osv-scanner found no advisory." in output(capsys)
+    said = [line for line in output(capsys) if line.startswith("✓ ") and "advisory" in line]
+    assert said == ["✓ osv-scanner found no advisory."]
 
 
 def test_verify_still_runs_guarddog_after_an_advisory_was_accepted(repo, tools, guarddog):
@@ -536,6 +590,26 @@ def test_a_git_commit_is_not_a_fixed_version(repo, tools, capsys):
     assert not any("c0ffee" in line for line in output(capsys))
 
 
+def test_a_package_of_the_same_name_elsewhere_does_not_give_the_fix(repo, tools, capsys):
+    found = pillow(advisory(PILLOW))
+    elsewhere = affected("pillow", "9.9.9")
+    elsewhere["package"]["ecosystem"] = "npm"
+    found["vulnerabilities"][0]["affected"].append(elsewhere)
+    finds(tools, found)
+    accept(repo, entry())
+    assert cli.main(["audit"]) == 0
+    assert not any("9.9.9" in line for line in output(capsys))
+
+
+def test_a_fix_listed_under_another_spelling_of_the_name_is_given(repo, tools, capsys):
+    found = package("foo-bar", "1.0", advisory(PILLOW))
+    found["vulnerabilities"][0]["affected"] = [affected("Foo_Bar", "1.1")]
+    finds(tools, found)
+    accept(repo, entry(package="foo-bar", version="1.0"))
+    assert cli.main(["audit"]) == 0
+    assert "Fixed in 1.1," in line_about(output(capsys), "⚠ Accepted")
+
+
 # --- what nothing covers ----------------------------------------------------------
 
 def pasted_entries(lines: list[str]) -> list[str]:
@@ -568,6 +642,20 @@ def test_what_nothing_covers_is_listed(repo, tools, capsys):
         "severity 8.8, fixed in 3.1.6",
         "✗ Not accepted: PYSEC-2020-96 in pyyaml 5.1, severity unknown, no fixed version",
     ]
+    advice = out.index("To accept one, a person puts its entry in "
+                       "supply-chain/accepted-advisories.toml, in place of an")
+    assert out[advice + 1] == "expired one for it, writes the reason, and has the change reviewed:"
+    assert not any(line.startswith("✓") for line in out)
+
+
+def test_a_finding_reported_twice_is_listed_once(repo, tools, capsys):
+    finds(tools, pillow(), pillow())
+    accept(repo)
+    assert cli.main(["audit"]) == 1
+    out = output(capsys)
+    assert len([line for line in out if line.startswith("✗ Not accepted")]) == 1
+    # Twice the same entry would be a malformed file once pasted.
+    assert len(pasted_entries(out)) == 1
 
 
 def test_what_is_covered_is_not_listed_beside_what_is_not(repo, tools, capsys):
@@ -684,6 +772,17 @@ def test_text_from_the_report_cannot_give_the_log_a_command(repo, tools, capsys,
     assert_no_command(output(capsys))
 
 
+def test_text_from_an_unreadable_report_cannot_give_the_log_a_command(repo, tools, capsys):
+    found = package("x\n::error::y##[z]", "1")
+    found["groups"] = [{"ids": [], "aliases": []}]
+    finds(tools, found)
+    accept(repo)
+    assert cli.main(["audit"]) == 1
+    out = output(capsys)
+    assert "error::y" in line_about(out, "✗ osv-scanner found something")
+    assert_no_command(out)
+
+
 # --- upgrade-safe's advice ----------------------------------------------------------
 
 @pytest.mark.parametrize("file", [False, True], ids=["no-file", "a-file"])
@@ -793,8 +892,10 @@ def test_with_no_file_on_the_base_every_entry_is_added(repo, tools, capsys):
 
 
 @pytest.mark.parametrize("content", [b"not TOML [", b"schema = 2\n", b"# \xff\n",
-                                     as_toml(entry(reason=""))],
-                         ids=["not-toml", "schema-2", "not-utf8", "an-entry"])
+                                     as_toml(entry(reason="")),
+                                     # Malformed today, as it would be for a run on the base.
+                                     as_toml(entry(accepted=TODAY + DAY))],
+                         ids=["not-toml", "schema-2", "not-utf8", "an-entry", "a-future-date"])
 def test_a_malformed_base_file_cannot_be_compared_with(repo, tools, capsys, content):
     commit_base(repo, content)
     finds(tools, pillow())
@@ -802,6 +903,32 @@ def test_a_malformed_base_file_cannot_be_compared_with(repo, tools, capsys, cont
     assert cli.main(["audit", "--changed-since", "base"]) == 0
     out = output(capsys)
     assert "cannot be compared" in line_about(out, "⚠ supply-chain/accepted-advisories.toml at")
+    assert "since" not in line_about(out, "⚠ Accepted")
+
+
+def test_text_from_the_base_file_cannot_give_the_log_a_command(repo, tools, capsys):
+    commit_base(repo, b'schema = 1\n"##[z]" = 1\n')
+    finds(tools, pillow())
+    accept(repo, entry())
+    assert cli.main(["audit", "--changed-since", "base"]) == 0
+    out = output(capsys)
+    assert "z]" in line_about(out, "⚠ supply-chain/accepted-advisories.toml at")
+    assert_no_command(out)
+
+
+@pytest.mark.parametrize("lost", ["base:supply-chain", "base:supply-chain/accepted-advisories.toml"],
+                         ids=["its-folder", "the-file"])
+def test_a_base_file_git_cannot_read_is_not_taken_for_none(repo, tools, capsys, lost):
+    commit_base(repo, as_toml(entry()))
+    held = subprocess.run(["git", "rev-parse", lost], cwd=repo, check=True,
+                          capture_output=True, text=True).stdout.strip()
+    (repo / ".git" / "objects" / held[:2] / held[2:]).unlink()
+    finds(tools, pillow())
+    accept(repo, entry())
+    assert cli.main(["audit", "--changed-since", "base"]) == 0
+    out = output(capsys)
+    assert line_about(out, "⚠ supply-chain/accepted-advisories.toml at").endswith(
+        "cannot be compared with it: it cannot be read")
     assert "since" not in line_about(out, "⚠ Accepted")
 
 
