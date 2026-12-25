@@ -3,7 +3,7 @@
 #
 #   jobs:
 #     supply-chain:
-#       uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.1.3
+#       uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.2.0
 #
 # It runs, in the caller's repository root:
 #
