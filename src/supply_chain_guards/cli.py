@@ -179,11 +179,11 @@ def osv_passes(base_ref: str | None = None) -> bool:
         ending = f"was ended by signal {-code}" if code < 0 else f"exited {code}"
         say(f"✗ osv-scanner {ending}: the scan did not finish cleanly.")
     if entries is not None and code in (0, 1):
-        return all_accepted(entries, done.stdout if code else None, base_ref)
+        return entries_pass(entries, done.stdout if code else None, base_ref)
     return code == 0
 
 
-def all_accepted(entries: list[advisories.Entry], report: bytes | None,
+def entries_pass(entries: list[advisories.Entry], report: bytes | None,
                  base_ref: str | None) -> bool:
     """Whether an entry covers every finding; each entry and finding is named.
 

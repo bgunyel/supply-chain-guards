@@ -105,14 +105,18 @@ The tool never writes to the file.
 - The package name is compared canonically (`Foo_Bar` is `foo-bar`), and the
   version exactly as `uv.lock` has it.
 - Another version, another advisory of the package, or the same advisory for
-  another package is refused, as is an advisory already in the current lock.
+  another package is refused.
 - An advisory that has a fixed version can be accepted too, because a fix cannot
   always be taken. The run names the version, so that the entry gets removed.
 
 **Dates.** `accepted` and `expires` are TOML dates, and today is the date in UTC.
-`expires` is the last day the entry works: not before `accepted`, and at most 90
-days after it. To renew an entry, open a new pull request with a new `accepted`
-date and a reason that still holds.
+`accepted` is not in the future. `expires` is the last day the entry works: not
+before `accepted`, and at most 90 days after it. To renew an entry, open a new
+pull request with a new `accepted` date and a reason that still holds.
+
+`upgrade-safe` compares the entries with the candidate lock. An advisory that the
+current lock has too is refused there like any other, unless an entry covers
+it.
 
 | Entry or file | What the run does |
 |---|---|
@@ -127,8 +131,8 @@ date breaks a rule above; or when two entries have the same `id`, `package` and
 `version`. One malformed entry fails the whole file.
 
 **What a run says.** With the file there, the gate asks osv-scanner for a report
-and prints its own list in place of osv-scanner's table. Every entry is named,
-with its reason and end date, and so is every advisory nothing covers, with an
+and prints its own list in place of osv-scanner's table. When the scan finishes,
+every entry is named, with its reason and end date, and so is every advisory nothing covers, with an
 entry ready to paste. Its `reason` is empty, so it is malformed until a person
 writes one. **For the first advisory, commit a file that holds only
 `schema = 1`** to get that list. With no file, osv-scanner prints as before.
@@ -520,15 +524,15 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-1279 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+1585 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
 network and no access to the real cache. The two that depend on what uv does
 when told to build nothing run the real `uv`, offline and with a cache and
-settings of their own. A mutation check plants 593
-known defects in the code, one at a time, and requires the tests to catch
-each one: to run, and to fail. Both run on every push to a `dev-NN` branch and
-every pull request into one or into main, and the gate itself runs on this
-repository's own lock.
+settings of their own. A mutation check plants 709
+known defects in the code and the workflow, one at a time, and requires the
+tests to catch each one: to run, and to fail. Both run on every push to a
+`dev-NN` branch and every pull request into one or into main, and the gate
+itself runs on this repository's own lock.
 
 ## Requirements
 

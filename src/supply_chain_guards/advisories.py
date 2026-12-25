@@ -290,7 +290,7 @@ def _also(ids: tuple[str, ...], named: str) -> str:
 def _accepted_line(entry: Entry, used: list[Finding], mark: str | None) -> str:
     ids = tuple(dict.fromkeys(i for finding in used for i in finding.ids))
     fixed = list(dict.fromkeys(version for finding in used for version in finding.fixed))
-    fix = (f" Fixed in {', '.join(fixed)}, so remove this entry once you can take that."
+    fix = (f" Fixed in {', '.join(fixed)}, so remove this entry once you can take a fixed version."
            if fixed else "")
     since = f", {mark}" if mark else ""
     return (f"⚠ Accepted until {entry.expires}{since}: {entry.id}{_also(ids, entry.id)} in "
@@ -311,7 +311,8 @@ def _unused_line(entry: Entry) -> str:
 def _refused_line(finding: Finding) -> str:
     fix = f"fixed in {', '.join(finding.fixed)}" if finding.fixed else "no fixed version"
     return (f"✗ Not accepted: {finding.ids[0]}{_also(finding.ids, finding.ids[0])} in "
-            f"{finding.package} {finding.version}, severity {finding.severity or 'unknown'}, {fix}")
+            f"{finding.package} {finding.version}, severity "
+            f"{finding.severity or 'unknown'}, {fix}")
 
 
 def _offered(finding: Finding, today: date) -> list[str]:

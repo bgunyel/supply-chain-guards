@@ -235,7 +235,9 @@ UNREADABLE = {
     "no-package": '{"results": [{"packages": [{"groups": []}]}]}',
     "nothing-found": '{"results": []}',
     "no-advisory": report(),
-    "a-group-with-no-id": report(ONE | {"groups": [{"ids": [], "aliases": [PILLOW]}]}),
+    # Beside one that is accepted, and with no record of its own to give it away.
+    "a-group-with-no-id": report(ONE | {"groups": [*ONE["groups"],
+                                                   {"ids": [], "aliases": ["CVE-2026-1"]}]}),
     "a-group-with-no-aliases": report(ONE | {"groups": [{"ids": [PILLOW]}]}),
     "an-id-that-is-no-string": report(ONE | {"groups": [{"ids": [1], "aliases": [PILLOW]}]}),
     # A record in no group is an advisory that would otherwise go unseen.
@@ -818,17 +820,22 @@ def test_without_a_base_nothing_is_marked(repo, tools, capsys):
     assert "since" not in line_about(output(capsys), "⚠ Accepted")
 
 
-def test_the_base_is_read_beside_the_lock(repo, tools, capsys, monkeypatch):
-    """A project in a subdirectory, below another whose file has the entry."""
+@pytest.mark.parametrize("own_file, mark", [
+    (False, "added since base"), (True, "unchanged since base"),
+], ids=["no-file-of-its-own", "a-file-of-its-own"])
+def test_the_base_is_read_beside_the_lock(repo, tools, capsys, monkeypatch, own_file, mark):
+    """A project in a subdirectory, below another whose file has another entry."""
     project = repo / "sub"
     project.mkdir()
     (project / "uv.lock").write_text(toml_lock("a==1.0.1"))
-    commit_base(repo, as_toml(entry()))
+    if own_file:
+        accept(project, entry())
+    commit_base(repo, as_toml(entry(reason="The one at the top.")))
     monkeypatch.chdir(project)
     finds(tools, pillow())
     accept(project, entry())
     assert cli.main(["audit", "--changed-since", "base"]) == 0
-    assert marked(output(capsys)) == {PILLOW: "added since base"}
+    assert marked(output(capsys)) == {PILLOW: mark}
 
 
 @pytest.mark.parametrize("ref", ["no-such-ref", "base:uv.lock"])
