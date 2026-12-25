@@ -1,17 +1,17 @@
 # supply-chain-guards' own CI: its tests and its mutation check on every push
-# to a dev-NN branch and every pull request into main, and the gate run on
-# its own lock through the reusable workflow it publishes, so that workflow
-# is exercised before any caller pins it. On a pull request into main it also
-# runs the version check every repository runs: the merge must raise the
-# version, in plugin.json and pyproject.toml alike, by exactly one step above
-# the latest supply-chain-guards--vx.y.z tag.
+# to a dev-NN branch and every pull request into one or into main, and the
+# gate run on its own lock through the reusable workflow it publishes, so that
+# workflow is exercised before any caller pins it. On a pull request into main
+# it also runs the version check every repository runs: the merge must raise
+# the version, in plugin.json and pyproject.toml alike, by exactly one step
+# above the latest supply-chain-guards--vx.y.z tag.
 name: ci
 
 on:
   push:
     branches: ["dev-*"]
   pull_request:
-    branches: [main]
+    branches: ["dev-*", main]
 
 permissions:
   contents: read
@@ -24,7 +24,7 @@ jobs:
   tests:
     name: tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -42,5 +42,5 @@ jobs:
     uses: ./.github/workflows/supply-chain.yml
 
   version:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
     uses: bgunyel/agent-guards/.github/workflows/version-check.yml@agent-guards--v0.2.1

@@ -3,7 +3,7 @@
 #
 #   jobs:
 #     supply-chain:
-#       uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.1.3
+#       uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.2.0
 #
 # It runs, in the caller's repository root:
 #
@@ -17,11 +17,17 @@
 # lock. OSV always reads the whole lock: it takes seconds, and an advisory can
 # be published against a package nobody touched.
 #
-# A blocking finding fails the check. Review it locally with the waiver-review
-# skill; a waiver lives in the machine-wide accepted.json of whoever reviews
-# it, not in CI, so a finding waived on a laptop still blocks here. That is
-# deliberate for now: a waiver is a person's decision, and this workflow has
-# no committed place to read one from.
+# A blocking finding fails the check. Review a GuardDog finding locally with the
+# waiver-review skill; a GuardDog waiver lives in the machine-wide accepted.json
+# of whoever reviews it, not in CI, so a finding waived on a laptop still blocks
+# here. That is deliberate for now: a waiver is a person's decision, and this
+# workflow has no committed place to read a GuardDog one from.
+#
+# An advisory does have one: supply-chain/accepted-advisories.toml in the
+# caller's repository, where a person accepts one advisory for one package at
+# one version, with a reason and an end date (see the README). The audit step
+# names each entry it used, and on a pull request says whether the pull request
+# added or changed it.
 #
 # THE TOOL RUN IS THE ONE THE PINNED TAG SHIPS. A called workflow's `github`
 # context is the caller's, so supply-chain-guards is checked out by
@@ -146,9 +152,20 @@ jobs:
       - name: OSV advisories, the whole lock
         id: audit
         working-directory: repo
+        # On a pull request, each accepted advisory in use is marked as added,
+        # changed or unchanged against the base branch. The mark changes no
+        # verdict.
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set +e
-          supply-chain-guards audit 2>&1 | tee "$RUNNER_TEMP/audit.log"
+          if [ "$EVENT" = pull_request ]; then
+            set -- --changed-since "origin/$BASE_REF"
+          else
+            set --
+          fi
+          supply-chain-guards audit "$@" 2>&1 | tee "$RUNNER_TEMP/audit.log"
           status=${PIPESTATUS[0]}
           {
             echo '### OSV advisories'

@@ -14,8 +14,24 @@ else settles it.
 This procedure produces one of two outcomes per report, both deliberate:
 
 - **waived** — a waiver is written into `accepted.json` and the finding stops
-  blocking that exact package version;
-- **rejected** — the finding is real and that version is not adopted.
+  blocking that exact package version or git commit;
+- **rejected** — the finding is real and that version or commit is not adopted.
+
+## What a waiver is keyed on
+
+| Source | Key in `accepted.json` |
+|---|---|
+| PyPI release | `name==version` |
+| release from another index | `name==version @ registry+<index>#files-sha256=<digest>` |
+| git | `name @ git+https://host/path@<40-character commit>`, plus `#subdirectory=<dir>` if it has one |
+| URL archive | `name @ https://host/path/file#sha256=<hash from uv.lock>` |
+| local archive | `name @ path:<path as in uv.lock>#sha256=<hash from uv.lock>` |
+| local directory | `name @ path:<path as in uv.lock>` |
+
+The scan prints each of these as it names the package: copy it from there. For
+a finding in a git source, `guarddog-review` prints it as `waive under:`. Copy
+it as printed: the user information and query of a URL are not part of it, and
+a token written into an index's path is.
 
 ## The two ways this goes wrong
 
@@ -53,6 +69,37 @@ Reports with no findings are never listed; there is nothing in them to decide.
 
 If the run reports files it could not read, deal with those before the rest: a
 report that cannot be parsed is not a report that is clean.
+
+### Sources that were not scanned
+
+`supply-chain-guards scan` can also report INCOMPLETE for something GuardDog
+never read. There is no stored report and nothing for `guarddog-review` to
+list; the decision is whether to use code nobody scanned.
+
+| Rule | What to tell the user before asking |
+|---|---|
+| `source-unreadable` | which archive or path it is, or which index a release comes from and the files and hashes the run prints for it: that waiver accepts those files from that index, and a `name==version` waiver does not cover them. A directory's waiver covers the path, so whatever is put there later is accepted too, and so is the same path in every repository on this machine |
+| `git-access-refused` | the repository could not be read at all. Check first whether the user should have access |
+| `git-submodule`, `git-lfs`, `git-outward-link` | which paths were not read. The rest of the checkout was scanned and its findings still count |
+
+`git-fetch-failed`, `git-scan-incomplete`, `git-path-unreachable`,
+`git-source-refused`, `source-unidentified` and `line-not-understood` cannot be
+waived, whatever `accepted.json` says. Run again for the first two, with a
+longer `--scan-timeout` if the scan ran out of time; fix the dependency for the
+others.
+A
+`source-unidentified` that says the export cannot carry a path is mended by
+renaming the folder. One that says `uv.lock` names PyPI and lists files that do
+not pass for PyPI's may be a tampered lock: tell the user the condition it gives
+for each file, and that they should find out how the entry got there before
+`uv lock --upgrade-package <name>` writes it again. A file that is PyPI's own,
+under a name the rule refuses, stays refused. One that says PyPI lists no file
+may be uv's own doing, from a marker that rules out every wheel.
+
+A waiver for any rule in the table above names that rule under the source's
+key, and every later run still says the source was accepted without being
+scanned. There is no ledger entry for it: `accepted.json` holds the decision,
+so put the reason in its `note`.
 
 ### 2. Read the stored report
 
@@ -92,6 +139,12 @@ The report's `code` excerpt is usually enough. When it is not:
   report; or
 - browse the exact artifact GuardDog scanned via the report's
   `pypi_inspector_url`.
+
+A git source has no `pypi_inspector_url`. Its key holds the repository and the
+commit, and a location in its report starts with `<name>-<first 12 of the
+commit>/`, which is the top of the repository. Read the file at that commit:
+in the browser, or with `git fetch --depth 1 <url> <commit>` in an empty
+directory and `git show <commit>:<path>`. Do not build or install it.
 
 Do not reason about what the code probably does. Read it.
 
@@ -133,8 +186,8 @@ recommendation. Then ask for a decision on that finding.
 changes no verdict. Only `accepted.json` stops a finding blocking.
 
 Write the waiver into `~/.cache/guarddog-cached/accepted.json`, creating it if
-it does not exist. Keys are `name==version` — never a bare package name — and
-the extra fields are for the next human to read:
+it does not exist. Keys are the ones in the table above — never a bare package
+name — and the extra fields are for the next human to read:
 
 ```json
 {
@@ -172,7 +225,7 @@ supply-chain-guards scan
 The waived finding must still be **reported** and must no longer **block**.
 If it vanishes from the output entirely, something is hiding findings rather
 than waiving them — stop and investigate. If it still blocks, the waiver key or the
-rule name is wrong: the key is `name==version` with no GuardDog version, and
+rule name is wrong: the key is the one the scan prints, with no GuardDog version, and
 the name must be either the `threat_rule` or the rolled-up `risk.*` name
 exactly as the report spells it. Prefer the `threat_rule` — the `risk.*` name
 waives every rule that rolls up into it, which is a wider decision than the
@@ -185,7 +238,7 @@ Re-run `guarddog-review` and confirm the entry is no longer awaiting review.
 - Every finding decided was read: the rule, the condition branch, and the
   matched code.
 - Each decision was approved by the user individually.
-- Waived findings have an `accepted.json` entry keyed on `name==version`,
+- Waived findings have an `accepted.json` entry keyed as the table above says,
   carrying a note that says which classification was made and why.
 - Every decided report has a ledger entry, waived or rejected.
 - `supply-chain-guards scan` reports the waived findings and no longer blocks
@@ -193,12 +246,12 @@ Re-run `guarddog-review` and confirm the entry is no longer awaiting review.
 
 ## Notes
 
-- **Waivers do not carry to a new version.** A new version is new code and the
-  review does not transfer. If the same finding reappears one version later,
+- **Waivers do not carry to a new version or commit.** Either is new code and
+  the review does not transfer. If the same finding reappears one version later,
   it still needs a decision — but the previous note tells you how long it
   takes, and an identical match at an identical location is quick to confirm.
 - **A review does not carry to a new GuardDog.** The ledger keys on
-  `name==version@guarddog_version`, so upgrading GuardDog re-opens every
+  `<waiver key>@<guarddog version>`, so upgrading GuardDog re-opens every
   reviewed report. Rules change; findings nobody has seen may be waiting.
 - **A changed report re-opens a review.** The ledger stores a digest of the
   findings it answered for. If a re-scan produces different matches, the entry

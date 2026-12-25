@@ -12,11 +12,20 @@ command, so a fix lands once.
                   both pass, and restore uv.lock otherwise
     upgrade       upgrade with only a 7-day quarantine, bypassing both scans
 
+`audit`, `verify` and `upgrade-safe` pass an advisory that a person has
+accepted in supply-chain/accepted-advisories.toml, one advisory for one package
+at one version, with a reason and an end date, and name it on every run (see the
+README, and `advisories`). With that file there, osv-scanner reports as JSON and
+the list is printed here; a run of it that did not finish never passes. With no
+file, osv-scanner prints for itself. `audit --changed-since REF` marks each
+entry in use as added, changed or unchanged since REF.
+
 Exit codes: 0 passed; 1 the gate failed or a step it needs failed; 2 the
 command cannot run here; 75 the time budget ran out before every package
-was scanned, which is not a pass; 130 interrupted; 143 terminated.
+was scanned, which is not a pass; 130 interrupted; 143 terminated. The exit
+codes of osv-scanner and uv are not passed on.
 
-Two things the recipes did are done differently here, both on purpose:
+Four things the recipes did are done differently here, all on purpose:
 
 * The flattened requirements go to a private temporary directory, unique to
   each run, rather than to a fixed `tmp/flat-requirements.txt`. The recipes
@@ -28,6 +37,13 @@ Two things the recipes did are done differently here, both on purpose:
   process runs no cleanup), and the recipe's first act was to copy the
   candidate lock over it, destroying the one copy of the lock a person had
   chosen.
+* `upgrade-safe` resolves the candidate with builds turned off, so a
+  dependency that needs one is refused. The recipe's `uv lock` built it, which
+  ran its code before either scan had read it. uv still builds some local
+  directories, by version: see the README.
+* osv-scanner is given an empty configuration. The recipes let it read an
+  osv-scanner.toml beside the lock, so a repository could accept its own
+  advisories without a word, with no reason and no end date.
 
 GuardDog runs in this process, not through `uv run guarddog-cached`. The
 recipes needed `uv run --frozen --no-sync` so that uv would not install a
@@ -37,21 +53,22 @@ is no sync to prevent.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import tomllib
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from packaging.utils import canonicalize_name
-
-from supply_chain_guards import guarddog_cached
+from supply_chain_guards import advisories, guarddog_cached, sources
 
 LOCK = Path("uv.lock")
 BACKUP = Path("uv.lock.preupgrade")
+#: The configuration osv-scanner would take from beside the lock. It is not read.
+REPOSITORY_OSV_CONFIG = LOCK.with_name("osv-scanner.toml")
 
 #: How old a release must be before `upgrade` will take it.
 QUARANTINE = timedelta(days=7)
@@ -96,79 +113,213 @@ def run(*argv: str, quiet: bool = False) -> int:
     return subprocess.run(argv, stdout=out).returncode
 
 
-def osv() -> int:
-    return run("osv-scanner", f"--lockfile={LOCK}")
+def today() -> date:
+    """The date an entry of accepted advisories is judged on: in UTC, everywhere."""
+    return datetime.now(timezone.utc).date()
 
 
-def locked_at(ref: str) -> set[tuple[str, str]] | None:
-    """Every (name, version) in uv.lock as committed at `ref`.
+def accepted_advisories() -> list[advisories.Entry] | None:
+    """The entries a person has committed, or None when there is no file."""
+    try:
+        return advisories.load(today())
+    except advisories.Malformed as exc:
+        say(advisories.shown(f"✗ {advisories.FILE} is malformed, so it accepts nothing and "
+                             f"nothing was scanned: {exc}"))
+        raise Stop(1)
+
+
+def accepted_at(ref: str) -> list[advisories.Entry] | None:
+    """The entries of the file as committed at `ref`, which is a commit.
+
+    None at all when `ref` has no file, so that every entry is new since then.
+    None, and said, when what it has there is malformed.
+    """
+    # ls-tree lists nothing, and exits 0, for a path that `ref` does not have.
+    listed = subprocess.run(["git", "ls-tree", ref, "--", str(advisories.FILE)],
+                            capture_output=True)
+    if listed.returncode == 0 and not listed.stdout:
+        return []
+    held = subprocess.run(["git", "cat-file", "blob", f"{ref}:./{advisories.FILE}"],
+                          capture_output=True)
+    try:
+        if held.returncode != 0:
+            raise advisories.Malformed("it cannot be read")
+        return advisories.parse(held.stdout, today())
+    except advisories.Malformed as exc:
+        say(advisories.shown(f"⚠ {advisories.FILE} at {ref} is malformed, so the entries "
+                             f"cannot be compared with it: {exc}"))
+        return None
+
+
+def osv_passes(base_ref: str | None = None) -> bool:
+    """Whether osv-scanner passed the lock. Its own code is not passed on.
+
+    0 is no findings and 1 is findings. After anything else there is no
+    verdict to read, and the output says so without guessing at a cause.
+
+    `--config` is load-bearing: without it, osv-scanner reads an
+    osv-scanner.toml that stands beside the lock, so a repository could hide
+    its own advisories, with no reason and no end date. Whatever of that name is
+    there, a file, a link or a directory, is said not to be read. It is never
+    opened, and a link is not followed: `Path.is_file()` follows one, and can
+    raise, which would end the command before the scan.
+    """
+    if base_ref is not None:
+        need_commit(base_ref)
+    entries = accepted_advisories()
+    if os.path.lexists(REPOSITORY_OSV_CONFIG):
+        say(f"⚠ {REPOSITORY_OSV_CONFIG} is there and is not read.")
+    command = ("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null")
+    if entries is None:
+        code = run(*command)
+    else:
+        done = subprocess.run((*command, "--format=json"), stdout=subprocess.PIPE)
+        code = done.returncode
+    if code not in (0, 1):
+        ending = f"was ended by signal {-code}" if code < 0 else f"exited {code}"
+        say(f"✗ osv-scanner {ending}: the scan did not finish cleanly.")
+    if entries is not None and code in (0, 1):
+        return entries_pass(entries, done.stdout if code else None, base_ref)
+    return code == 0
+
+
+def entries_pass(entries: list[advisories.Entry], report: bytes | None,
+                 base_ref: str | None) -> bool:
+    """Whether an entry covers every finding; each entry and finding is named.
+
+    `report` is from the run that found something, None from one that did not:
+    the verdict and what is printed come from that one run.
+    """
+    findings = []
+    if report is None:
+        say("✓ osv-scanner found no advisory.")
+    else:
+        try:
+            findings = advisories.read_report(report)
+        except advisories.Unreadable as exc:
+            say(advisories.shown("✗ osv-scanner found something, and its report cannot be "
+                                 f"read ({exc}), so nothing is accepted."))
+            return False
+    marked = {}
+    if base_ref is not None:
+        base = accepted_at(base_ref)
+        if base is not None:
+            marked = advisories.marks(entries, base, base_ref)
+    passes, lines = advisories.judge(entries, findings, today(), marked)
+    if lines:
+        say(*lines)
+    return passes
+
+
+def need_commit(ref: str) -> None:
+    """Stop unless `ref` is a commit here: nothing can be compared with it."""
+    if run("git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", quiet=True) != 0:
+        say(f"✗ {ref} is not a commit here, so what changed since it is unknown.")
+        raise Stop(2)
+
+
+def locked_at(ref: str) -> sources.Baseline | None:
+    """Every identity uv.lock pins as committed at `ref`.
 
     None when `ref` has no uv.lock, so that a repository's first lock is
     scanned whole. A ref that does not exist, or a lock that cannot be read,
     stops the command: guessing would mean scanning nothing, or everything
     without saying why.
     """
-    if run("git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", quiet=True) != 0:
-        say(f"✗ {ref} is not a commit here, so what changed since it is unknown.")
-        raise Stop(2)
+    need_commit(ref)
     if run("git", "cat-file", "-e", f"{ref}:./{LOCK}", quiet=True) != 0:
         return None
-    text = subprocess.run(["git", "show", f"{ref}:./{LOCK}"], capture_output=True,
-                          text=True, check=True).stdout
     try:
-        packages = tomllib.loads(text).get("package", [])
-    except tomllib.TOMLDecodeError as exc:
+        text = subprocess.run(["git", "show", f"{ref}:./{LOCK}"], capture_output=True,
+                              text=True, check=True).stdout
+        return sources.baseline(tomllib.loads(text))
+    except (ValueError, RecursionError, AttributeError, TypeError, KeyError) as exc:
         say(f"✗ {LOCK} at {ref} cannot be read ({exc}).")
         raise Stop(2)
-    return {(canonicalize_name(p["name"]), str(p["version"]))
-            for p in packages if isinstance(p, dict) and "name" in p and "version" in p}
 
 
-def keep_changed(requirements: Path, ref: str) -> int:
-    """Cut the requirements down to the pins that are not in uv.lock at `ref`.
+def all_exported(requirements: Path) -> bool:
+    """Whether every registry package in uv.lock is in the export of it.
 
-    Returns how many are left. Names are compared canonically, so `Foo_Bar`
-    in one place and `foo-bar` in the other are one package.
+    One the export leaves out is never scanned, so each is named and the gate
+    fails. No flag or waiver passes it. Other sources are not compared.
     """
-    pins = guarddog_cached.parse_requirements(requirements)
+    found = guarddog_cached.parse_requirements(requirements)
+    try:
+        missing = sources.not_exported(LOCK, found)
+    except (OSError, ValueError, RecursionError) as exc:
+        say(f"✗ {LOCK} cannot be read ({exc}), so what uv export left out is unknown.")
+        return False
+    if not missing:
+        return True
+    say("✗ uv export left out packages that uv.lock pins, so nothing was scanned:",
+        *(f"    {pin}" for pin in missing),
+        "  Known causes:",
+        "  - UV_NO_DEV or UV_NO_GROUP is set, which leaves groups out even with",
+        "    --all-groups. Unset it and run again.",
+        "  - Nothing in uv.lock depends on the package, after a bad merge or a hand",
+        "    edit. Delete the [[package]] entry with that name and version from",
+        "    uv.lock. Plain uv lock keeps it, and uv lock --upgrade-package can",
+        "    upgrade a version of that name you use.")
+    return False
+
+
+def keep_changed(found: list[sources.Source], ref: str) -> list[sources.Source]:
+    """The entries of `found` that uv.lock did not already pin at `ref`.
+
+    A PyPI release is compared by name and version, names canonically, so
+    `Foo_Bar` in one place and `foo-bar` in the other are one package, and by
+    its files. Anything else is compared by its identity, and what has none,
+    as an unrecognised line has none, is kept.
+    """
     before = locked_at(ref)
     if before is None:
-        say(f"No {LOCK} at {ref}: scanning all {len(pins)} packages.")
-        return len(pins)
-    changed = [(n, v) for n, v in pins if (canonicalize_name(n), v) not in before]
-    requirements.write_text("".join(f"{n}=={v}\n" for n, v in changed))
-    say(f"{len(changed)} of {len(pins)} packages are new or changed since {ref}.")
-    return len(changed)
+        say(f"No {LOCK} at {ref}: scanning all {len(found)} packages.")
+        return found
+    changed = [source for source in found if not before.pins(source)]
+    say(f"{len(changed)} of {len(found)} packages are new or changed since {ref}.")
+    return changed
 
 
 def guarddog_sweep(budget: float | None, scan_timeout: float | None,
                    changed_since: str | None = None) -> int:
-    """Flatten uv.lock and scan every pinned package, through the cache.
+    """Flatten uv.lock and scan every package it locks, through the cache.
+
+    Every dependency group, extra and workspace member is exported, and the
+    scan starts only if no registry package in uv.lock is missing from that.
 
     `uv export --frozen` is load-bearing: without it, an export from a lock
     that has drifted from pyproject.toml re-resolves and rewrites uv.lock, so
     a read-only command would edit the lock and then scan a resolution nobody
     chose, and `verify` would audit one lock and scan another.
 
-    With `changed_since`, only the packages that uv.lock did not already pin
-    at that ref are scanned: what a pull request adds. That is what makes the
+    With `changed_since`, only what uv.lock did not already pin at that ref, as
+    something the gate accepts, is scanned, and whatever cannot be told apart from it: what a pull request
+    adds. That is what makes the
     scan affordable in CI, which starts with no cache.
     """
     with tempfile.TemporaryDirectory(prefix="supply-chain-guards-") as workdir:
         requirements = Path(workdir) / "requirements.txt"
-        if run("uv", "export", "--frozen", "--no-hashes", "--all-groups",
-               "-o", str(requirements), quiet=True) != 0:
+        if run("uv", "export", "--frozen", "--no-hashes", "--all-groups", "--all-extras",
+               "--all-packages", "-o", str(requirements), quiet=True) != 0:
             say("✗ uv export failed, so there is nothing to scan.")
             return 1
-        if changed_since is not None and keep_changed(requirements, changed_since) == 0:
-            say("Nothing to scan.")
-            return 0
+        if not all_exported(requirements):
+            return 1
+        # Read here, with the lock: it says whose release each pin is.
+        found = guarddog_cached.parse_requirements(requirements, LOCK)
+        if changed_since is not None:
+            found = keep_changed(found, changed_since)
+            if not found:
+                say("Nothing to scan.")
+                return 0
         argv = ["guarddog-cached", str(requirements)]
         if budget is not None:
             argv += ["--time-budget", f"{budget:g}"]
         if scan_timeout is not None:
             argv += ["--scan-timeout", f"{scan_timeout:g}"]
-        return guarddog_cached.main(argv)
+        with guarddog_cached.told(found):
+            return guarddog_cached.main(argv)
 
 
 def unfinished_note() -> None:
@@ -184,7 +335,7 @@ def unfinished_note() -> None:
 def audit(args: argparse.Namespace) -> int:
     need("osv-scanner")
     need_lock()
-    return osv()
+    return 0 if osv_passes(args.changed_since) else 1
 
 
 def scan(args: argparse.Namespace) -> int:
@@ -200,9 +351,8 @@ def scan(args: argparse.Namespace) -> int:
 def verify(args: argparse.Namespace) -> int:
     need("osv-scanner", "guarddog")
     need_lock()
-    status = osv()
-    if status != 0:
-        return status
+    if not osv_passes():
+        return 1
     return scan(args)
 
 
@@ -215,6 +365,8 @@ def upgrade_safe(args: argparse.Namespace) -> int:
             f"  (mv {BACKUP} {LOCK}) or delete it, and run again.")
         return 2
 
+    # Before anything is resolved: a malformed file stops the command here.
+    accepted_advisories()
     shutil.copy2(LOCK, BACKUP)
     try:
         return _upgrade_candidate(args)
@@ -229,14 +381,27 @@ def upgrade_safe(args: argparse.Namespace) -> int:
 
 def _upgrade_candidate(args: argparse.Namespace) -> int:
     say("→ Resolving candidate upgrade...")
-    if run("uv", "lock", "--upgrade") != 0:
+    # --no-build: uv builds a package that has no wheel and no static metadata,
+    # which runs the package's code before either scan has read it. Some local
+    # directories are built whatever the flags, depending on uv's version: code
+    # that neither scan reads anyway (the README has the table).
+    # --binary: it is not in uv's help, and without it `no-binary-package` in
+    # [tool.uv] or UV_NO_BINARY_PACKAGE turns that package's build back on,
+    # --no-build notwithstanding, with no warning.
+    if run("uv", "lock", "--upgrade", "--no-build", "--binary") != 0:
+        # Much besides a refused build fails this, and uv's messages are not
+        # parsed to tell which, so the note only says what one of them means.
+        say("", "✗ uv did not resolve an upgrade. If it says that a package has no usable",
+            "  wheels, or that building is disabled, that is on purpose:",
+            "  a build runs the package's code before either scan has read it.")
         return 1
 
     say("→ Tier 1 — OSV/GHSA known-advisory scan...")
-    if osv() != 0:
+    if not osv_passes():
         say("", "✗ Candidate fails OSV/GHSA scan.",
             "  Skip an affected package: uv lock --upgrade-package <other> ...",
-            "  Or pin a safe version in pyproject.toml and run upgrade-safe again.")
+            "  Or pin a safe version in pyproject.toml and run upgrade-safe again.",
+            f"  A person can also accept an advisory, in {advisories.FILE}: see the README.")
         return 1
 
     say("→ Tier 2 — GuardDog static analysis on candidate deps (cached)...")
@@ -268,7 +433,8 @@ def upgrade(args: argparse.Namespace) -> int:
     cutoff = (datetime.now(timezone.utc) - QUARANTINE).strftime("%Y-%m-%dT%H:%M:%SZ")
     say("⚠ upgrade bypasses both scans: only releases older than 7 days are taken.",
         "  Prefer upgrade-safe.")
-    return run("uv", "sync", "--all-groups", "--upgrade", "--exclude-newer", cutoff)
+    status = run("uv", "sync", "--all-groups", "--upgrade", "--exclude-newer", cutoff)
+    return 0 if status == 0 else 1
 
 
 COMMANDS = {
@@ -295,13 +461,21 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
                      "completed scans are cached, so running it again continues")
             sub.add_argument(
                 "--scan-timeout", type=float, metavar="SECONDS",
-                help="kill any one GuardDog scan after SECONDS (default "
-                     f"{guarddog_cached.SCAN_TIMEOUT_SECONDS:g}; 0 waits forever)")
+                help="kill any one GuardDog scan, or git fetch, after SECONDS (default "
+                     f"{guarddog_cached.SCAN_TIMEOUT_SECONDS:g}; 0 waits forever, though "
+                     "no one git call ever does)")
+        if name == "audit":
+            sub.add_argument(
+                "--changed-since", metavar="REF",
+                help="mark each accepted advisory as added, changed or unchanged since "
+                     "REF, such as a pull request's base branch; the whole lock is "
+                     "audited all the same")
         if name == "scan":
             sub.add_argument(
                 "--changed-since", metavar="REF",
-                help="scan only the packages uv.lock did not pin at REF, such as a "
-                     "pull request's base branch; all of them if REF has no uv.lock")
+                help="scan what changed in uv.lock since REF, such as a pull "
+                     "request's base branch, not the whole lock (see the README); "
+                     "all of it if REF has no uv.lock")
     return parser.parse_args(argv)
 
 

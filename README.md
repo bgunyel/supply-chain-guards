@@ -6,9 +6,9 @@ uv. Before a dependency upgrade is adopted, every package in the candidate
 read by [GuardDog](https://github.com/DataDog/guarddog)'s static analysis;
 the upgrade is kept only if both pass, and `uv.lock` is restored otherwise.
 
-GuardDog results are cached machine-wide, keyed on the package, its version
-and the GuardDog version, so a package scanned for one repository is not
-scanned again for the next.
+GuardDog results are cached machine-wide, keyed on what was scanned (a
+package version, or a git commit) and the GuardDog version, so what was scanned
+for one repository is not scanned again for the next.
 
 It comes in three parts:
 
@@ -24,7 +24,7 @@ It comes in three parts:
 Once per machine, with GuardDog and osv-scanner beside it:
 
 ```bash
-uv tool install git+https://github.com/bgunyel/supply-chain-guards@supply-chain-guards--v0.1.3
+uv tool install git+https://github.com/bgunyel/supply-chain-guards@supply-chain-guards--v0.2.0
 uv tool install guarddog
 brew install osv-scanner   # or a release binary from github.com/google/osv-scanner
 ```
@@ -38,21 +38,32 @@ In the root of a repository with a `uv.lock`:
 
 | Command | What it does |
 |---|---|
-| `supply-chain-guards audit` | OSV/GHSA advisories against the committed `uv.lock` |
+| `supply-chain-guards audit` | OSV/GHSA advisories against the committed `uv.lock`, less those [accepted](#accepting-an-advisory) |
 | `supply-chain-guards scan` | GuardDog on every package in `uv.lock`, through the cache |
 | `supply-chain-guards verify` | `audit`, then `scan` |
-| `supply-chain-guards upgrade-safe` | Resolve an upgrade, run both scans on the candidate, adopt it only if both pass |
+| `supply-chain-guards upgrade-safe` | Resolve an upgrade with builds turned off, run both scans on the candidate, adopt it only if both pass |
 | `supply-chain-guards upgrade` | Upgrade to releases older than 7 days, with no scan |
 
 `scan`, `verify` and `upgrade-safe` take `--time-budget SECONDS`, which stops
 starting new GuardDog scans after that long and exits 75 (unfinished is not
 a pass: run it again, and the cache carries it on), and `--scan-timeout
-SECONDS` for one scan. `scan --changed-since REF` scans only the packages
-`uv.lock` did not pin at `REF`.
+SECONDS` for one scan (for a git source, the fetch and the scan each get that
+long). `scan --changed-since REF` scans only what `uv.lock`
+did not pin at `REF`: a new version, a new source, or, for a PyPI release, a
+file it did not list, or an entry that did not pass at `REF`. A registry entry
+that can never be waived is reported even when `REF` had it: see
+[whose release a pin is](#whose-release-a-pin-is).
 
-Exit codes: 0 passed; 1 the gate failed; 2 the command cannot run here; 75
-unfinished; 130 interrupted; 143 terminated. Every ending of `upgrade-safe`
-except a pass leaves `uv.lock` as it was.
+Exit codes: 0 passed; 1 the gate failed or a step it needs failed; 2 the
+command cannot run here; 75 unfinished; 130 interrupted; 143 terminated. The
+exit codes of osv-scanner and uv are not passed on: a finding and a tool that
+failed are both 1. When osv-scanner ends with neither 0 nor 1, the output says
+that the scan did not finish cleanly. Every ending of `upgrade-safe`
+except a pass leaves `uv.lock` as it was, with two exceptions. If `uv sync`
+fails, or is interrupted or terminated, after the new lock is adopted, the new
+lock stays. A run that is killed outright, or whose terminal closes, restores
+nothing: `uv.lock` may then hold the unscanned candidate, with the lock from
+before it in `uv.lock.preupgrade`.
 
 A repository's Makefile can keep its targets as thin wrappers:
 
@@ -62,6 +73,139 @@ scan:         ; supply-chain-guards scan
 verify:       ; supply-chain-guards verify
 upgrade-safe: ; supply-chain-guards upgrade-safe
 ```
+
+### Accepting an advisory
+
+`audit`, `verify` and `upgrade-safe` fail on an advisory that osv-scanner
+reports, so one with no fix you can take blocks every upgrade, one that removes
+something worse included. A person can accept it, in a file committed to the
+repository, `supply-chain/accepted-advisories.toml`:
+
+```toml
+schema = 1
+
+[[accepted]]
+id = "GHSA-rr9w-vmjp-9cg9"
+package = "pillow"
+version = "13.0.0"
+reason = "Nothing in this lock uses ImageMath."
+accepted = 2026-12-22
+expires = 2027-03-22
+```
+
+**Who accepts.** A person. An agent may propose an entry in a pull request, and
+the person who merges it accepts the advisory. **That reviewed merge is the only
+control.** The tool cannot tell who wrote an entry, no guard stops an agent from
+editing this file yet, and a local run applies an entry that is not committed.
+The tool never writes to the file.
+
+**What an entry covers.** One advisory, for one package at one version.
+
+- `id` is any ID of the advisory, GHSA, PYSEC or CVE, as osv-scanner lists them.
+- The package name is compared canonically (`Foo_Bar` is `foo-bar`), and the
+  version exactly as `uv.lock` has it.
+- Another version, another advisory of the package, or the same advisory for
+  another package is refused.
+- An advisory that has a fixed version can be accepted too, because a fix cannot
+  always be taken. The run names the version, so that the entry gets removed.
+
+**Dates.** `accepted` and `expires` are TOML dates, and today is the date in UTC.
+`accepted` is not in the future. `expires` is the last day the entry works: not
+before `accepted`, and at most 90 days after it. To renew an entry, open a new
+pull request with a new `accepted` date and a reason that still holds.
+
+`upgrade-safe` compares the entries with the candidate lock. An advisory that the
+current lock has too is refused there like any other, unless an entry covers
+it.
+
+| Entry or file | What the run does |
+|---|---|
+| Malformed | fails and says why, even if the lock has no advisory |
+| Expired | reports it, and fails only if its advisory is still in the lock |
+| Unused: matches nothing osv-scanner found | reports it, so that you remove it; does not fail |
+
+The file is malformed when it cannot be read, is not UTF-8 or is not TOML; when
+`schema` is missing or is not 1; when a field is missing, unknown or of the
+wrong type; when a string is empty, or `reason` is longer than one line; when a
+date breaks a rule above; or when two entries have the same `id`, `package` and
+`version`. One malformed entry fails the whole file.
+
+**What a run says.** With the file there, the gate asks osv-scanner for a report
+and prints its own list in place of osv-scanner's table. When the scan finishes,
+every entry is named, with its reason and end date, and so is every advisory
+nothing covers, with an entry ready to paste. Its `reason` is empty, so it is
+malformed until a person writes one. **For the first advisory, commit a file that holds only
+`schema = 1`** to get that list. With no file, osv-scanner prints as before.
+
+An entry never passes a scan that did not finish: osv-scanner ending in anything
+but 0 or 1, or in 1 with a report that is empty, cannot be read or names no
+advisory, fails whatever is accepted.
+
+`scan` and `upgrade` do not read the file.
+
+### A repository's `osv-scanner.toml` is not read
+
+osv-scanner takes its configuration from an `osv-scanner.toml` beside the lock,
+which can ignore one advisory, or every one, with no reason and no end date. So
+`audit`, `verify` and `upgrade-safe` give it an empty configuration
+(`--config=/dev/null`). When anything of that name stands beside the lock, a
+link or a directory included, each of them says so, whether the scan passes or
+fails:
+
+```
+⚠ osv-scanner.toml is there and is not read.
+```
+
+The gate does not open it or follow it, and its being there changes no verdict
+and no exit code. No flag or setting brings it back. A lock that passed only
+because of it now fails. Move to a version the advisory does not affect, drop
+the dependency, or [accept the advisory](#accepting-an-advisory) where the gate
+says so on every run.
+
+### What `upgrade-safe` will not build
+
+To read the metadata of a package that has no wheel and no static metadata, uv
+builds it, and a build runs the package's own code. So `upgrade-safe` resolves
+with `uv lock --upgrade --no-build --binary`, which builds no dependency from an
+index, a git repository or a source archive. One that would need it is refused,
+before either scan and with `uv.lock` restored:
+
+- a release from an index that has no wheel, only a source archive, even where
+  its metadata is static or stated in `[[tool.uv.dependency-metadata]]`;
+- a git dependency, or a source archive given by URL or path, whose metadata
+  uv cannot get without building it. A git dependency with a
+  static `[project]` table still locks, and so does one whose metadata you
+  state in `[[tool.uv.dependency-metadata]]`, since nothing is built.
+
+uv's message names the package. No setting lets `upgrade-safe` build a
+dependency from an index or git.
+
+**Local directories depend on uv's version.** A path dependency that is not
+editable is refused like those above. For the rest, where the version or
+dependencies are `dynamic` and, for your project and its workspace members,
+there is a `[build-system]`:
+
+| uv | your project and workspace members | editable path dependency |
+|---|---|---|
+| before 0.11.14 | built | built |
+| 0.11.14 to 0.12.19 | refused | refused |
+| 0.12.20 and later (measured to 0.12.24) | built | refused |
+
+Neither scan reads any of this code, on any version: your project and its
+members are left out, and a path dependency that is not a member is INCOMPLETE.
+Such a build also installs its build requirements and runs them, and they are
+not in `uv.lock`, so neither scan reads those either. `upgrade-safe` does not
+check uv's version.
+
+**When a newer release is source-only and an older one has a wheel, uv takes
+the older one and does not say that it passed over the newer.** An upgrade can
+pass and leave a package where it was, or move it back to an older release.
+
+Unset `UV_NO_BINARY`: a current uv will not take it beside `--binary`, whatever
+its value, so every `upgrade-safe` fails.
+
+This covers the resolution only. After both scans pass, `uv sync` still builds
+the source packages it installs, and `upgrade` does with no scan at all.
 
 ## How the GuardDog verdict is decided
 
@@ -76,23 +220,216 @@ to scan the package. So the verdict is read from its report:
 
 A blocking finding is decided by a person, with `guarddog-review` and the
 `waiver-review` skill. A waiver goes in `~/.cache/guarddog-cached/accepted.json`,
-for one package version. GuardDog's full report for every completed scan is
+for one package version, one git commit or one other index's files. GuardDog's
+full report for every completed scan is
 kept in `~/.cache/guarddog-cached/reports/`, because the cache stores where a
 rule fired, not what it matched.
+
+## Dependencies that are not from PyPI
+
+Every line `uv export` writes is accounted for. Only the project itself and its
+workspace members, as `uv.lock` names them and where they lie inside the
+repository, are left out without a word.
+
+The export writes a path as it is, and drops some control characters, so a
+folder's name can make its line read as another: `. ; d` as the project. A path
+in `uv.lock` that would not come back from its line is reported from the lock
+instead: one with a control character or a space other than the plain one, one
+ending in a space or a backslash, or one with `;` after a space. Rename the
+folder.
+
+| In `uv.lock` | What happens |
+|---|---|
+| registry, PyPI's release | scanned as the PyPI release |
+| registry, anything else | INCOMPLETE: not scanned, see [below](#whose-release-a-pin-is) |
+| git | fetched at the locked commit, and the whole checkout scanned |
+| URL archive, local archive | INCOMPLETE: not scanned |
+| path outside the repository, or a directory that is not a member | INCOMPLETE: not scanned |
+| a line that is none of these | INCOMPLETE: named |
+
+### Whose release a pin is
+
+GuardDog is given a name and a version and reads that release from PyPI,
+whatever `uv.lock` takes them from. So each registry entry of the lock is
+judged on its own, and is scanned only when it is PyPI's:
+
+- its source is `registry = "https://pypi.org/simple"`, with or without a
+  trailing slash, and nothing else; and
+- it lists a file, and every `sdist` and wheel it lists has a URL of the form
+  `https://files.pythonhosted.org/packages/<2 hex>/<2 hex>/<60 hex>/<filename>`,
+  a filename of that package and version, and a `sha256`.
+
+The file URLs count by themselves: uv installs from the URL the lock writes,
+another project's file included, while `source` still says PyPI.
+
+| Entry in `uv.lock` | Verdict | Waivable |
+|---|---|---|
+| PyPI, every file as above | scanned | per rule |
+| PyPI, any other file, or no file | INCOMPLETE | no |
+| another index, every file with a `sha256` | INCOMPLETE | yes, for that index and those hashes |
+| another index, a file without one, or no file | INCOMPLETE | no |
+| no source, an unknown kind, or two kinds | INCOMPLETE | no |
+
+**With `--changed-since`**, a registry entry that cannot be waived is reported
+even if `REF` has it unchanged. Another index's release is left out when `REF` has the
+same key, so only a full `scan` reports it. A PyPI release is left out when one
+entry of `REF`, of that name and version and itself PyPI's release by the rule
+above, lists every file it lists now, by filename and hash. So an entry that
+`REF` had and the gate refused is scanned once it is repaired. A `REF` whose
+lock has no `package` list, as uv writes for a workspace root with no members,
+pins nothing.
+
+The entries of the lock are judged, not only the export's lines, so one name and
+version locked from two indexes is one scan and one INCOMPLETE. A pin of the
+export with no registry entry is INCOMPLETE too.
+
+For a PyPI entry with a file that is not PyPI's, find out how it got into the
+lock. `uv lock --upgrade-package <name>` or `uv lock --upgrade` then lists
+PyPI's files; a plain `uv lock` keeps the entry. A file that is PyPI's own,
+under a name the rule refuses (an old `.tar.bz2` sdist, say, or a name longer
+than 255 characters), stays refused.
+
+An entry with no file may be uv's own doing: it writes one when a marker rules
+out every wheel of a release that has no sdist. Upgrading changes nothing then,
+and the way past the gate is to change the dependency or its marker.
+
+**What this does not prove.** The check reads the lock and asks PyPI nothing. It
+shows that the lock points at PyPI's file host, under a filename for that name
+and version. It does not show that PyPI lists that file, with that hash, for
+this release today, or that the file was uploaded under this project, which
+rests on PyPI's own check of filenames at upload. A wrong hash on a genuine URL
+passes the gate and fails the install.
+
+**What it costs in CI.** A mirror or proxy of PyPI and the PyTorch index are
+other indexes. A waiver written on a laptop does not reach CI, so a pull request
+that adds or changes a package from one fails, and so does every full scan, the
+daily one included. Where an index gives no `sha256` for some file, that package
+cannot be waived at all.
+
+`guarddog-cached` on a requirements file alone cannot see any of this: it judges
+every `name==version` as PyPI's release, and says that it did not check.
+
+**The dependencies of every extra, workspace member and dependency group are
+scanned**: the export is `uv export --all-groups --all-extras --all-packages`. A
+lock with conflicting workspace members cannot be exported that way, so the
+gate fails on it with uv's message.
+
+**A registry package the export leaves out fails the gate.** Every one in
+`uv.lock`, name and version, has to be among the pins in the export. If one is
+not, the command exits 1, names each missing `name==version` and scans nothing,
+with `--changed-since` too. There is no waiver or flag for this. Two causes are
+known:
+
+- `UV_NO_DEV` or `UV_NO_GROUP` is set, which leaves groups out even with
+  `--all-groups`. Unset it.
+- Nothing in the lock depends on the package, after a bad merge or a hand edit.
+  Delete the `[[package]]` entry with that name and version from `uv.lock`.
+  `uv lock --check` accepts a lock with such an entry and plain `uv lock` keeps
+  it. `uv lock --upgrade-package <name>` is not for this: it can upgrade a
+  version of that name that you use.
+
+The check is for registry packages only: a git, URL or path source that the
+export left out is not noticed.
+
+**A git source** is fetched over https or ssh only, at exactly the locked
+commit: no branch or tag is resolved. Nothing in it is built, installed or
+imported, nothing can prompt, and GuardDog runs on it inside its sandbox. Your
+git and ssh configuration serves the fetch as it serves uv, except that hooks
+and LFS are off. PyPI's metadata rules (`typosquatting`, `metadata_mismatch`
+and others) need a PyPI release, so they do not run, and every run says so: a
+git scan is not a full scan.
+
+A commit with a path the scanner cannot open (too long once it is under the
+temporary directory) or more than 200 folders deep is not checked out or
+scanned at all: GuardDog would pass over the file without saying so.
+
+A submodule, a Git LFS pointer and a symbolic link that leads out of the
+checkout are content that is not there to read. Each makes the source
+INCOMPLETE, and the rest of the checkout is still scanned and judged. Links
+that lead out are removed before the scan.
+
+**Identity and waivers.** A version is not an identity for anything but a
+PyPI release: it can stay the same while a commit moves. These are the keys in
+`accepted.json`, the cache and `--changed-since`, which compares the files of a
+PyPI release as well, by name and hash:
+
+| Source | Key |
+|---|---|
+| PyPI release | `name==version` |
+| another index | `name==version @ registry+<index>#files-sha256=<digest>` |
+| git | `name @ git+https://host/path@<commit>`, plus `#subdirectory=<dir>` |
+| URL archive | `name @ https://host/path/file#sha256=<hash from uv.lock>` |
+| local archive | `name @ path:<path as in uv.lock>#sha256=<hash from uv.lock>` |
+| local directory | `name @ path:<path as in uv.lock>` |
+
+The user name, password or token before a URL's host is never part of a key, or
+shown. Neither is a query, apart from a git source's `subdirectory`. A path is
+kept as it is: a token written into one (`https://dl.example/<token>/simple/`)
+is in the key and is printed. An index with no `://` or leading `//` is read as
+a path, so `name@host/simple` is kept and printed too; with a password there it
+is not shown.
+
+`<index>` is the index as in `uv.lock`: a URL without its user information,
+query or fragment, its host in lower case and with no trailing slash, a local
+index's path as written. `<digest>` is the SHA-256 of the entry's distinct
+hashes (`sha256:<hex>`), sorted, each followed by a newline, so any change to
+that set of hashes needs a new waiver.
+The run prints the key, and each file with its hash.
+A directory has no hash, so its waiver covers the path and not what is in it,
+and the key's path is relative: it accepts the same path in every repository on
+this machine
+([#32](https://github.com/bgunyel/supply-chain-guards/issues/32)).
+
+**Which of these can be waived.** A waiver names the rule. A single GuardDog
+rule that failed in a scan of a checkout that did finish is waived by its name,
+as for a package. Where a waiver accepts
+that something is not scanned, every run still names it, and the summary counts
+it as `accepted unscanned`, not as clean.
+
+| Rule | Cause | Waivable |
+|---|---|---|
+| `source-unreadable` | an archive, a path that is not the repository's own, or a release from another index with a `sha256` on every file | yes |
+| `git-access-refused` | access refused, or the repository is private or does not exist | yes |
+| `git-submodule`, `git-lfs`, `git-outward-link` | content the checkout does not hold | yes |
+| `git-fetch-failed` | timeout, network, a commit the server does not have, anything else | no: run it again |
+| `git-scan-incomplete` | GuardDog ran out of time on the checkout, or failed, or the checkout could not be removed | no: run it again, with a longer `--scan-timeout` if need be |
+| `git-path-unreachable` | a path too long or too deep for the scanner | no |
+| `git-source-refused` | not https or ssh, or not a full commit hash | no |
+| `source-unidentified` | no hash in `uv.lock` for an archive or another index's file, no lock to say what a path is, a path the export cannot carry, or a registry entry that is neither PyPI's release nor another index's | no |
+| `line-not-understood` | not a line the gate understands | no |
+
+`guarddog-cached` on a requirements file takes `--lock uv.lock`. Without it,
+it cannot tell the project's own lines from any other path, and reports every
+local line, nor which index a pin comes from.
+
+The CI workflow holds no credential for your repositories, so a private git
+dependency is `git-access-refused` there.
 
 ## Check it in CI
 
 ```yaml
 jobs:
   supply-chain:
-    uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.1.3
+    uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.2.0
 ```
 
 OSV reads the whole lock on every run. GuardDog reads, on a pull request,
-only the packages it adds or moves (CI starts with no cache, and a scan can
+only what it adds or moves (CI starts with no cache, and a scan can
 take minutes per package), and on other events the whole lock. The check is
 named `supply-chain`. A waiver written on a laptop does not reach CI, so a
 finding waived there still fails the check.
+
+[Accepted advisories](#accepting-an-advisory) do reach CI, being committed. On a
+pull request, each entry in use is marked as added, changed or unchanged against
+the base branch, so that a reviewer sees what the pull request accepts
+(`audit --changed-since REF`). The mark changes no verdict. With no file on the
+base branch every entry is added, and if the base branch's file is malformed the
+output says that they cannot be compared.
+
+**After moving from 0.1.x, run one full `supply-chain-guards scan`.** Those
+releases did not scan what was locked only for an extra or a workspace member.
+Such a package already on the base branch is not new to a pull request, so no
+pull request check reads it.
 
 ### Every day on main, too
 
@@ -110,7 +447,7 @@ on:
 
 jobs:
   supply-chain:
-    uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.1.3
+    uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.2.0
 ```
 
 The run finds; fixing is `supply-chain-guards upgrade-safe` on the next
@@ -187,13 +524,24 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-231 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
-with no network and no access to the real cache. A mutation check plants 163
-known defects in the code, one at a time, and requires the tests to catch
-each one. Both run on every push to a `dev-NN` branch, and the gate itself
-runs on this repository's own lock.
+1622 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+and the real `git` fetching from repositories on the same machine, with no
+network and no access to the real cache. The two that depend on what uv does
+when told to build nothing run the real `uv`, offline and with a cache and
+settings of their own. A mutation check plants 740
+known defects in the code and the workflow, one at a time, and requires the
+tests to catch each one: to run, and to fail. Both run on every push to a
+`dev-NN` branch and every pull request into one or into main, and the gate
+itself runs on this repository's own lock.
 
 ## Requirements
 
-Linux (macOS has not been tested), Python 3.13 or later, uv, GuardDog and
-osv-scanner.
+Linux (macOS has not been tested), Python 3.13 or later, uv 0.5.4 or later, git,
+GuardDog and osv-scanner. `upgrade-safe` needs uv 0.5.8 or later: an earlier
+one, told to build nothing, can refuse your own project, and the upgrade fails.
+A lock with conflicting extras or dependency groups
+needs uv 0.8.7 or later; an earlier one fails to export it, and the gate fails.
+With conflicting dependency groups, `upgrade-safe` and `upgrade` still fail at
+`uv sync --all-groups`, which uv refuses
+([#36](https://github.com/bgunyel/supply-chain-guards/issues/36)).
+The tests also need `openssl`.
