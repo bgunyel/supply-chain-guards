@@ -79,17 +79,18 @@ upgrade-safe: ; supply-chain-guards upgrade-safe
 osv-scanner takes its configuration from an `osv-scanner.toml` beside the lock,
 which can ignore one advisory, or every one, with no reason and no end date. So
 `audit`, `verify` and `upgrade-safe` give it an empty configuration
-(`--config=/dev/null`). When there is such a file, each of them says so,
-whether the scan passes or fails:
+(`--config=/dev/null`). When anything of that name stands beside the lock, a
+link or a directory included, each of them says so, whether the scan passes or
+fails:
 
 ```
 ⚠ osv-scanner.toml is there and is not read.
 ```
 
-The gate does not open the file, and its being there changes no verdict and no
-exit code. No flag or setting brings it back. A lock that passed only because of
-it now fails, and the gate has no other way to accept an advisory: move to a
-version it does not affect, or drop the dependency.
+The gate does not open it or follow it, and its being there changes no verdict
+and no exit code. No flag or setting brings it back. A lock that passed only
+because of it now fails, and the gate has no other way to accept an advisory:
+move to a version it does not affect, or drop the dependency.
 
 ### What `upgrade-safe` will not build
 
@@ -446,11 +447,11 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-1234 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+1279 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
 network and no access to the real cache. The two that depend on what uv does
 when told to build nothing run the real `uv`, offline and with a cache and
-settings of their own. A mutation check plants 587
+settings of their own. A mutation check plants 593
 known defects in the code, one at a time, and requires the tests to catch
 each one: to run, and to fail. Both run on every push to a `dev-NN` branch and
 every pull request into one or into main, and the gate itself runs on this

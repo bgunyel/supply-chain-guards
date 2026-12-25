@@ -45,6 +45,7 @@ is no sync to prevent.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import signal
 import subprocess
@@ -112,10 +113,12 @@ def osv_passes() -> bool:
 
     `--config` is load-bearing: without it, osv-scanner reads an
     osv-scanner.toml that stands beside the lock, so a repository could hide
-    its own advisories, with no reason and no end date. A file that is there is
-    said not to be read, and is never opened.
+    its own advisories, with no reason and no end date. Whatever of that name is
+    there, a file, a link or a directory, is said not to be read. It is never
+    opened, and a link is not followed: `Path.is_file()` follows one, and can
+    raise, which would end the command before the scan.
     """
-    if REPOSITORY_OSV_CONFIG.is_file():
+    if os.path.lexists(REPOSITORY_OSV_CONFIG):
         say(f"⚠ {REPOSITORY_OSV_CONFIG} is there and is not read.")
     code = run("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null")
     if code not in (0, 1):
