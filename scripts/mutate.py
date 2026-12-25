@@ -5,8 +5,10 @@ Run from the repository root, in its environment:
 
     uv run --group test python scripts/mutate.py
 
-Each mutant gets its own copy of src/, placed first on PYTHONPATH, so the
-working tree is never modified and mutants run in parallel. A mutant is
+Each mutant gets its own copy of src/, placed first on PYTHONPATH, with a copy
+of .github/workflows/ beside it, so the working tree is never modified and
+mutants run in parallel. A row names its file from src/supply_chain_guards/, so
+one for a workflow starts `../../.github/workflows/`. A mutant is
 caught only when the tests ran on it and some failed. The test files named for
 the mutated module run first, and the whole suite only when they do not catch
 it, so that most mutants are settled without the rest. Exit 0 when every
@@ -71,6 +73,20 @@ def python(src: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def copy_into(tmp: str) -> Path:
+    """Copy what a row can name into `tmp`, and return the copy of src/.
+
+    The workflows stand where they do from the repository's root, so that a test
+    that looks for them beside the package finds the copy.
+    """
+    src = Path(tmp) / "src"
+    shutil.copytree(ROOT / "src", src)
+    workflows = ROOT / ".github" / "workflows"
+    if workflows.is_dir():
+        shutil.copytree(workflows, Path(tmp) / ".github" / "workflows")
+    return src
+
+
 def report_of(src: Path, tests: tuple[str, ...]) -> Path:
     """Where pytest reports on these tests. Each set has its own, so none reads another's."""
     return src.parent / (REPORT if tests == ALL else f"own-{REPORT}")
@@ -111,8 +127,7 @@ def import_problem(src: Path) -> str | None:
 def unmodified_run(tests: tuple[str, ...]) -> str | None:
     """Why these tests do not pass on an unmodified copy, or None when they do."""
     with tempfile.TemporaryDirectory(prefix="unmodified-") as tmp:
-        src = Path(tmp) / "src"
-        shutil.copytree(ROOT / "src", src)
+        src = copy_into(tmp)
         proc = pytest(src, tests)
     if proc.returncode == 0:
         return None
@@ -131,8 +146,7 @@ def unmodified_problem() -> str | None:
 def check(mutant: tuple[str, str, str, str]) -> tuple[str, str]:
     mid, filename, old, new = mutant
     with tempfile.TemporaryDirectory(prefix=f"mutant-{mid}-") as tmp:
-        src = Path(tmp) / "src"
-        shutil.copytree(ROOT / "src", src)
+        src = copy_into(tmp)
         target = src / "supply_chain_guards" / filename
         text = target.read_text()
         if text.count(old) != 1:

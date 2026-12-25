@@ -213,3 +213,19 @@ def test_own_tests_that_cannot_pass_by_themselves_catch_nothing(mutate):
     another(mutate, "def test_other():\n    pass\n")
     code, out = mutate(CAUGHT)
     assert_refused(code, out)
+
+
+# --- a row for a workflow -----------------------------------------------------
+
+def test_a_row_can_plant_a_defect_in_a_workflow(mutate):
+    """A test reads it beside the package, so it sees the copy the defect is in."""
+    workflow = mutate.root / ".github" / "workflows" / "w.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("run: audit\n")
+    another(mutate, "from pathlib import Path\nimport supply_chain_guards as package\n\n"
+                    "def test_other():\n"
+                    "    root = Path(package.__file__).parents[2]\n"
+                    "    assert (root / '.github/workflows/w.yml').read_text() == 'run: audit\\n'\n")
+    code, out = mutate(("workflow", "../../.github/workflows/w.yml", "audit", "nothing"))
+    assert (code, "1 of 1 mutants caught" in out) == (0, True), out
+    assert workflow.read_text() == "run: audit\n"
