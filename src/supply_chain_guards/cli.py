@@ -12,6 +12,14 @@ command, so a fix lands once.
                   both pass, and restore uv.lock otherwise
     upgrade       upgrade with only a 7-day quarantine, bypassing both scans
 
+`audit`, `verify` and `upgrade-safe` pass an advisory that a person has
+accepted in supply-chain/accepted-advisories.toml, one advisory for one package
+at one version, with a reason and an end date, and name it on every run (see the
+README, and `advisories`). With that file there, osv-scanner reports as JSON and
+the list is printed here; a run of it that did not finish never passes. With no
+file, osv-scanner prints for itself. `audit --changed-since REF` marks each
+entry in use as added, changed or unchanged since REF.
+
 Exit codes: 0 passed; 1 the gate failed or a step it needs failed; 2 the
 command cannot run here; 75 the time budget ran out before every package
 was scanned, which is not a pass; 130 interrupted; 143 terminated. The exit
@@ -35,7 +43,7 @@ Four things the recipes did are done differently here, all on purpose:
   directories, by version: see the README.
 * osv-scanner is given an empty configuration. The recipes let it read an
   osv-scanner.toml beside the lock, so a repository could accept its own
-  advisories.
+  advisories without a word, with no reason and no end date.
 
 GuardDog runs in this process, not through `uv run guarddog-cached`. The
 recipes needed `uv run --frozen --no-sync` so that uv would not install a
@@ -52,10 +60,10 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from supply_chain_guards import guarddog_cached, sources
+from supply_chain_guards import advisories, guarddog_cached, sources
 
 LOCK = Path("uv.lock")
 BACKUP = Path("uv.lock.preupgrade")
@@ -105,7 +113,45 @@ def run(*argv: str, quiet: bool = False) -> int:
     return subprocess.run(argv, stdout=out).returncode
 
 
-def osv_passes() -> bool:
+def today() -> date:
+    """The date an entry of accepted advisories is judged on: in UTC, everywhere."""
+    return datetime.now(timezone.utc).date()
+
+
+def accepted_advisories() -> list[advisories.Entry] | None:
+    """The entries a person has committed, or None when there is no file."""
+    try:
+        return advisories.load(today())
+    except advisories.Malformed as exc:
+        say(advisories.shown(f"✗ {advisories.FILE} is malformed, so it accepts nothing and "
+                             f"nothing was scanned: {exc}"))
+        raise Stop(1)
+
+
+def accepted_at(ref: str) -> list[advisories.Entry] | None:
+    """The entries of the file as committed at `ref`, which is a commit.
+
+    None at all when `ref` has no file, so that every entry is new since then.
+    None, and said, when what it has there is malformed.
+    """
+    # ls-tree lists nothing, and exits 0, for a path that `ref` does not have.
+    listed = subprocess.run(["git", "ls-tree", ref, "--", str(advisories.FILE)],
+                            capture_output=True)
+    if listed.returncode == 0 and not listed.stdout:
+        return []
+    held = subprocess.run(["git", "cat-file", "blob", f"{ref}:./{advisories.FILE}"],
+                          capture_output=True)
+    try:
+        if held.returncode != 0:
+            raise advisories.Malformed("it cannot be read")
+        return advisories.parse(held.stdout, today())
+    except advisories.Malformed as exc:
+        say(advisories.shown(f"⚠ {advisories.FILE} at {ref} is malformed, so the entries "
+                             f"cannot be compared with it: {exc}"))
+        return None
+
+
+def osv_passes(base_ref: str | None = None) -> bool:
     """Whether osv-scanner passed the lock. Its own code is not passed on.
 
     0 is no findings and 1 is findings. After anything else there is no
@@ -118,13 +164,58 @@ def osv_passes() -> bool:
     opened, and a link is not followed: `Path.is_file()` follows one, and can
     raise, which would end the command before the scan.
     """
+    if base_ref is not None:
+        need_commit(base_ref)
+    entries = accepted_advisories()
     if os.path.lexists(REPOSITORY_OSV_CONFIG):
         say(f"⚠ {REPOSITORY_OSV_CONFIG} is there and is not read.")
-    code = run("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null")
+    command = ("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null")
+    if entries is None:
+        code = run(*command)
+    else:
+        done = subprocess.run((*command, "--format=json"), stdout=subprocess.PIPE)
+        code = done.returncode
     if code not in (0, 1):
         ending = f"was ended by signal {-code}" if code < 0 else f"exited {code}"
         say(f"✗ osv-scanner {ending}: the scan did not finish cleanly.")
+    if entries is not None and code in (0, 1):
+        return entries_pass(entries, done.stdout if code else None, base_ref)
     return code == 0
+
+
+def entries_pass(entries: list[advisories.Entry], report: bytes | None,
+                 base_ref: str | None) -> bool:
+    """Whether an entry covers every finding; each entry and finding is named.
+
+    `report` is from the run that found something, None from one that did not:
+    the verdict and what is printed come from that one run.
+    """
+    findings = []
+    if report is None:
+        say("✓ osv-scanner found no advisory.")
+    else:
+        try:
+            findings = advisories.read_report(report)
+        except advisories.Unreadable as exc:
+            say(advisories.shown("✗ osv-scanner found something, and its report cannot be "
+                                 f"read ({exc}), so nothing is accepted."))
+            return False
+    marked = {}
+    if base_ref is not None:
+        base = accepted_at(base_ref)
+        if base is not None:
+            marked = advisories.marks(entries, base, base_ref)
+    passes, lines = advisories.judge(entries, findings, today(), marked)
+    if lines:
+        say(*lines)
+    return passes
+
+
+def need_commit(ref: str) -> None:
+    """Stop unless `ref` is a commit here: nothing can be compared with it."""
+    if run("git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", quiet=True) != 0:
+        say(f"✗ {ref} is not a commit here, so what changed since it is unknown.")
+        raise Stop(2)
 
 
 def locked_at(ref: str) -> sources.Baseline | None:
@@ -135,9 +226,7 @@ def locked_at(ref: str) -> sources.Baseline | None:
     stops the command: guessing would mean scanning nothing, or everything
     without saying why.
     """
-    if run("git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", quiet=True) != 0:
-        say(f"✗ {ref} is not a commit here, so what changed since it is unknown.")
-        raise Stop(2)
+    need_commit(ref)
     if run("git", "cat-file", "-e", f"{ref}:./{LOCK}", quiet=True) != 0:
         return None
     try:
@@ -246,7 +335,7 @@ def unfinished_note() -> None:
 def audit(args: argparse.Namespace) -> int:
     need("osv-scanner")
     need_lock()
-    return 0 if osv_passes() else 1
+    return 0 if osv_passes(args.changed_since) else 1
 
 
 def scan(args: argparse.Namespace) -> int:
@@ -276,6 +365,8 @@ def upgrade_safe(args: argparse.Namespace) -> int:
             f"  (mv {BACKUP} {LOCK}) or delete it, and run again.")
         return 2
 
+    # Before anything is resolved: a malformed file stops the command here.
+    accepted_advisories()
     shutil.copy2(LOCK, BACKUP)
     try:
         return _upgrade_candidate(args)
@@ -309,7 +400,8 @@ def _upgrade_candidate(args: argparse.Namespace) -> int:
     if not osv_passes():
         say("", "✗ Candidate fails OSV/GHSA scan.",
             "  Skip an affected package: uv lock --upgrade-package <other> ...",
-            "  Or pin a safe version in pyproject.toml and run upgrade-safe again.")
+            "  Or pin a safe version in pyproject.toml and run upgrade-safe again.",
+            f"  A person can also accept an advisory, in {advisories.FILE}: see the README.")
         return 1
 
     say("→ Tier 2 — GuardDog static analysis on candidate deps (cached)...")
@@ -372,6 +464,12 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
                 help="kill any one GuardDog scan, or git fetch, after SECONDS (default "
                      f"{guarddog_cached.SCAN_TIMEOUT_SECONDS:g}; 0 waits forever, though "
                      "no one git call ever does)")
+        if name == "audit":
+            sub.add_argument(
+                "--changed-since", metavar="REF",
+                help="mark each accepted advisory as added, changed or unchanged since "
+                     "REF, such as a pull request's base branch; the whole lock is "
+                     "audited all the same")
         if name == "scan":
             sub.add_argument(
                 "--changed-since", metavar="REF",

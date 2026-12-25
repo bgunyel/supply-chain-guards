@@ -38,7 +38,7 @@ In the root of a repository with a `uv.lock`:
 
 | Command | What it does |
 |---|---|
-| `supply-chain-guards audit` | OSV/GHSA advisories against the committed `uv.lock` |
+| `supply-chain-guards audit` | OSV/GHSA advisories against the committed `uv.lock`, less those [accepted](#accepting-an-advisory) |
 | `supply-chain-guards scan` | GuardDog on every package in `uv.lock`, through the cache |
 | `supply-chain-guards verify` | `audit`, then `scan` |
 | `supply-chain-guards upgrade-safe` | Resolve an upgrade with builds turned off, run both scans on the candidate, adopt it only if both pass |
@@ -74,6 +74,75 @@ verify:       ; supply-chain-guards verify
 upgrade-safe: ; supply-chain-guards upgrade-safe
 ```
 
+### Accepting an advisory
+
+`audit`, `verify` and `upgrade-safe` fail on an advisory that osv-scanner
+reports, so one with no fix you can take blocks every upgrade, one that removes
+something worse included. A person can accept it, in a file committed to the
+repository, `supply-chain/accepted-advisories.toml`:
+
+```toml
+schema = 1
+
+[[accepted]]
+id = "GHSA-rr9w-vmjp-9cg9"
+package = "pillow"
+version = "13.0.0"
+reason = "Nothing in this lock uses ImageMath."
+accepted = 2026-12-22
+expires = 2027-03-22
+```
+
+**Who accepts.** A person. An agent may propose an entry in a pull request, and
+the person who merges it accepts the advisory. **That reviewed merge is the only
+control.** The tool cannot tell who wrote an entry, no guard stops an agent from
+editing this file yet, and a local run applies an entry that is not committed.
+The tool never writes to the file.
+
+**What an entry covers.** One advisory, for one package at one version.
+
+- `id` is any ID of the advisory, GHSA, PYSEC or CVE, as osv-scanner lists them.
+- The package name is compared canonically (`Foo_Bar` is `foo-bar`), and the
+  version exactly as `uv.lock` has it.
+- Another version, another advisory of the package, or the same advisory for
+  another package is refused.
+- An advisory that has a fixed version can be accepted too, because a fix cannot
+  always be taken. The run names the version, so that the entry gets removed.
+
+**Dates.** `accepted` and `expires` are TOML dates, and today is the date in UTC.
+`accepted` is not in the future. `expires` is the last day the entry works: not
+before `accepted`, and at most 90 days after it. To renew an entry, open a new
+pull request with a new `accepted` date and a reason that still holds.
+
+`upgrade-safe` compares the entries with the candidate lock. An advisory that the
+current lock has too is refused there like any other, unless an entry covers
+it.
+
+| Entry or file | What the run does |
+|---|---|
+| Malformed | fails and says why, even if the lock has no advisory |
+| Expired | reports it, and fails only if its advisory is still in the lock |
+| Unused: matches nothing osv-scanner found | reports it, so that you remove it; does not fail |
+
+The file is malformed when it cannot be read, is not UTF-8 or is not TOML; when
+`schema` is missing or is not 1; when a field is missing, unknown or of the
+wrong type; when a string is empty, or `reason` is longer than one line; when a
+date breaks a rule above; or when two entries have the same `id`, `package` and
+`version`. One malformed entry fails the whole file.
+
+**What a run says.** With the file there, the gate asks osv-scanner for a report
+and prints its own list in place of osv-scanner's table. When the scan finishes,
+every entry is named, with its reason and end date, and so is every advisory
+nothing covers, with an entry ready to paste. Its `reason` is empty, so it is
+malformed until a person writes one. **For the first advisory, commit a file that holds only
+`schema = 1`** to get that list. With no file, osv-scanner prints as before.
+
+An entry never passes a scan that did not finish: osv-scanner ending in anything
+but 0 or 1, or in 1 with a report that is empty, cannot be read or names no
+advisory, fails whatever is accepted.
+
+`scan` and `upgrade` do not read the file.
+
 ### A repository's `osv-scanner.toml` is not read
 
 osv-scanner takes its configuration from an `osv-scanner.toml` beside the lock,
@@ -89,8 +158,9 @@ fails:
 
 The gate does not open it or follow it, and its being there changes no verdict
 and no exit code. No flag or setting brings it back. A lock that passed only
-because of it now fails, and the gate has no other way to accept an advisory:
-move to a version it does not affect, or drop the dependency.
+because of it now fails. Move to a version the advisory does not affect, drop
+the dependency, or [accept the advisory](#accepting-an-advisory) where the gate
+says so on every run.
 
 ### What `upgrade-safe` will not build
 
@@ -349,6 +419,13 @@ take minutes per package), and on other events the whole lock. The check is
 named `supply-chain`. A waiver written on a laptop does not reach CI, so a
 finding waived there still fails the check.
 
+[Accepted advisories](#accepting-an-advisory) do reach CI, being committed. On a
+pull request, each entry in use is marked as added, changed or unchanged against
+the base branch, so that a reviewer sees what the pull request accepts
+(`audit --changed-since REF`). The mark changes no verdict. With no file on the
+base branch every entry is added, and if the base branch's file is malformed the
+output says that they cannot be compared.
+
 **After moving from 0.1.x, run one full `supply-chain-guards scan`.** Those
 releases did not scan what was locked only for an extra or a workspace member.
 Such a package already on the base branch is not new to a pull request, so no
@@ -447,15 +524,15 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-1279 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+1601 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
 network and no access to the real cache. The two that depend on what uv does
 when told to build nothing run the real `uv`, offline and with a cache and
-settings of their own. A mutation check plants 593
-known defects in the code, one at a time, and requires the tests to catch
-each one: to run, and to fail. Both run on every push to a `dev-NN` branch and
-every pull request into one or into main, and the gate itself runs on this
-repository's own lock.
+settings of their own. A mutation check plants 738
+known defects in the code and the workflow, one at a time, and requires the
+tests to catch each one: to run, and to fail. Both run on every push to a
+`dev-NN` branch and every pull request into one or into main, and the gate
+itself runs on this repository's own lock.
 
 ## Requirements
 
