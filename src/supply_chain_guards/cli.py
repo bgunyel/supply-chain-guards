@@ -17,7 +17,7 @@ command cannot run here; 75 the time budget ran out before every package
 was scanned, which is not a pass; 130 interrupted; 143 terminated. The exit
 codes of osv-scanner and uv are not passed on.
 
-Three things the recipes did are done differently here, all on purpose:
+Four things the recipes did are done differently here, all on purpose:
 
 * The flattened requirements go to a private temporary directory, unique to
   each run, rather than to a fixed `tmp/flat-requirements.txt`. The recipes
@@ -33,6 +33,9 @@ Three things the recipes did are done differently here, all on purpose:
   dependency that needs one is refused. The recipe's `uv lock` built it, which
   ran its code before either scan had read it. uv still builds some local
   directories, by version: see the README.
+* osv-scanner is given an empty configuration. The recipes let it read an
+  osv-scanner.toml beside the lock, so a repository could accept its own
+  advisories.
 
 GuardDog runs in this process, not through `uv run guarddog-cached`. The
 recipes needed `uv run --frozen --no-sync` so that uv would not install a

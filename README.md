@@ -65,6 +65,15 @@ lock stays. A run that is killed outright, or whose terminal closes, restores
 nothing: `uv.lock` may then hold the unscanned candidate, with the lock from
 before it in `uv.lock.preupgrade`.
 
+A repository's Makefile can keep its targets as thin wrappers:
+
+```make
+audit:        ; supply-chain-guards audit
+scan:         ; supply-chain-guards scan
+verify:       ; supply-chain-guards verify
+upgrade-safe: ; supply-chain-guards upgrade-safe
+```
+
 ### A repository's `osv-scanner.toml` is not read
 
 osv-scanner takes its configuration from an `osv-scanner.toml` beside the lock,
@@ -79,16 +88,8 @@ whether the scan passes or fails:
 
 The gate does not open the file, and its being there changes no verdict and no
 exit code. No flag or setting brings it back. A lock that passed only because of
-it now fails: upgrade the package, or pin a safe version.
-
-A repository's Makefile can keep its targets as thin wrappers:
-
-```make
-audit:        ; supply-chain-guards audit
-scan:         ; supply-chain-guards scan
-verify:       ; supply-chain-guards verify
-upgrade-safe: ; supply-chain-guards upgrade-safe
-```
+it now fails, and the gate has no other way to accept an advisory: move to a
+version it does not affect, or drop the dependency.
 
 ### What `upgrade-safe` will not build
 
