@@ -457,13 +457,13 @@ MUTANTS += [
     # --- every way to fail: only exit 1 noticed ---
     ("audit-fails-only-on-1", "cli.py",
      "    return 0 if osv_passes() else 1\n",
-     '    return int(run("osv-scanner", f"--lockfile={LOCK}") == 1)\n'),
+     '    return int(run("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null") == 1)\n'),
     ("verify-stops-only-on-osv-1", "cli.py",
      "    if not osv_passes():\n        return 1\n",
-     '    if run("osv-scanner", f"--lockfile={LOCK}") == 1:\n        return 1\n'),
+     '    if run("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null") == 1:\n        return 1\n'),
     ("candidate-fails-only-on-osv-1", "cli.py",
      '    if not osv_passes():\n        say("", "✗ Candidate',
-     '    if run("osv-scanner", f"--lockfile={LOCK}") == 1:\n        say("", "✗ Candidate'),
+     '    if run("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null") == 1:\n        say("", "✗ Candidate'),
     ("candidate-fails-only-on-guarddog-1", "cli.py",
      '    if status != 0:\n        say("", "✗ Candidate fails GuardDog',
      '    if status == 1:\n        say("", "✗ Candidate fails GuardDog'),
@@ -491,10 +491,10 @@ MUTANTS += [
     # --- every way to fail: a tool killed by a signal, a negative exit ---
     ("verify-passes-a-killed-osv", "cli.py",
      "    if not osv_passes():\n        return 1\n",
-     '    if run("osv-scanner", f"--lockfile={LOCK}") > 0:\n        return 1\n'),
+     '    if run("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null") > 0:\n        return 1\n'),
     ("candidate-passes-a-killed-osv", "cli.py",
      '    if not osv_passes():\n        say("", "✗ Candidate',
-     '    if run("osv-scanner", f"--lockfile={LOCK}") > 0:\n        say("", "✗ Candidate'),
+     '    if run("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null") > 0:\n        say("", "✗ Candidate'),
     ("killed-guarddog-passes", "guarddog_cached.py",
      "if proc.returncode != 0:", "if proc.returncode > 0:"),
     ("killed-version-check-passes", "guarddog_cached.py",
@@ -528,10 +528,10 @@ MUTANTS += [
     # --- a tool's own exit code passed on, or not told apart ---
     ("audit-passes-osvs-exit", "cli.py",
      "    return 0 if osv_passes() else 1\n",
-     '    return run("osv-scanner", f"--lockfile={LOCK}")\n'),
+     '    return run("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null")\n'),
     ("verify-passes-osvs-exit", "cli.py",
      "    if not osv_passes():\n        return 1\n",
-     '    status = run("osv-scanner", f"--lockfile={LOCK}")\n'
+     '    status = run("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null")\n'
      "    if status != 0:\n        return status\n"),
     ("upgrade-passes-uvs-exit", "cli.py",
      "    return 0 if status == 0 else 1\n",
@@ -1712,4 +1712,43 @@ MUTANTS += [
      '            "  wheels, or that building is disabled, that is on purpose:",\n'
      '            "  a build runs the package\'s code before either scan has read it.")\n'
      '        say("", "✗ Candidate fails OSV/GHSA scan.",\n'),
+]
+
+MUTANTS += [
+    # --- a repository's osv-scanner.toml ---
+    ("repository-osv-config-read", "cli.py",
+     ', "--config=/dev/null")', ")"),
+    ("repository-osv-config-not-said", "cli.py",
+     '        say(f"⚠ {REPOSITORY_OSV_CONFIG} is there and is not read.")\n',
+     "        pass\n"),
+    ("osv-config-said-to-be-there-when-not", "cli.py",
+     "    if os.path.lexists(REPOSITORY_OSV_CONFIG):\n", "    if True:\n"),
+    ("repository-osv-config-quoted", "cli.py",
+     'is there and is not read.")\n',
+     'is there and is not read.", REPOSITORY_OSV_CONFIG.read_text())\n'),
+    ("repository-osv-config-fails-the-scan", "cli.py",
+     "    return code == 0\n",
+     "    return code == 0 and not os.path.lexists(REPOSITORY_OSV_CONFIG)\n"),
+    ("repository-osv-config-read-when-there", "cli.py",
+     '"--config=/dev/null")',
+     '*([] if os.path.lexists(REPOSITORY_OSV_CONFIG) else ["--config=/dev/null"]))'),
+    # What is asked about the path: the entry itself, whatever it is. is_file()
+    # follows a link and can raise.
+    ("osv-config-asked-is-file", "cli.py",
+     "    if os.path.lexists(REPOSITORY_OSV_CONFIG):\n",
+     "    if REPOSITORY_OSV_CONFIG.is_file():\n"),
+    ("osv-config-link-followed", "cli.py",
+     "    if os.path.lexists(REPOSITORY_OSV_CONFIG):\n",
+     "    if os.path.exists(REPOSITORY_OSV_CONFIG):\n"),
+    ("osv-config-link-not-said", "cli.py",
+     "    if os.path.lexists(REPOSITORY_OSV_CONFIG):\n",
+     "    if os.path.lexists(REPOSITORY_OSV_CONFIG) and not REPOSITORY_OSV_CONFIG.is_symlink():\n"),
+    ("osv-config-directory-not-said", "cli.py",
+     "    if os.path.lexists(REPOSITORY_OSV_CONFIG):\n",
+     "    if os.path.lexists(REPOSITORY_OSV_CONFIG) and not os.path.isdir(REPOSITORY_OSV_CONFIG):\n"),
+    ("osv-config-empty-file-not-said", "cli.py",
+     "    if os.path.lexists(REPOSITORY_OSV_CONFIG):\n",
+     "    if os.path.lexists(REPOSITORY_OSV_CONFIG) and not (\n"
+     "            os.path.isfile(REPOSITORY_OSV_CONFIG)\n"
+     "            and not os.path.getsize(REPOSITORY_OSV_CONFIG)):\n"),
 ]

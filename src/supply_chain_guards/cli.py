@@ -17,7 +17,7 @@ command cannot run here; 75 the time budget ran out before every package
 was scanned, which is not a pass; 130 interrupted; 143 terminated. The exit
 codes of osv-scanner and uv are not passed on.
 
-Three things the recipes did are done differently here, all on purpose:
+Four things the recipes did are done differently here, all on purpose:
 
 * The flattened requirements go to a private temporary directory, unique to
   each run, rather than to a fixed `tmp/flat-requirements.txt`. The recipes
@@ -33,6 +33,9 @@ Three things the recipes did are done differently here, all on purpose:
   dependency that needs one is refused. The recipe's `uv lock` built it, which
   ran its code before either scan had read it. uv still builds some local
   directories, by version: see the README.
+* osv-scanner is given an empty configuration. The recipes let it read an
+  osv-scanner.toml beside the lock, so a repository could accept its own
+  advisories.
 
 GuardDog runs in this process, not through `uv run guarddog-cached`. The
 recipes needed `uv run --frozen --no-sync` so that uv would not install a
@@ -42,6 +45,7 @@ is no sync to prevent.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import signal
 import subprocess
@@ -55,6 +59,8 @@ from supply_chain_guards import guarddog_cached, sources
 
 LOCK = Path("uv.lock")
 BACKUP = Path("uv.lock.preupgrade")
+#: The configuration osv-scanner would take from beside the lock. It is not read.
+REPOSITORY_OSV_CONFIG = LOCK.with_name("osv-scanner.toml")
 
 #: How old a release must be before `upgrade` will take it.
 QUARANTINE = timedelta(days=7)
@@ -104,8 +110,17 @@ def osv_passes() -> bool:
 
     0 is no findings and 1 is findings. After anything else there is no
     verdict to read, and the output says so without guessing at a cause.
+
+    `--config` is load-bearing: without it, osv-scanner reads an
+    osv-scanner.toml that stands beside the lock, so a repository could hide
+    its own advisories, with no reason and no end date. Whatever of that name is
+    there, a file, a link or a directory, is said not to be read. It is never
+    opened, and a link is not followed: `Path.is_file()` follows one, and can
+    raise, which would end the command before the scan.
     """
-    code = run("osv-scanner", f"--lockfile={LOCK}")
+    if os.path.lexists(REPOSITORY_OSV_CONFIG):
+        say(f"⚠ {REPOSITORY_OSV_CONFIG} is there and is not read.")
+    code = run("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null")
     if code not in (0, 1):
         ending = f"was ended by signal {-code}" if code < 0 else f"exited {code}"
         say(f"✗ osv-scanner {ending}: the scan did not finish cleanly.")
