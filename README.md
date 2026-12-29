@@ -485,8 +485,8 @@ Then, once per clone, after accepting the folder's trust dialog:
 claude plugin install supply-chain-guards@supply-chain-guards --scope project
 ```
 
-It depends on agent-guards `^0.2`, which the install brings with it and adds
-to `enabledPlugins`. **Both marketplaces have to be declared.** Without
+It depends on agent-guards `>=0.2 <0.4`, which the install brings with it and
+adds to `enabledPlugins`. **Both marketplaces have to be declared.** Without
 agent-guards', the install still reports success, warns that the dependency
 was not installed, and leaves supply-chain-guards unable to load.
 
@@ -495,7 +495,7 @@ install takes the dependency from the copy already on disk without fetching
 it. A copy older than agent-guards 0.2 gives agent-guards 0.1.0, and the
 install still reports success, but supply-chain-guards does not load:
 `claude plugin list` shows it failed, with `Requires "agent-guards@agent-guards"
-^0.2, installed 0.1.0`. Update that copy and install again:
+>=0.2 <0.4, installed 0.1.0`. Update that copy and install again:
 
 ```bash
 claude plugin marketplace update agent-guards
