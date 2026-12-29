@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from conftest import clean_report, risk
+from conftest import NOT_RISKS, clean_report, risk
 from supply_chain_guards import guarddog_cached as gc
 from supply_chain_guards import guarddog_review as gr
 
@@ -127,6 +127,27 @@ def test_unreadable_reports_are_returned_not_skipped(isolated_cache):
     assert reasons["anonymous.json"] == f"no {gc.REPORT_PROVENANCE_KEY}.cache_key"
 
 
+@pytest.mark.parametrize("bad, reason", [
+    *((bad, "'risks' is missing or not a list") for bad in (None, {}, "threat-x")),
+    *((bad, "'risks' holds something that is not an object")
+      for bad in (*([item] for item in NOT_RISKS), [risk("low"), "threat-x"])),
+])
+def test_a_report_whose_risks_cannot_be_judged_is_unreadable(bad, reason):
+    """It can come from outside the wrapper, or from a version that stored it."""
+    path = store("odd", "1.0", clean_report("odd", risks=bad))
+    store("p", "1.0", finding_report("p", risk("high")))
+    reports, unreadable = gr.stored_reports()
+    assert [r.key for r in reports] == ["p==1.0@2.9.0"]
+    assert unreadable == [(path, reason)]
+
+
+def test_a_report_without_risks_is_unreadable():
+    report = clean_report("odd")
+    del report["risks"]
+    path = store("odd", "1.0", report)
+    assert gr.stored_reports() == ([], [(path, "'risks' is missing or not a list")])
+
+
 def test_the_key_comes_from_the_report_not_its_filename():
     """A filename is sanitised, so it can differ from the key it was made from."""
     path = store("evil", "1.0/x", finding_report("evil", risk("high")))
@@ -190,6 +211,51 @@ def test_listing_reports_counts_and_unreadable_files(isolated_cache, capsys):
     assert "2 stored reports · 1 with findings · 1 awaiting review" in out
     assert "1 report(s) could not be read" in out
     assert "p==1.0@2.9.0  ← fails the gate" in out
+
+
+@pytest.mark.parametrize("flags", [(), ("--all",)])
+def test_every_unreadable_file_is_listed_with_its_own_reason(isolated_cache, capsys, flags):
+    reports_dir = isolated_cache / "reports"
+    reports_dir.mkdir(parents=True)
+    (reports_dir / "a.json").write_text("[]")
+    (reports_dir / "b.json").write_text(json.dumps(clean_report("b")))
+    (reports_dir / "c.json").write_text(json.dumps(
+        clean_report("c", risks=None, **{gc.REPORT_PROVENANCE_KEY: {"cache_key": "c"}})))
+    (reports_dir / "d.json").write_text("{")
+    assert gr.main(["guarddog-review", *flags]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    at = lines.index("⚠ 4 report(s) could not be read:")
+    assert lines[at + 1:at + 4] == [
+        "    a.json: not a JSON object",
+        f"    b.json: no {gc.REPORT_PROVENANCE_KEY}.cache_key",
+        "    c.json: 'risks' is missing or not a list"]
+    assert lines[at + 4].startswith("    d.json: Expecting property name")
+
+
+@pytest.mark.parametrize("flags", [(), ("--all",)])
+def test_every_report_is_listed_with_everything_it_matched(capsys, flags):
+    """Those that fail the gate and those that do not, down to one with only low
+    findings. Each finding, located or not, and each text it matched."""
+    matched = {
+        "threat-network-exfiltration": [
+            {"match": "post("}, {"match": "send("}, {"match": "put("}],
+        "z-rule": [{"match": "eval("}],
+        "m-rule": [{"match": "exec("}]}
+    reports = [("p", "high", "  ← fails the gate"), ("q", "high", "  ← fails the gate"),
+               ("r", "medium", ""), ("s", "medium", ""), ("t", "low", "")]
+    for name, severity, _ in reports:
+        store(name, "1.0", finding_report(
+            name, risk(severity), risk("low", rule="z-rule"),
+            risk("low", rule="m-rule", location=""), results=matched))
+    assert gr.main(["guarddog-review", *flags]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    for name, severity, mark in reports:
+        at = lines.index(f"  {name}==1.0@2.9.0{mark}")
+        assert lines[at + 1:at + 4] == [
+            "      m-rule [low] matched 'exec(' — sends data out",
+            f"      threat-network-exfiltration [{severity}] at pkg/net.py:12 "
+            "matched 'post(', 'put(', 'send('",
+            "      z-rule [low] at pkg/net.py:12 matched 'eval('"]
 
 
 def test_recording_a_waiver_does_not_write_one(isolated_cache, capsys):
