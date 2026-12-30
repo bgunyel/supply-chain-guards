@@ -1,0 +1,282 @@
+"""The private copy under the real `uv`: the same candidate, and nothing planted.
+
+What is at stake is what uv reads, so uv is not faked. It runs with no network
+beyond this machine, on a cache and settings of the test's own, and the
+scanners are the fakes.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from conftest import REAL_UV, wheel, write
+from supply_chain_guards import cli
+
+LOCK_BEFORE = 'version = 1\nrequires-python = ">=3.8"\n'
+LOCK = ["uv", "lock", "--upgrade", "--no-build", "--binary"]
+
+
+def project(name: str, more: str = "", requires: str = 'requires-python = ">=3.13"\n') -> str:
+    return f'[project]\nname = "{name}"\nversion = "1.0"\n{requires}{more}'
+
+
+@pytest.fixture
+def temporary(tmp_path, monkeypatch) -> Path:
+    folder = tmp_path / "temporary"
+    folder.mkdir()
+    monkeypatch.setenv("TMPDIR", str(folder))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    return folder
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch, real_uv, guarddog, temporary) -> Path:
+    root = tmp_path / "up" / "repo"
+    root.mkdir(parents=True)
+    write(root, {"uv.lock": LOCK_BEFORE, "pyproject.toml": project("the-project")})
+    monkeypatch.chdir(root)
+    return root
+
+
+def as_in_the_repository(repo: Path) -> str:
+    """The candidate today's command would make: uv run in the repository."""
+    before = (repo / "uv.lock").read_bytes()
+    subprocess.run(LOCK, cwd=repo, check=True, capture_output=True)
+    made = (repo / "uv.lock").read_text()
+    (repo / "uv.lock").write_bytes(before)
+    return made
+
+
+def scanned(tools) -> str:
+    [osv] = tools.calls("osv-scanner")
+    return osv["lockfile"]
+
+
+def test_a_member_an_editable_path_and_a_wheel_give_the_same_candidate(
+        repo, tools, monkeypatch, capsys):
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    wheel(repo / "dist", "wheeled", "1.0")
+    write(repo, {
+        "pyproject.toml": project("the-project", """
+dependencies = ["one", "two", "wheeled", "rooted"]
+[tool.uv]
+no-index = true
+[tool.uv.sources]
+one = { workspace = true }
+two = { path = "libs/two", editable = true }
+wheeled = { path = "dist/wheeled-1.0-py3-none-any.whl" }
+[tool.uv.workspace]
+members = ["members/*"]
+""").replace('"rooted"', '"rooted @ file:///${PROJECT_ROOT}/libs/rooted"'),
+        "members/one/pyproject.toml": project("one"),
+        "libs/two/pyproject.toml": project("two"),
+        "libs/rooted/pyproject.toml": project("rooted")})
+    expected = as_in_the_repository(repo)
+    assert 'editable = "libs/two"' in expected and "wheeled" in expected
+    # Neither path source is scanned, so this candidate is not adopted.
+    assert cli.main(["upgrade-safe"]) == 1
+    assert scanned(tools) == expected
+    assert "INCOMPLETE" in capsys.readouterr().out
+    assert (repo / "uv.lock").read_text() == LOCK_BEFORE
+
+
+def member_of(repo: Path, monkeypatch) -> str:
+    """A project whose candidate needs nothing from outside: one workspace member."""
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    write(repo, {"pyproject.toml": project("the-project", '[tool.uv.workspace]\n'
+                                                          'members = ["members/*"]\n'),
+                 "members/one/pyproject.toml": project("one")})
+    return as_in_the_repository(repo)
+
+
+def while_scanning(monkeypatch, repo: Path) -> list[str]:
+    """The repository's own lock at the moment the advisory scan runs."""
+    seen: list[str] = []
+    real = cli.osv_passes
+
+    def look(*args):
+        seen.append((repo / "uv.lock").read_text())
+        return real(*args)
+
+    monkeypatch.setattr(cli, "osv_passes", look)
+    return seen
+
+
+@pytest.mark.parametrize("name", ["UV_PROJECT", "UV_WORKING_DIR"])
+def test_uv_sent_to_the_repository_still_locks_in_the_copy(repo, tools, monkeypatch, name):
+    expected = member_of(repo, monkeypatch)
+    monkeypatch.setenv(name, str(repo))
+    seen = while_scanning(monkeypatch, repo)
+    assert cli.main(["upgrade-safe"]) == 0
+    assert seen == [LOCK_BEFORE]
+    assert scanned(tools) == expected == (repo / "uv.lock").read_text()
+
+
+def test_a_workspace_above_the_copy_is_not_read(repo, tools, monkeypatch, temporary):
+    expected = member_of(repo, monkeypatch)
+    above = '[project]\nname = "planted"\nversion = "1"\n[tool.uv.workspace]\nmembers = ["*/*"]\n'
+    write(temporary, {"pyproject.toml": above})
+    # What uv does with it where nothing stands between: it locks up there.
+    write(temporary, {"open/project/pyproject.toml": project("control")})
+    subprocess.run(LOCK, cwd=temporary / "open" / "project", check=True, capture_output=True)
+    assert (temporary / "uv.lock").exists()
+    assert not (temporary / "open" / "project" / "uv.lock").exists()
+    (temporary / "uv.lock").unlink()
+
+    assert cli.main(["upgrade-safe"]) == 0
+    assert scanned(tools) == expected
+    assert not (temporary / "uv.lock").exists()
+    assert (temporary / "pyproject.toml").read_text() == above
+
+
+def test_settings_above_the_copy_are_not_read(repo, tools, temporary, local_index):
+    """A project with no uv settings of its own, the user's naming its index."""
+    local_index("aaa", "1.0")
+    index = local_index("aaa", "2.0")
+    write(Path(os.environ["XDG_CONFIG_HOME"]),
+          {"uv/uv.toml": f'[[index]]\nurl = "{index}"\ndefault = true\n'})
+    write(repo, {"pyproject.toml": project("the-project", 'dependencies = ["aaa"]\n')})
+    expected = as_in_the_repository(repo)
+    assert "aaa-2.0" in expected
+    planted = '[[index]]\nurl = "http://127.0.0.1:9/planted"\ndefault = true\n'
+    write(temporary, {"uv.toml": planted})
+    # Read where nothing stands between.
+    write(temporary, {"open/pyproject.toml": project("control", 'dependencies = ["aaa"]\n')})
+    control = subprocess.run(LOCK, cwd=temporary / "open", capture_output=True, text=True,
+                             env=dict(os.environ, UV_HTTP_RETRIES="0"))
+    assert control.returncode != 0 and "127.0.0.1:9" in control.stderr
+
+    assert cli.main(["upgrade-safe"]) == 1  # the index is not PyPI, so it is not scanned
+    assert scanned(tools) == expected
+
+
+# --- the Python -----------------------------------------------------------------
+
+def found(*argv: str) -> str:
+    done = subprocess.run([REAL_UV, "python", "find", "--system", *argv], cwd="/",
+                          capture_output=True, text=True,
+                          env=dict(os.environ, UV_PYTHON_DOWNLOADS="never"))
+    return done.stdout.strip()
+
+
+def minor(python: str) -> str:
+    return subprocess.run(
+        [python, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
+        capture_output=True, text=True, check=True).stdout.strip()
+
+
+def two_pythons() -> tuple[str, str]:
+    """The minor version uv takes by itself here, and another this machine has."""
+    default = minor(found())
+    for other in ("3.14", "3.13", "3.12", "3.11", "3.10", "3.9", "3.8"):
+        if other != default and found(other):
+            return default, other
+    pytest.skip(f"this machine has no Python but {default}, so which one uv takes "
+                f"cannot be told: the case is not tested here")
+
+
+def venv(where: Path, version: str) -> None:
+    subprocess.run(["uv", "venv", "-q", "-p", version, str(where)], check=True,
+                   capture_output=True)
+
+
+PYTHON_CASES = ["a-venv", "a-pin", "a-pin-over-a-venv", "VIRTUAL_ENV", "a-venv-further-up",
+                "UV_PROJECT_ENVIRONMENT", "UV_PROJECT_ENVIRONMENT-relative",
+                "UV_PROJECT_ENVIRONMENT-not-there", "UV_PYTHON-over-a-venv"]
+
+
+@pytest.mark.parametrize("case", PYTHON_CASES)
+def test_the_python_is_the_one_uv_lock_takes_in_the_repository(repo, tools, monkeypatch,
+                                                               tmp_path, case):
+    """With no requires-python, the interpreter decides it."""
+    default, other = two_pythons()
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    write(repo, {"pyproject.toml": project("the-project", requires="")})
+    takes = other
+    if case == "a-venv":
+        venv(repo / ".venv", other)
+    elif case == "a-pin":
+        write(repo, {".python-version": f"{other}\n"})
+    elif case == "a-pin-over-a-venv":
+        venv(repo / ".venv", default)
+        write(repo, {".python-version": f"{other}\n"})
+    elif case == "VIRTUAL_ENV":
+        venv(tmp_path / "active", other)
+        monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "active"))
+        takes = default
+    elif case == "a-venv-further-up":
+        venv(repo.parent / ".venv", other)
+        takes = default
+    elif case == "UV_PROJECT_ENVIRONMENT":
+        venv(tmp_path / "environment", other)
+        monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(tmp_path / "environment"))
+    elif case == "UV_PROJECT_ENVIRONMENT-relative":
+        venv(repo / "environment", other)
+        monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "environment")
+    elif case == "UV_PROJECT_ENVIRONMENT-not-there":
+        venv(repo / ".venv", other)
+        monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(tmp_path / "not-there"))
+        takes = default
+    else:
+        venv(repo / ".venv", default)
+        monkeypatch.setenv("UV_PYTHON", other)
+    expected = as_in_the_repository(repo)
+    assert f'requires-python = ">={takes}"' in expected
+    assert cli.main(["upgrade-safe"]) == 0
+    assert scanned(tools) == expected == (repo / "uv.lock").read_text()
+
+
+@pytest.mark.parametrize("set_by", ["UV_MANAGED_PYTHON", "UV_PYTHON_PREFERENCE",
+                                    "the-project", "the-project's-uv-toml", "the-user"])
+def test_an_environment_uv_lock_passes_over_is_passed_over(repo, tools, monkeypatch, set_by):
+    """One made from a system Python, where only uv's own Pythons are wanted."""
+    managed = subprocess.run([REAL_UV, "python", "dir"], capture_output=True,
+                             text=True).stdout.strip()
+    default, _ = two_pythons()
+    system = next((path for path in ("/usr/bin/python3", "/usr/local/bin/python3")
+                   if os.path.exists(path) and minor(path) != default
+                   and not os.path.realpath(path).startswith(managed)), None)
+    if system is None or not os.path.realpath(found()).startswith(os.path.realpath(managed)):
+        pytest.skip("this machine has no system Python beside one of uv's own, of another "
+                    "version: the case is not tested here")
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    write(repo, {"pyproject.toml": project("the-project", requires="")})
+    venv(repo / ".venv", system)
+    setting = 'python-preference = "only-managed"\n'
+    if set_by == "the-project":
+        write(repo, {"pyproject.toml": project("the-project", "[tool.uv]\n" + setting,
+                                               requires="")})
+    elif set_by == "the-project's-uv-toml":
+        write(repo, {"uv.toml": setting})
+    elif set_by == "the-user":
+        write(Path(os.environ["XDG_CONFIG_HOME"]), {"uv/uv.toml": setting})
+    else:
+        monkeypatch.setenv(set_by, "1" if set_by == "UV_MANAGED_PYTHON" else "only-managed")
+    expected = as_in_the_repository(repo)
+    assert f'requires-python = ">={minor(system)}"' not in expected
+    # The sync makes a new environment, the old one being passed over by it too.
+    assert cli.main(["upgrade-safe"]) == 0
+    assert scanned(tools) == expected
+
+
+# --- the sync -----------------------------------------------------------------------
+
+def test_a_lock_that_does_not_fit_is_not_rewritten_by_the_sync(repo, tools, monkeypatch,
+                                                              capsys):
+    expected = member_of(repo, monkeypatch)
+    real = cli.private_copy.adopt
+
+    def adopt_then_change(lock: Path, content: bytes) -> None:
+        real(lock, content)
+        write(repo, {"pyproject.toml": project("the-project", 'dependencies = ["one"]\n'
+                                               "[tool.uv.sources]\none = { workspace = true }\n"
+                                               '[tool.uv.workspace]\nmembers = ["members/*"]\n')})
+
+    monkeypatch.setattr(cli.private_copy, "adopt", adopt_then_change)
+    assert cli.main(["upgrade-safe"]) == 1
+    assert (repo / "uv.lock").read_text() == expected
+    assert "uv sync failed" in capsys.readouterr().out

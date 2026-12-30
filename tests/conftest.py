@@ -7,19 +7,24 @@ ask for fails, whether or not the machine has one, and the first three are
 replaced on PATH by small scripts that do what a test's plan tells them to and
 log every call, so a test can assert what was run as well as what came out.
 `git` is the real one: a git server is a directory of bare repositories behind
-a fake `ssh`. In test_cli_build.py `uv` is the real one too, put ahead of the
-fake by the test that asks for it.
+a fake `ssh`. In test_cli_build.py and test_private_copy_uv.py `uv` is the real
+one too, put ahead of the fake by the test that asks for it.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import threading
+import zipfile
 from contextlib import contextmanager
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -91,9 +96,10 @@ else:
 leave(item.get("exit", 0))
 """
 
-# A generic stand-in for `uv` and `osv-scanner`: it logs its arguments, the
-# working directory's uv.lock and the file that --lockfile names, then does what
-# the plan says for the first plan key that prefixes its arguments.
+# A generic stand-in for `uv` and `osv-scanner`: it logs its arguments, where it
+# ran, the working directory's uv.lock, the file that --lockfile names and the
+# variables that say where uv works, then does what the plan says for the first
+# plan key that prefixes its arguments.
 FAKE_TOOL = LEAVE + """\
 import json, shutil, time
 tool = os.path.basename(sys.argv[0])
@@ -101,7 +107,9 @@ args = sys.argv[1:]
 lock = os.path.join(os.getcwd(), "uv.lock")
 named = next((a.split("=", 1)[1] for a in args if a.startswith("--lockfile=")), None)
 with open(os.environ["FAKE_TOOL_LOG"], "a") as log:
-    log.write(json.dumps({"tool": tool, "args": args,
+    env = {name: os.environ.get(name) for name in
+           ("UV_PROJECT", "UV_WORKING_DIR", "UV_PYTHON", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")}
+    log.write(json.dumps({"tool": tool, "args": args, "cwd": os.getcwd(), "env": env,
                           "lock": open(lock, errors="replace").read() if os.path.exists(lock) else None,
                           "lockfile": open(named).read() if named else None}) + "\\n")
 plan = json.load(open(os.environ["FAKE_TOOL_PLAN"])).get(tool, {})
@@ -118,6 +126,12 @@ for prefix, action in plan.items():
         if "stderr" in action:
             sys.stderr.write(action["stderr"])
         time.sleep(action.get("sleep", 0))
+        if "write_late" in action:  # as a uv that goes on after its caller has gone
+            marker, content = action["write_late"]
+            try:
+                open(lock, "w").write(content)
+            finally:
+                open(marker, "w").write("done")
         leave(action.get("exit", 0))
 sys.exit(0)
 """
@@ -373,6 +387,102 @@ class FakeTools:
 @pytest.fixture
 def tools(tmp_path, guarddog, monkeypatch):
     return FakeTools(tmp_path, guarddog.bin, monkeypatch)
+
+
+#: Found while the module is imported: each test puts a stand-in for `uv` ahead
+#: of it on PATH.
+REAL_UV = shutil.which("uv")
+
+
+@pytest.fixture
+def real_uv(tmp_path, tools, monkeypatch) -> str:
+    """The real `uv` on PATH ahead of the fake, reading nothing of this machine's.
+
+    No settings, cache, index or download of the machine's: the interpreters it
+    has are the one thing left to find.
+    """
+    assert REAL_UV, "this test needs uv on PATH"
+    for variable in [name for name in os.environ if name.startswith("UV_")]:
+        monkeypatch.delenv(variable)
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    # XDG_CONFIG_HOME, where a user's uv.toml is, is already the test's own.
+    monkeypatch.setenv("UV_NO_SYSTEM_CONFIG", "1")
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "uv-cache"))
+    monkeypatch.setenv("UV_PYTHON_DOWNLOADS", "never")
+    uv_bin = tmp_path / "real-uv"
+    uv_bin.mkdir()
+    (uv_bin / "uv").symlink_to(REAL_UV)
+    monkeypatch.setenv("PATH", f"{uv_bin}{os.pathsep}{os.environ['PATH']}")
+    return REAL_UV
+
+
+def wheel(folder: Path, name: str, version: str) -> Path:
+    """A wheel of one empty module, with no dependencies."""
+    module = name.replace("-", "_")
+    info = f"{module}-{version}.dist-info"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{module}-{version}-py3-none-any.whl"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(f"{module}.py", "")
+        archive.writestr(f"{info}/METADATA",
+                         f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+        archive.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\n"
+                                          "Tag: py3-none-any\n")
+        archive.writestr(f"{info}/RECORD", "")
+    return path
+
+
+@pytest.fixture
+def local_index(tmp_path):
+    """A package index on 127.0.0.1; call it with names and versions to add."""
+    root = tmp_path / "index"
+    root.mkdir()
+
+    class Quiet(SimpleHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Quiet, directory=str(root)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def publish(name: str, version: str) -> str:
+        wheel(root / "files", name, version)
+        links = "".join(
+            f'<a href="../../files/{path.name}#sha256='
+            f'{hashlib.sha256(path.read_bytes()).hexdigest()}">{path.name}</a>\n'
+            for path in sorted((root / "files").glob(f"{name.replace('-', '_')}-*")))
+        (root / "simple" / name).mkdir(parents=True, exist_ok=True)
+        (root / "simple" / name / "index.html").write_text(links)
+        return f"http://127.0.0.1:{server.server_port}/simple"
+
+    yield publish
+    server.shutdown()
+    server.server_close()
+
+
+def snapshot(root: Path) -> dict[str, tuple]:
+    """Every entry under `root`: what it is, its bytes or target, and its mode."""
+    found = {}
+    for folder, folders, names in os.walk(root):
+        for name in [*folders, *names]:
+            path = Path(folder, name)
+            mode = stat.S_IMODE(os.lstat(path).st_mode)
+            if path.is_symlink():
+                content = ("link", os.readlink(path))
+            elif path.is_dir():
+                content = ("folder",)
+            else:
+                content = ("file", path.read_bytes() if mode & 0o400 else b"")
+            found[path.relative_to(root).as_posix()] = (*content, mode)
+    return found
+
+
+def write(root: Path, content: dict[str, str]) -> None:
+    """Write these files under `root`, making their folders."""
+    for name, text in content.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
 
 
 def pypi_wheels(name: str, version: str) -> str:

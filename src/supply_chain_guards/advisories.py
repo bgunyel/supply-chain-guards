@@ -65,23 +65,24 @@ def _identity(entry: Entry) -> tuple[str, str, str]:
     return entry.id, canonicalize_name(entry.package), entry.version
 
 
-def load(today: date) -> list[Entry] | None:
-    """The entries of the file in the working tree, or None when there is none.
+def load(today: date, root: Path = Path()) -> list[Entry] | None:
+    """The entries of the file in the tree at `root`, or None when there is none.
 
     Whatever else stands there, and whatever cannot be looked at, is Malformed
     and never taken for no file. A link is followed, to a regular file only:
     reading a FIFO would not end.
     """
+    file = root / FILE
     try:
-        os.lstat(FILE)
+        os.lstat(file)
     except (FileNotFoundError, NotADirectoryError):
         return None
     except OSError as exc:
         raise Malformed(f"it cannot be read ({exc.strerror})") from None
     try:
-        if not stat.S_ISREG(os.stat(FILE).st_mode):
+        if not stat.S_ISREG(os.stat(file).st_mode):
             raise Malformed("it cannot be read (it is not a regular file)")
-        data = FILE.read_bytes()
+        data = file.read_bytes()
     except OSError as exc:
         raise Malformed(f"it cannot be read ({exc.strerror})") from None
     return parse(data, today)

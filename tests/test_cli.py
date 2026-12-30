@@ -318,7 +318,7 @@ def test_a_clean_candidate_is_adopted_and_synced(repo, tools, guarddog, capsys):
     assert lock(repo) == NEW_LOCK
     assert not (repo / "uv.lock.preupgrade").exists()
     assert commands(tools)[0] == "uv lock --upgrade --no-build --binary"
-    assert commands(tools)[-1] == "uv sync --all-groups"
+    assert commands(tools)[-1] == "uv sync --all-groups --locked"
     # Both scanners read the candidate, not the lock from before: osv-scanner
     # the file it is pointed at, GuardDog what uv exports from the directory.
     assert [c["lockfile"] for c in tools.calls("osv-scanner")] == [NEW_LOCK]
@@ -336,7 +336,7 @@ def test_a_candidate_osv_does_not_pass_is_not_adopted(repo, tools, guarddog, cap
     assert lock(repo) == OLD_LOCK and not (repo / "uv.lock.preupgrade").exists()
     assert guarddog.scans() == []
     out = capsys.readouterr().out
-    assert "Candidate fails OSV/GHSA scan" in out and "restored" in out
+    assert "Candidate fails OSV/GHSA scan" in out and "uv.lock was not changed." in out
     assert NO_BUILD_NOTE not in out
 
 
@@ -345,7 +345,7 @@ def test_a_candidate_guarddog_blocks_is_not_adopted(repo, tools, guarddog, capsy
     guarddog.answer("bad", "1.0.1", clean_report("bad", risks=[risk("high")]))
     assert cli.main(["upgrade-safe"]) == 1
     assert lock(repo) == OLD_LOCK
-    assert "uv sync --all-groups" not in commands(tools)
+    assert not any(command.startswith("uv sync") for command in commands(tools))
     assert NO_BUILD_NOTE not in capsys.readouterr().out
 
 
@@ -365,7 +365,7 @@ def test_an_unfinished_candidate_is_not_adopted(repo, tools, guarddog, capsys):
 
 
 @pytest.mark.parametrize("exit", TOOL_FAILURES)
-def test_a_failed_resolution_restores_the_lock(repo, tools, guarddog, capfd, exit):
+def test_a_failed_resolution_leaves_the_lock(repo, tools, guarddog, capfd, exit):
     tools.on("uv", "lock --upgrade", write_lock="half-written\n", stdout="uv says why\n",
              exit=exit)
     assert cli.main(["upgrade-safe"]) == 1
@@ -376,7 +376,7 @@ def test_a_failed_resolution_restores_the_lock(repo, tools, guarddog, capfd, exi
     assert out.index("uv says why") < out.index(NO_BUILD_NOTE)
 
 
-def test_a_failed_export_restores_the_lock(repo, tools, guarddog, capsys):
+def test_a_failed_export_leaves_the_lock(repo, tools, guarddog, capsys):
     tools.on("uv", "lock --upgrade", write_lock=NEW_LOCK)
     tools.on("uv", "export", exit=2)
     assert cli.main(["upgrade-safe"]) == 1
@@ -384,7 +384,7 @@ def test_a_failed_export_restores_the_lock(repo, tools, guarddog, capsys):
     assert NO_BUILD_NOTE not in capsys.readouterr().out
 
 
-def test_an_interrupt_restores_the_lock(repo, tools, guarddog, monkeypatch, capsys):
+def test_an_interrupt_leaves_the_lock(repo, tools, guarddog, monkeypatch, capsys):
     candidate(tools, "a==1.0.1")
 
     def interrupted(*args):
@@ -397,7 +397,7 @@ def test_an_interrupt_restores_the_lock(repo, tools, guarddog, monkeypatch, caps
 
 
 @pytest.mark.parametrize("status, exit", [(1, 1), (2, 1), (75, 75), (130, 130)])
-def test_however_a_guarddog_sweep_fails_the_lock_is_restored(repo, tools, guarddog, monkeypatch,
+def test_however_a_guarddog_sweep_fails_the_lock_is_left(repo, tools, guarddog, monkeypatch,
                                                              status, exit, capsys):
     candidate(tools, "a==1.0.1")
     monkeypatch.setattr(cli.guarddog_cached, "main", lambda argv: status)
@@ -406,8 +406,8 @@ def test_however_a_guarddog_sweep_fails_the_lock_is_restored(repo, tools, guardd
     assert NO_BUILD_NOTE not in capsys.readouterr().out
 
 
-def test_a_terminated_upgrade_restores_the_lock(repo, tools, guarddog):
-    """SIGTERM to a real process: the lock comes back and the exit is 143."""
+def test_a_terminated_upgrade_leaves_the_lock(repo, tools, guarddog):
+    """SIGTERM to a real process: the lock is as it was and the exit is 143."""
     candidate(tools, "slow==1.0.1")
     guarddog.answer("slow", "1.0.1", clean_report("slow"), sleep=30)
     proc = subprocess.Popen([sys.executable, "-m", "supply_chain_guards.cli", "upgrade-safe"],

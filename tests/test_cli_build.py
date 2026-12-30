@@ -2,7 +2,7 @@
 
 The one place the tests use the real `uv`, because what is at stake is what uv
 does with these flags. It is run offline, on a cache and settings of the test's
-own, against a package that is a source archive in a local folder. Building it
+own, against a package that is a source archive given by path. Building it
 writes a marker file, so a test can tell that its code ran.
 """
 from __future__ import annotations
@@ -34,9 +34,11 @@ dependencies = ["marks-when-built"]
 
 [tool.uv]
 no-index = true
-find-links = ["packages"]
 # What turns a build back on where only --no-build is given.
 no-binary-package = ["marks-when-built"]
+
+[tool.uv.sources]
+marks-when-built = { path = "packages/marks_when_built-1.0.tar.gz" }
 """
 
 # The archive carries its own build backend and requires nothing, so building it
@@ -122,7 +124,7 @@ def test_a_source_only_package_stops_the_upgrade_before_its_code_runs(built, too
     # uv's own message names the package, and says what the note tells a reader
     # to look for. Without that, any failure naming the package would do.
     message = " ".join(capfd.readouterr().err.split())
-    assert "marks-when-built" in message and "no usable wheels" in message
+    assert "marks-when-built" in message and "is disabled" in message
 
 
 def test_without_binary_the_same_resolution_runs_the_packages_code(built):

@@ -8,8 +8,8 @@ command, so a fix lands once.
     scan          GuardDog static analysis of every package in uv.lock (cached),
                   or with --changed-since REF of those new since REF
     verify        audit, then scan
-    upgrade-safe  resolve an upgrade, run both scans on it, adopt it only if
-                  both pass, and restore uv.lock otherwise
+    upgrade-safe  resolve an upgrade in a private copy, run both scans on it
+                  there, and replace uv.lock only if both pass
     upgrade       upgrade with only a 7-day quarantine, bypassing both scans
 
 `audit`, `verify` and `upgrade-safe` pass an advisory that a person has
@@ -32,11 +32,14 @@ Four things the recipes did are done differently here, all on purpose:
   moved that file out of /tmp so that another repository's export could not
   replace it between this repository's export and its read; a fixed path in
   the repository still let two sweeps in the same repository do the same.
-* `upgrade-safe` refuses to start while `uv.lock.preupgrade` exists. That
-  file is the lock from before an upgrade that never finished (a killed
-  process runs no cleanup), and the recipe's first act was to copy the
-  candidate lock over it, destroying the one copy of the lock a person had
-  chosen.
+* `upgrade-safe` does not let uv near the repository's lock: the recipe's
+  `uv lock` overwrote it, so the unscanned candidate was the repository's lock
+  for as long as the scans ran. The candidate is resolved and scanned in a
+  private copy (see `private_copy`), renamed over uv.lock only when both scans
+  have passed, and installed with `uv sync --locked`, which will not rewrite
+  it. It refuses to start while `uv.lock.preupgrade` exists: an older version
+  left that file when an upgrade did not finish, and it is the one copy of the
+  lock from before.
 * `upgrade-safe` resolves the candidate with builds turned off, so a
   dependency that needs one is refused. The recipe's `uv lock` built it, which
   ran its code before either scan had read it. uv still builds some local
@@ -63,7 +66,7 @@ import tomllib
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from supply_chain_guards import advisories, guarddog_cached, sources
+from supply_chain_guards import advisories, guarddog_cached, private_copy, sources
 
 LOCK = Path("uv.lock")
 BACKUP = Path("uv.lock.preupgrade")
@@ -118,10 +121,10 @@ def today() -> date:
     return datetime.now(timezone.utc).date()
 
 
-def accepted_advisories() -> list[advisories.Entry] | None:
+def accepted_advisories(repository: Path = Path()) -> list[advisories.Entry] | None:
     """The entries a person has committed, or None when there is no file."""
     try:
-        return advisories.load(today())
+        return advisories.load(today(), repository)
     except advisories.Malformed as exc:
         say(advisories.shown(f"✗ {advisories.FILE} is malformed, so it accepts nothing and "
                              f"nothing was scanned: {exc}"))
@@ -151,8 +154,12 @@ def accepted_at(ref: str) -> list[advisories.Entry] | None:
         return None
 
 
-def osv_passes(base_ref: str | None = None) -> bool:
+def osv_passes(base_ref: str | None = None, repository: Path = Path()) -> bool:
     """Whether osv-scanner passed the lock. Its own code is not passed on.
+
+    The lock is the one in the working directory. The accepted advisories and a
+    configuration of osv-scanner's are looked for in `repository`, which is
+    another directory when the lock is a candidate in a private copy.
 
     0 is no findings and 1 is findings. After anything else there is no
     verdict to read, and the output says so without guessing at a cause.
@@ -166,8 +173,8 @@ def osv_passes(base_ref: str | None = None) -> bool:
     """
     if base_ref is not None:
         need_commit(base_ref)
-    entries = accepted_advisories()
-    if os.path.lexists(REPOSITORY_OSV_CONFIG):
+    entries = accepted_advisories(repository)
+    if os.path.lexists(repository / REPOSITORY_OSV_CONFIG):
         say(f"⚠ {REPOSITORY_OSV_CONFIG} is there and is not read.")
     command = ("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null")
     if entries is None:
@@ -358,28 +365,84 @@ def verify(args: argparse.Namespace) -> int:
 
 def upgrade_safe(args: argparse.Namespace) -> int:
     need("osv-scanner", "guarddog")
-    need_lock()
-    if BACKUP.exists():
-        say(f"✗ {BACKUP} exists: an earlier upgrade-safe did not finish, and that file",
-            f"  is the lock from before it. Compare it with {LOCK}, then restore it",
-            f"  (mv {BACKUP} {LOCK}) or delete it, and run again.")
+    # Before need_lock, which follows a link, and raises for a name too long.
+    if os.path.islink(LOCK):
+        say(f"✗ {LOCK} is a link. upgrade-safe replaces {LOCK} by renaming a file over it,",
+            "  which would put a file where the link is. Make it a file, and run again.")
         return 2
+    need_lock()
+    if os.path.lexists(BACKUP):
+        return leftover_backup()
 
     # Before anything is resolved: a malformed file stops the command here.
     accepted_advisories()
-    shutil.copy2(LOCK, BACKUP)
+    repository = Path.cwd()
+    for name in private_copy.leftovers(repository):
+        say(f"⚠ {sources.printable(name)} is left over from a run that was stopped while it "
+            f"replaced {LOCK}.",
+            "  It is not read, and can be deleted.")
     try:
-        return _upgrade_candidate(args)
+        status = _upgrade_candidate(args, repository)
+        if status != 0:
+            say("", f"{LOCK} was not changed.")
+            return status
+        return _sync_adopted()
     except KeyboardInterrupt:
         say("", "⚠ Interrupted — nothing adopted.")
         return 130
-    finally:
-        if BACKUP.exists():
-            BACKUP.replace(LOCK)
-            say("", f"↩ {LOCK} restored to its pre-upgrade state.")
 
 
-def _upgrade_candidate(args: argparse.Namespace) -> int:
+def leftover_backup() -> int:
+    """Stop at what an earlier version of upgrade-safe left, and never touch it."""
+    if BACKUP.is_symlink():
+        say(f"✗ {BACKUP} exists and is a link. upgrade-safe does not follow or remove it:",
+            "  see what it is, delete it, and run again.")
+    else:
+        say(f"✗ {BACKUP} exists: an earlier upgrade-safe did not finish, and that file",
+            f"  is the lock from before it. Compare it with {LOCK}, then restore it",
+            f"  (mv {BACKUP} {LOCK}) or delete it, and run again.")
+    return 2
+
+
+def _upgrade_candidate(args: argparse.Namespace, repository: Path) -> int:
+    """Resolve and scan a candidate in a private copy, and adopt it if it passes.
+
+    uv.lock is written in one place, after both scans have passed and the
+    repository has been compared with what was copied.
+    """
+    try:
+        copied = private_copy.survey(repository)
+    except private_copy.Refused as refused:
+        say("✗ upgrade-safe cannot be sure that a private copy of this repository resolves",
+            "  as the repository itself would, so it resolved nothing:",
+            f"  {sources.scrub(str(refused))}")
+        return 2
+    try:
+        with private_copy.private_copy(copied, private_copy.project_python(copied)) as project:
+            status, candidate = _resolve_and_scan(args, repository, project)
+    except private_copy.Unsound as problem:
+        say("", f"✗ {sources.scrub(str(problem))}")
+        return 1
+    if status != 0:
+        return status
+
+    changed = private_copy.changes(copied)
+    if changed:
+        say("", "✗ The repository changed while the scans ran, so nothing is adopted:",
+            *(f"    {sources.scrub(name)}" for name in changed),
+            "  Completed scans are cached, so another run is short.")
+        return 1
+    try:
+        private_copy.adopt(repository / LOCK, candidate)
+    except OSError as exc:
+        say("", f"✗ {LOCK} could not be replaced ({exc.strerror or exc}).")
+        return 1
+    return 0
+
+
+def _resolve_and_scan(args: argparse.Namespace, repository: Path,
+                      project: Path) -> tuple[int, bytes]:
+    """Run in the private copy: (exit code, the candidate that was scanned)."""
     say("→ Resolving candidate upgrade...")
     # --no-build: uv builds a package that has no wheel and no static metadata,
     # which runs the package's code before either scan has read it. Some local
@@ -394,38 +457,50 @@ def _upgrade_candidate(args: argparse.Namespace) -> int:
         say("", "✗ uv did not resolve an upgrade. If it says that a package has no usable",
             "  wheels, or that building is disabled, that is on purpose:",
             "  a build runs the package's code before either scan has read it.")
-        return 1
+        return 1, b""
+    candidate = private_copy.candidate(project)
 
     say("→ Tier 1 — OSV/GHSA known-advisory scan...")
-    if not osv_passes():
+    if not osv_passes(None, repository):
         say("", "✗ Candidate fails OSV/GHSA scan.",
             "  Skip an affected package: uv lock --upgrade-package <other> ...",
             "  Or pin a safe version in pyproject.toml and run upgrade-safe again.",
             f"  A person can also accept an advisory, in {advisories.FILE}: see the README.")
-        return 1
+        return 1, b""
 
     say("→ Tier 2 — GuardDog static analysis on candidate deps (cached)...")
     status = guarddog_sweep(args.time_budget, args.scan_timeout)
     if status == 130:
         say("", "⚠ Interrupted — nothing adopted.")
-        return 130
+        return 130, b""
     if status == guarddog_cached.EXIT_UNFINISHED:
         say("", "⏱ Time budget reached before the candidate was fully scanned.",
             "  Completed scans are cached — run it again to continue; the upgrade is",
             "  adopted only once a run gets all the way through.")
-        return status
+        return status, b""
     if status != 0:
         say("", "✗ Candidate fails GuardDog static analysis.")
-        return 1
+        return 1, b""
+    if LOCK.read_bytes() != candidate:
+        raise private_copy.Unsound(f"The candidate {LOCK} changed while it was scanned.")
+    return 0, candidate
 
-    # Adopted: from here on the candidate is the lock, so there is nothing to
-    # restore whatever the sync does.
-    BACKUP.unlink()
-    if run("uv", "sync", "--all-groups") != 0:
-        say("", f"✗ {LOCK} is updated, but uv sync failed: the environment is not in step",
-            "  with it. Fix the error above and run uv sync --all-groups.")
+
+def _sync_adopted() -> int:
+    """Install the adopted lock, in the repository.
+
+    `--locked`: a plain `uv sync` rewrites a lock that does not fit the project,
+    with a resolution no scan has read, and exits 0.
+    """
+    if run("uv", "sync", "--all-groups", "--locked") != 0:
+        say("", f"✗ {LOCK} is updated, and both scans passed it, but uv sync failed: the",
+            "  environment may not be in step with it. uv's own error is above. The adopted",
+            "  lock may not fit this repository. If uv advises uv lock there, know that it",
+            "  would write versions that no scan has read.",
+            "  Fix the error above and run uv sync --all-groups --locked, or, if the lock",
+            "  does not fit, run upgrade-safe again.")
         return 1
-    say("✓ Clean across both tiers. uv.lock updated and environment synced.")
+    say(f"✓ Clean across both tiers. {LOCK} updated and environment synced.")
     return 0
 
 
@@ -481,7 +556,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 def _terminated(signum, frame):
     # SIGTERM becomes an exception, so `finally` blocks run: a terminated
-    # upgrade-safe restores the lock just as an interrupted one does.
+    # upgrade-safe removes its private copy just as an interrupted one does.
     raise SystemExit(143)
 
 

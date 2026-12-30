@@ -1,0 +1,1011 @@
+"""The private copy: what goes into it, what is refused, and what comes out.
+
+`upgrade-safe` resolves in a copy, so whatever the copy cannot give uv as the
+repository gives it is refused before anything is resolved: exit 2, nothing
+locked or scanned, and the repository exactly as it was. uv and the scanners are
+the fakes here; test_private_copy_uv.py holds what depends on the real one.
+"""
+from __future__ import annotations
+
+import os
+import tempfile
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from conftest import clean_report, snapshot, write
+from supply_chain_guards import cli, private_copy
+from test_cli import candidate_lock, toml_lock, uv_exports
+
+PROJECT = '[project]\nname = "the-project"\nversion = "1.0"\nrequires-python = ">=3.13"\n'
+OLD_LOCK = "# old\n" + toml_lock("a==1.0.1")
+NEW_LOCK = candidate_lock("a==1.0.1")
+
+PATH_VARIABLES = ("UV_PROJECT", "UV_WORKING_DIR", "UV_CONFIG_FILE", "UV_PYTHON", "UV_FIND_LINKS",
+                  "UV_INDEX", "UV_INDEX_URL", "UV_DEFAULT_INDEX", "UV_EXTRA_INDEX_URL",
+                  "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "UV_PYTHON_CACHE_DIR",
+                  "UV_PYTHON_BIN_DIR", "UV_CREDENTIALS_DIR", "UV_PYTHON_SEARCH_PATH",
+                  "UV_PYTHON_DOWNLOADS_JSON_URL", "UV_PROJECT_ENVIRONMENT", "UV_NO_CONFIG",
+                  "UV_NO_SYSTEM_CONFIG", "UV_PYTHON_PREFERENCE", "UV_MANAGED_PYTHON",
+                  "UV_NO_MANAGED_PYTHON", "SSL_CERT_FILE", "SSL_CERT_DIR", "SSL_CLIENT_CERT",
+                  "NETRC", "VIRTUAL_ENV", "CONDA_PREFIX")
+
+
+@pytest.fixture(autouse=True)
+def environment(monkeypatch):
+    """Nothing of this machine's settings decides what is refused."""
+    for name in PATH_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("UV_NO_SYSTEM_CONFIG", "1")
+
+
+@pytest.fixture
+def temporary(tmp_path, monkeypatch) -> Path:
+    """The temporary directory of the run, to see what is left in it."""
+    folder = tmp_path / "temporary"
+    folder.mkdir()
+    monkeypatch.setenv("TMPDIR", str(folder))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    return folder
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch, tools, guarddog, temporary) -> Path:
+    """A project two folders down, so that there is room above it and beside it."""
+    root = tmp_path / "up" / "repo"
+    root.mkdir(parents=True)
+    write(root, {"uv.lock": OLD_LOCK, "pyproject.toml": PROJECT})
+    tools.on("uv", "lock --upgrade", write_lock=NEW_LOCK)
+    uv_exports(tools, "a==1.0.1")
+    guarddog.answer("a", "1.0.1", clean_report("a"))
+    monkeypatch.chdir(root)
+    return root
+
+
+def declare(repo: Path, more: str, files: dict[str, str] | None = None) -> None:
+    write(repo, {"pyproject.toml": PROJECT + more, **(files or {})})
+
+
+def package(name: str, version: str = 'version = "1.0"\n', more: str = "") -> str:
+    return f'[project]\nname = "{name}"\n{version}{more}'
+
+
+def refused(repo: Path, tools, capsys) -> str:
+    """Run upgrade-safe, require that it refuses and leaves all alone, and say why."""
+    top = repo.parent.parent
+    before = snapshot(repo), snapshot(top / "up")
+    assert cli.main(["upgrade-safe"]) == 2
+    assert (snapshot(repo), snapshot(top / "up")) == before
+    assert tools.calls() == []
+    return capsys.readouterr().out
+
+
+def resolved(repo: Path, tools) -> None:
+    """Run upgrade-safe and require that it got as far as adopting the candidate."""
+    assert cli.main(["upgrade-safe"]) == 0, [c["args"] for c in tools.calls()]
+    assert (repo / "uv.lock").read_text() == NEW_LOCK
+
+
+# --- what the copy holds -----------------------------------------------------------
+
+def copy_of(monkeypatch) -> dict[str, str]:
+    """What stood in the private copy while uv locked in it, once a run has been made."""
+    seen: dict[str, str] = {}
+    real = private_copy.candidate
+
+    def look(project: Path) -> bytes:
+        for path in sorted(project.rglob("*")):
+            name = path.relative_to(project).as_posix()
+            seen[name] = "folder" if path.is_dir() else path.read_text(errors="replace")
+        seen[".."] = " ".join(sorted(p.name for p in project.parent.iterdir()))
+        seen["mode"] = oct(project.parent.stat().st_mode & 0o777)
+        seen["root"] = str(project)
+        return real(project)
+
+    monkeypatch.setattr(private_copy, "candidate", look)
+    return seen
+
+
+def test_the_copy_holds_what_uv_reads_and_no_more(repo, tools, temporary, monkeypatch):
+    declare(repo, """
+dependencies = ["one", "two", "three"]
+[dependency-groups]
+dev = ["four @ file:///${PROJECT_ROOT}/libs/four"]
+[tool.uv.sources]
+one = { workspace = true }
+two = { path = "libs/two", editable = true }
+three = [{ path = "dist/three-1.0-py3-none-any.whl" }]
+[tool.uv.workspace]
+members = ["members/*"]
+""", {"members/one/pyproject.toml": package("one"),
+      "members/one/one.py": "not copied\n",
+      "members/one/uv.lock": "not copied\n",
+      "libs/pyproject.toml": "[tool.ruff]\n",
+      "libs/two/pyproject.toml": package("two", more='[tool.uv.sources]\nfive = { path = "../five" }\n'),
+      "libs/five/pyproject.toml": package("five"),
+      "libs/four/pyproject.toml": package("four"),
+      "dist/three-1.0-py3-none-any.whl": "a wheel\n",
+      "dist/other-1.0-py3-none-any.whl": "not copied\n",
+      "uv.toml": "", ".python-version": "3.13\n", ".python-versions": "3.13\n",
+      "README.md": "not copied\n", ".venv/pyvenv.cfg": "not copied\n"})
+    seen = copy_of(monkeypatch)
+    resolved(repo, tools)
+    copied = {name for name, content in seen.items()
+              if content != "folder" and name not in ("..", "mode", "root")}
+    assert copied == {
+        "pyproject.toml", "uv.lock", "uv.toml", ".python-version", ".python-versions",
+        "members/one/pyproject.toml", "libs/pyproject.toml", "libs/two/pyproject.toml",
+        "libs/five/pyproject.toml", "libs/four/pyproject.toml",
+        "dist/three-1.0-py3-none-any.whl"}
+    assert seen[".."] == "project pyproject.toml uv.toml" and seen["mode"] == "0o700"
+    assert Path(seen["root"]).is_relative_to(temporary)
+    assert list(temporary.iterdir()) == []
+
+
+def test_a_path_dependency_brings_its_own_workspace(repo, tools, monkeypatch):
+    declare(repo, 'dependencies = ["x"]\n[tool.uv.sources]\nx = { path = "libs/x" }\n', {
+        "libs/x/pyproject.toml": package(
+            "x", more='[tool.uv.workspace]\nmembers = ["sub/*"]\n'),
+        "libs/x/sub/y/pyproject.toml": package("y")})
+    seen = copy_of(monkeypatch)
+    resolved(repo, tools)
+    assert "libs/x/sub/y/pyproject.toml" in seen
+
+
+def test_a_folder_that_members_match_and_is_no_package_keeps_its_names(repo, tools, monkeypatch):
+    """uv passes over an empty one and fails on any other, in the copy as here."""
+    declare(repo, '[tool.uv.workspace]\nmembers = ["m/*"]\nexclude = ["m/gone*"]\n', {
+        "m/one/pyproject.toml": package("one"),
+        "m/half/notes.txt": "words\n", "m/half/inner/deep.txt": "words\n",
+        "m/.hidden/x": "x\n", "m/plain-file": "x\n", "m/gone/by/x": "x\n"})
+    (repo / "m" / "empty").mkdir()
+    seen = copy_of(monkeypatch)
+    resolved(repo, tools)
+    assert {name: content for name, content in seen.items() if name.startswith("m")
+            and name != "mode"} == {
+        "m": "folder", "m/one": "folder", "m/one/pyproject.toml": package("one"),
+        "m/half": "folder", "m/half/notes.txt": "", "m/half/inner": "folder",
+        "m/empty": "folder"}
+
+
+def test_a_link_inside_the_repository_is_copied_as_what_it_leads_to(repo, tools, monkeypatch):
+    declare(repo, 'dependencies = ["x"]\n[tool.uv.sources]\nx = { path = "libs/x" }\n',
+            {"vendor/x/pyproject.toml": package("x")})
+    (repo / "libs").mkdir()
+    (repo / "libs" / "x").symlink_to(repo / "vendor" / "x")
+    seen = copy_of(monkeypatch)
+    resolved(repo, tools)
+    assert seen["libs/x/pyproject.toml"] == package("x")
+
+
+def test_nothing_of_the_copy_is_written_through_a_link(repo, tools, capsys, monkeypatch):
+    """Every file of the copy is created anew: a link where one goes stops it."""
+    real = private_copy._write_new
+
+    def link_first(path: Path, content: bytes) -> None:
+        if path.name == "uv.lock":
+            path.symlink_to(repo / "uv.lock")
+        real(path, content)
+
+    monkeypatch.setattr(private_copy, "_write_new", link_first)
+    assert cli.main(["upgrade-safe"]) == 1
+    assert "The private copy could not be written (File exists)" in capsys.readouterr().out
+    assert (repo / "uv.lock").read_text() == OLD_LOCK
+    assert not any(c["args"][0] == "lock" for c in tools.calls("uv"))
+
+
+def test_what_a_refusal_quotes_is_scrubbed(repo, tools, capsys):
+    """A token in a URL, and what a terminal would act on, do not reach the output."""
+    declare(repo, 'dependencies = ["?? https://user:pw!9@h.test/x?token=s3cr3t \\u001b[2J"]\n')
+    out = refused(repo, tools, capsys)
+    assert "h.test/x" in out
+    assert "pw!9" not in out and "s3cr3t" not in out and "\x1b" not in out
+
+
+def test_a_path_that_cannot_be_looked_at_is_refused(repo, tools, capsys):
+    declare(repo, 'dependencies = ["x"]\n[tool.uv.sources]\nx = { path = "a\\u0000b" }\n')
+    assert "could not be read" in refused(repo, tools, capsys)
+
+
+@pytest.mark.parametrize("missing", ["uv.lock", "pyproject.toml", "uv.toml",
+                                     ".python-version", "members/one/pyproject.toml"])
+def test_a_file_missing_from_the_copy_stops_the_run(repo, tools, guarddog, capsys, monkeypatch,
+                                                    missing):
+    declare(repo, '[tool.uv.workspace]\nmembers = ["members/*"]\n', {
+        "members/one/pyproject.toml": package("one"), "uv.toml": "",
+        ".python-version": "3.13\n"})
+    real = private_copy._write_new
+
+    def leave_out(path: Path, content: bytes) -> None:
+        if not path.as_posix().endswith(f"project/{missing}"):
+            real(path, content)
+
+    monkeypatch.setattr(private_copy, "_write_new", leave_out)
+    assert cli.main(["upgrade-safe"]) == 1
+    assert f"The private copy is missing {missing}" in capsys.readouterr().out
+    assert tools.calls("osv-scanner") == [] and guarddog.scans() == []
+    assert not any(c["args"][0] == "lock" for c in tools.calls("uv"))
+    assert (repo / "uv.lock").read_text() == OLD_LOCK
+
+
+# --- the environment of the copy's uv ----------------------------------------------
+
+def test_uv_is_run_in_the_copy_without_what_would_send_it_elsewhere(repo, tools, monkeypatch,
+                                                                    tmp_path):
+    monkeypatch.setenv("UV_PROJECT", str(repo))
+    monkeypatch.setenv("UV_WORKING_DIR", str(repo))
+    monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "elsewhere"))
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "an-env")
+    path = os.environ["PATH"]
+    resolved(repo, tools)
+    calls = {c["args"][0]: c for c in tools.calls("uv") if c["args"][0] != "python"}
+    for step in ("lock", "export"):
+        assert calls[step]["cwd"] != str(repo)
+        assert [calls[step]["env"][name] for name in
+                ("UV_PROJECT", "UV_WORKING_DIR", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")
+                ] == [None] * 4
+    # The sync runs here, with the environment as it was.
+    assert calls["sync"]["cwd"] == str(repo)
+    assert calls["sync"]["env"]["UV_PROJECT"] == str(repo)
+    assert calls["sync"]["env"]["UV_PROJECT_ENVIRONMENT"] == "an-env"
+    assert os.environ["PATH"] == path and os.environ["UV_PROJECT"] == str(repo)
+    assert Path.cwd() == repo
+
+
+def test_a_relative_path_entry_still_means_the_repositorys(repo, tools, monkeypatch, guarddog):
+    relative = os.path.relpath(guarddog.bin, repo)
+    monkeypatch.setenv("PATH", f"{relative}{os.pathsep}{os.environ['PATH'].replace(str(guarddog.bin), '')}")
+    resolved(repo, tools)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_the_working_directory_is_put_back(repo, tools, monkeypatch, interrupted):
+    def stop(*args):
+        raise KeyboardInterrupt
+    if interrupted:
+        monkeypatch.setattr(cli, "osv_passes", stop)
+    assert cli.main(["upgrade-safe"]) == (130 if interrupted else 0)
+    assert Path.cwd() == repo
+
+
+def test_the_python_found_here_is_the_copys(repo, tools):
+    tools.on("uv", "python find", stdout="/opt/python/bin/python3\n")
+    resolved(repo, tools)
+    steps = {c["args"][0]: c["env"]["UV_PYTHON"] for c in tools.calls("uv")
+             if c["args"][0] in ("lock", "export", "sync")}
+    assert steps == {"lock": "/opt/python/bin/python3", "export": "/opt/python/bin/python3",
+                     "sync": None}
+
+
+@pytest.mark.parametrize("says", [{}, {"stdout": "/opt/python/bin/python3\n", "exit": 2}],
+                         ids=["nothing", "a-failure"])
+def test_with_no_python_found_the_copys_uv_chooses(repo, tools, says):
+    tools.on("uv", "python find", **says)
+    resolved(repo, tools)
+    assert [c["env"]["UV_PYTHON"] for c in tools.calls("uv") if c["args"][0] == "lock"] == [None]
+
+
+# --- the lock uv left in the copy --------------------------------------------------
+
+def stopped(repo: Path, tools, guarddog, capsys) -> str:
+    assert cli.main(["upgrade-safe"]) == 1
+    assert tools.calls("osv-scanner") == [] and guarddog.scans() == []
+    assert not any(c["args"][0] == "export" for c in tools.calls("uv"))
+    assert (repo / "uv.lock").read_text() == OLD_LOCK
+    out = capsys.readouterr().out
+    assert "uv.lock was not changed." in out
+    return out
+
+
+def test_a_lock_written_above_the_copy_stops_it(repo, tools, guarddog, capsys, monkeypatch):
+    """As a workspace above would have it: the copy keeps the old lock."""
+    tools.on("uv", "lock --upgrade")
+    real = private_copy.candidate
+
+    def above(project: Path) -> bytes:
+        (project.parent / "uv.lock").write_text(NEW_LOCK)
+        return real(project)
+
+    monkeypatch.setattr(private_copy, "candidate", above)
+    assert "above the private copy" in stopped(repo, tools, guarddog, capsys)
+
+
+def test_another_workspace_root_stops_it(repo, tools, guarddog, capsys, tmp_path):
+    tools.on("uv", "workspace dir", stdout=f"{tmp_path}\n")
+    assert "as the workspace root" in stopped(repo, tools, guarddog, capsys)
+
+
+@pytest.mark.parametrize("says", [{"exit": 2, "stdout": "/elsewhere\n"}, {}],
+                         ids=["an-older-uv", "nothing"])
+def test_a_uv_that_cannot_say_its_root_is_done_without(repo, tools, says):
+    tools.on("uv", "workspace dir", **says)
+    resolved(repo, tools)
+
+
+@pytest.mark.parametrize("remove", [True, False], ids=["gone", "a-link"])
+def test_a_copy_with_no_lock_of_its_own_stops_it(repo, tools, guarddog, capsys, monkeypatch,
+                                                 remove):
+    real = private_copy.candidate
+
+    def spoil(project: Path) -> bytes:
+        (project / "uv.lock").unlink()
+        if not remove:
+            (project / "uv.lock").symlink_to(repo / "uv.lock")
+        return real(project)
+
+    monkeypatch.setattr(private_copy, "candidate", spoil)
+    assert "no uv.lock of its own" in stopped(repo, tools, guarddog, capsys)
+
+
+#: A `source` in a candidate that names a place the copy does not vouch for.
+OUTSIDE_SOURCES = {
+    "path": '{ path = "../x.whl" }',
+    "directory": '{ directory = "../x" }',
+    "editable": '{ editable = "libs/../../x" }',
+    "virtual": '{ virtual = "/x" }',
+    "absolute-inside": '{ directory = "{repo}/libs" }',
+    "a-local-index": '{ registry = "../packages" }',
+    "a-file-url": '{ url = "file:///srv/x.tar.gz" }',
+    "a-git-folder": '{ git = "git+file:///srv/x#abc" }',
+    "nothing-there": '{ directory = "libs/not-copied" }',
+}
+
+
+@pytest.mark.parametrize("source", OUTSIDE_SOURCES)
+def test_a_candidate_naming_a_place_outside_the_project_stops_it(repo, tools, guarddog, capsys,
+                                                                 source):
+    written = OUTSIDE_SOURCES[source].replace("{repo}", str(repo))
+    tools.on("uv", "lock --upgrade", write_lock=(
+        NEW_LOCK + f'\n[[package]]\nname = "x"\nversion = "1"\nsource = {written}\n'))
+    assert "is not a relative path to something in the project" in stopped(
+        repo, tools, guarddog, capsys)
+
+
+def test_a_candidate_that_cannot_be_read_stops_it(repo, tools, guarddog, capsys):
+    tools.on("uv", "lock --upgrade", write_lock="not [ toml\n")
+    assert "cannot be read" in stopped(repo, tools, guarddog, capsys)
+
+
+def test_a_candidate_that_changes_while_it_is_scanned_is_not_adopted(repo, tools, capsys,
+                                                                     monkeypatch):
+    real = cli.guarddog_sweep
+
+    def rewrite(*args):
+        status = real(*args)
+        Path("uv.lock").write_text(NEW_LOCK + "\n# rewritten\n")
+        return status
+
+    monkeypatch.setattr(cli, "guarddog_sweep", rewrite)
+    assert cli.main(["upgrade-safe"]) == 1
+    assert "changed while it was scanned" in capsys.readouterr().out
+    assert (repo / "uv.lock").read_text() == OLD_LOCK
+
+
+# --- refusals: the lock and the backup ---------------------------------------------
+
+LINKS = {"to-a-file": "../target", "to-nothing": "not-there", "to-itself": None,
+         "to-a-name-too-long": "x" * 300}
+
+
+@pytest.mark.parametrize("kind", LINKS)
+def test_a_lock_that_is_a_link_is_refused_without_saying_where(repo, tools, capsys, kind):
+    (repo.parent / "target").write_text(OLD_LOCK)
+    (repo / "uv.lock").unlink()
+    (repo / "uv.lock").symlink_to(LINKS[kind] or "uv.lock")
+    out = refused(repo, tools, capsys)
+    assert "✗ uv.lock is a link." in out
+    assert "target" not in out and "not-there" not in out and "xxx" not in out
+
+
+@pytest.mark.parametrize("kind", ["to-a-file", "to-nothing", "to-itself"])
+def test_a_backup_that_is_a_link_is_reported_without_advice_to_move_it(repo, tools, capsys, kind):
+    (repo.parent / "target").write_text(OLD_LOCK)
+    (repo / "uv.lock.preupgrade").symlink_to(LINKS[kind] or "uv.lock.preupgrade")
+    out = refused(repo, tools, capsys)
+    assert "uv.lock.preupgrade exists and is a link" in out
+    assert "mv " not in out and "restore" not in out
+    assert (repo / "uv.lock.preupgrade").is_symlink()
+
+
+def test_a_backup_that_is_a_file_is_reported_as_before(repo, tools, capsys):
+    (repo / "uv.lock.preupgrade").write_text("the lock a person chose\n")
+    assert refused(repo, tools, capsys) == (
+        "✗ uv.lock.preupgrade exists: an earlier upgrade-safe did not finish, and that file\n"
+        "  is the lock from before it. Compare it with uv.lock, then restore it\n"
+        "  (mv uv.lock.preupgrade uv.lock) or delete it, and run again.\n")
+
+
+def test_a_backup_that_is_a_folder_is_refused(repo, tools, capsys):
+    (repo / "uv.lock.preupgrade").mkdir()
+    assert "uv.lock.preupgrade exists" in refused(repo, tools, capsys)
+
+
+# --- refusals: paths ---------------------------------------------------------------
+
+#: Each way a path can be declared: what pyproject.toml says to name `{path}`.
+DECLARATIONS = {
+    "a-path-dependency": 'dependencies = ["x"]\n[tool.uv.sources]\nx = { path = "{path}" }\n',
+    "one-of-several-sources":
+        'dependencies = ["x"]\n[tool.uv.sources]\nx = [{ path = "{path}" }]\n',
+    "a-member": '[tool.uv.workspace]\nmembers = ["{path}"]\n',
+}
+#: The same as a `file://` URL, wherever a direct reference or a URL may stand.
+URLS = {
+    "a-dependency": 'dependencies = ["x @ {url}"]\n',
+    "an-optional-dependency": '[project.optional-dependencies]\ny = ["x @ {url}"]\n',
+    "a-group": '[dependency-groups]\ny = ["x @ {url}"]\n',
+    "dev-dependencies": '[tool.uv]\ndev-dependencies = ["x @ {url}"]\n',
+    "constraints": '[tool.uv]\nconstraint-dependencies = ["x @ {url}"]\n',
+    "overrides": '[tool.uv]\noverride-dependencies = ["x @ {url}"]\n',
+    "build-constraints": '[tool.uv]\nbuild-constraint-dependencies = ["x @ {url}"]\n',
+    "stated-metadata": ('[[tool.uv.dependency-metadata]]\nname = "z"\nversion = "1"\n'
+                        'requires-dist = ["x @ {url}"]\n'),
+    "a-url-source": 'dependencies = ["x"]\n[tool.uv.sources]\nx = { url = "{url}" }\n',
+    "a-git-source": 'dependencies = ["x"]\n[tool.uv.sources]\nx = { git = "{url}" }\n',
+    "a-git-reference": 'dependencies = ["x @ git+{url}"]\n',
+}
+
+
+def outside_package(repo: Path) -> Path:
+    write(repo.parent, {"outside/pyproject.toml": package("x")})
+    return repo.parent / "outside"
+
+
+@pytest.mark.parametrize("written", ["relative", "absolute"])
+@pytest.mark.parametrize("how", DECLARATIONS)
+def test_a_path_outside_the_repository_is_refused_and_named(repo, tools, capsys, how, written):
+    path = "../outside" if written == "relative" else str(outside_package(repo))
+    outside_package(repo)
+    declare(repo, DECLARATIONS[how].replace("{path}", path))
+    out = refused(repo, tools, capsys)
+    assert f"pyproject.toml" in out and f"declares {path}, which leads outside" in out
+
+
+@pytest.mark.parametrize("how", DECLARATIONS)
+def test_a_path_through_a_link_out_of_the_repository_is_refused(repo, tools, capsys, how):
+    outside_package(repo)
+    (repo / "libs").mkdir()
+    (repo / "libs" / "x").symlink_to(repo.parent / "outside")
+    declare(repo, DECLARATIONS[how].replace("{path}", "libs/x"))
+    assert "declares libs/x, which leads outside the repository through a link" in refused(
+        repo, tools, capsys)
+
+
+@pytest.mark.parametrize("how", DECLARATIONS)
+def test_an_absolute_path_back_into_the_repository_is_refused(repo, tools, capsys, how):
+    write(repo, {"libs/x/pyproject.toml": package("x")})
+    declare(repo, DECLARATIONS[how].replace("{path}", str(repo / "libs" / "x")))
+    out = refused(repo, tools, capsys)
+    assert "an absolute path back into the repository" in out and "relative path" in out
+    assert str(repo / "libs" / "x") in out
+
+
+@pytest.mark.parametrize("where", ["outside", "inside"])
+@pytest.mark.parametrize("how", URLS)
+def test_a_file_url_is_refused_wherever_it_stands(repo, tools, capsys, how, where):
+    outside_package(repo)
+    write(repo, {"libs/x/pyproject.toml": package("x")})
+    target = repo.parent / "outside" if where == "outside" else repo / "libs" / "x"
+    declare(repo, URLS[how].replace("{url}", target.as_uri()))
+    out = refused(repo, tools, capsys)
+    assert target.as_uri() in out and "pyproject.toml" in out
+    assert ("leads outside the repository" if where == "outside"
+            else "back into the repository") in out
+
+
+def test_a_file_url_with_a_variable_is_refused(repo, tools, capsys):
+    declare(repo, 'dependencies = ["x @ file:///${HOME}/x"]\n')
+    assert "with a variable in it" in refused(repo, tools, capsys)
+
+
+def test_a_project_root_path_out_of_the_repository_is_refused(repo, tools, capsys):
+    declare(repo, 'dependencies = ["x @ file:///${PROJECT_ROOT}/../outside"]\n')
+    assert "leads outside the repository" in refused(repo, tools, capsys)
+
+
+@pytest.mark.parametrize("pattern", ["../*", "libs/../../outside"])
+def test_members_that_reach_out_of_the_repository_are_refused(repo, tools, capsys, pattern):
+    declare(repo, f'[tool.uv.workspace]\nmembers = ["{pattern}"]\n')
+    assert "leads outside the repository" in refused(repo, tools, capsys)
+
+
+@pytest.mark.parametrize("name", ["uv.toml", ".python-version", "pyproject.toml", "members/one/pyproject.toml"])
+def test_a_file_that_is_a_link_out_of_the_repository_is_refused(repo, tools, capsys, name):
+    declare(repo, '[tool.uv.workspace]\nmembers = ["members/*"]\n')
+    (repo / name).parent.mkdir(parents=True, exist_ok=True)
+    (repo.parent / "elsewhere").write_text((repo / "pyproject.toml").read_text())
+    (repo / name).unlink(missing_ok=True)
+    (repo / name).symlink_to(repo.parent / "elsewhere")
+    out = refused(repo, tools, capsys)
+    assert name in out and "outside the repository" in out
+
+
+def test_a_member_with_no_project_file_that_links_out_is_refused(repo, tools, capsys):
+    declare(repo, '[tool.uv.workspace]\nmembers = ["m/*"]\n')
+    (repo.parent / "outside").mkdir()
+    (repo / "m").mkdir()
+    (repo / "m" / "out").symlink_to(repo.parent / "outside")
+    assert "through a link" in refused(repo, tools, capsys)
+
+
+@pytest.mark.parametrize("kind", ["unreadable", "a-folder", "not-toml", "not-utf-8"])
+def test_a_file_that_cannot_be_copied_faithfully_is_refused(repo, tools, capsys, kind):
+    if kind == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root opens anything")
+    write(repo, {"members/one/pyproject.toml": package("one")})
+    declare(repo, '[tool.uv.workspace]\nmembers = ["members/*"]\n')
+    member = repo / "members" / "one" / "pyproject.toml"
+    if kind == "unreadable":
+        member.chmod(0)
+    elif kind == "a-folder":
+        member.unlink()
+        member.mkdir()
+    else:
+        member.write_bytes(b"[project\n" if kind == "not-toml" else b"\xff\n")
+    assert "members/one/pyproject.toml" in refused(repo, tools, capsys)
+
+
+def test_a_path_outside_is_not_taken_for_one_beside_the_copy(repo, tools, capsys, temporary):
+    """uv would lock the other `outside`, which is what stands there from the copy."""
+    write(repo.parent.parent, {"outside/pyproject.toml": package("x")})
+    write(temporary, {"outside/pyproject.toml": package("x", version='version = "2.0"\n')})
+    declare(repo, 'dependencies = ["x"]\n[tool.uv.sources]\nx = { path = "../../outside" }\n')
+    assert "declares ../../outside, which leads outside" in refused(repo, tools, capsys)
+
+
+# --- refusals: local package folders and local indexes -----------------------------
+
+#: Settings that name a place, in a `uv.toml`; in pyproject.toml under [tool.uv].
+SETTINGS = {
+    "find-links": 'find-links = ["{place}"]\n',
+    "index-url": 'index-url = "{place}"\n',
+    "extra-index-url": 'extra-index-url = ["{place}"]\n',
+    "an-index": '[[{table}index]]\nname = "local"\nurl = "{place}"\n',
+}
+
+
+def place_of(repo: Path, where: str, written: str) -> str:
+    folder = (repo if where == "inside" else repo.parent) / "packages"
+    folder.mkdir(exist_ok=True)
+    if written == "url":
+        return folder.as_uri()
+    return "./packages" if where == "inside" else "../packages"
+
+
+@pytest.mark.parametrize("written", ["path", "url"])
+@pytest.mark.parametrize("where", ["inside", "outside"])
+@pytest.mark.parametrize("declared", ["pyproject.toml", "uv.toml", "a-member", "the-users"])
+@pytest.mark.parametrize("setting", SETTINGS)
+def test_a_local_folder_or_index_is_refused_wherever_it_is_declared(
+        repo, tools, capsys, monkeypatch, setting, declared, where, written):
+    place = place_of(repo, where, written)
+    text = SETTINGS[setting].replace("{place}", place)
+    if declared == "pyproject.toml":
+        declare(repo, "[tool.uv]\n" + text.replace("{table}", "tool.uv."))
+        named = "pyproject.toml"
+    elif declared == "uv.toml":
+        write(repo, {"uv.toml": text.replace("{table}", "")})
+        named = "uv.toml"
+    elif declared == "a-member":
+        declare(repo, '[tool.uv.workspace]\nmembers = ["m"]\n',
+                {"m/pyproject.toml": package("m", more="[tool.uv]\n"
+                                             + text.replace("{table}", "tool.uv."))})
+        named = "m/pyproject.toml"
+    else:
+        home = Path(os.environ["XDG_CONFIG_HOME"])
+        write(home, {"uv/uv.toml": text.replace("{table}", "")})
+        named = str(home / "uv" / "uv.toml")
+    out = refused(repo, tools, capsys)
+    assert f"{named} declares {place}, a local package folder or local index" in out
+
+
+@pytest.mark.parametrize("where", ["inside", "outside"])
+@pytest.mark.parametrize("name, value", [
+    ("UV_FIND_LINKS", "{place}"),
+    ("UV_FIND_LINKS", "https://files.test/simple,{place}"),
+    ("UV_INDEX", "{place}"),
+    ("UV_INDEX", "https://files.test/simple local={place}"),
+    ("UV_INDEX_URL", "{place}"),
+    ("UV_DEFAULT_INDEX", "local={place}"),
+    ("UV_EXTRA_INDEX_URL", "https://files.test/simple {place}"),
+])
+def test_a_local_folder_or_index_of_the_environment_is_refused(repo, tools, capsys, monkeypatch,
+                                                               name, value, where):
+    place = place_of(repo, where, "path")
+    monkeypatch.setenv(name, value.replace("{place}", place))
+    assert f"{name} declares {place}, a local package folder or local index" in refused(
+        repo, tools, capsys)
+
+
+@pytest.mark.parametrize("name, value", [
+    ("UV_INDEX", "one=https://files.test/simple two=HTTP://files.test/?q=1"),
+    ("UV_FIND_LINKS", "https://files.test/a,http://files.test/b"),
+    ("UV_DEFAULT_INDEX", "https://files.test/simple"),
+])
+def test_an_index_on_another_machine_is_not_refused(repo, tools, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    declare(repo, '[tool.uv]\nindex-url = "https://files.test/simple"\n'
+                  '[[tool.uv.index]]\nurl = "http://files.test/other"\n')
+    resolved(repo, tools)
+
+
+def test_the_users_settings_are_not_read_where_uv_reads_none(repo, tools, monkeypatch):
+    write(Path(os.environ["XDG_CONFIG_HOME"]), {"uv/uv.toml": 'find-links = ["/srv"]\n'})
+    monkeypatch.setenv("UV_NO_CONFIG", "1")
+    resolved(repo, tools)
+
+
+def test_the_users_settings_are_found_in_home_without_xdg(repo, tools, capsys, monkeypatch,
+                                                          tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", "relative")
+    write(tmp_path / "home", {".config/uv/uv.toml": 'find-links = ["/srv"]\n'})
+    assert "declares /srv, a local package folder" in refused(repo, tools, capsys)
+
+
+def test_the_systems_settings_are_read(repo, tools, capsys, monkeypatch, tmp_path):
+    monkeypatch.delenv("UV_NO_SYSTEM_CONFIG")
+    monkeypatch.setenv("XDG_CONFIG_DIRS", str(tmp_path / "system"))
+    write(tmp_path / "system", {"uv/uv.toml": 'find-links = ["/srv"]\n'})
+    assert "declares /srv, a local package folder" in refused(repo, tools, capsys)
+
+
+def test_a_config_file_is_read_instead_of_the_users(repo, tools, capsys, monkeypatch, tmp_path):
+    write(tmp_path, {"config.toml": 'find-links = ["/srv/packages"]\n'})
+    monkeypatch.setenv("UV_CONFIG_FILE", str(tmp_path / "config.toml"))
+    out = refused(repo, tools, capsys)
+    assert "UV_CONFIG_FILE" in out and "/srv/packages" in out
+
+
+# --- refusals: variables that hold a relative path ---------------------------------
+
+@pytest.mark.parametrize("name, value", [
+    ("UV_CONFIG_FILE", "uv.toml"), ("UV_CONFIG_FILE", "../config.toml"),
+    ("UV_PYTHON", "./.venv/bin/python"), ("UV_PYTHON", "envs/python"),
+    ("UV_PYTHON", "~/python"), ("UV_PYTHON", "a-folder"),
+    ("UV_CACHE_DIR", ".uv-cache"), ("UV_PYTHON_INSTALL_DIR", "pythons"),
+    ("UV_PYTHON_CACHE_DIR", "cache"), ("UV_PYTHON_BIN_DIR", "bin"),
+    ("UV_CREDENTIALS_DIR", "credentials"), ("NETRC", "netrc"), ("SSL_CERT_FILE", "ca.pem"),
+    ("SSL_CLIENT_CERT", "client.pem"), ("SSL_CERT_DIR", "/etc/ssl/certs:certs"),
+    ("UV_PYTHON_SEARCH_PATH", "/usr/bin:bin"), ("UV_PYTHON_DOWNLOADS_JSON_URL", "downloads.json"),
+])
+def test_a_relative_path_in_a_variable_is_refused(repo, tools, capsys, monkeypatch, name, value):
+    (repo / "a-folder").mkdir()
+    monkeypatch.setenv(name, value)
+    out = refused(repo, tools, capsys)
+    assert f"{name} holds the relative path" in out and value.rpartition(":")[2] in out
+
+
+@pytest.mark.parametrize("name, value", [
+    ("UV_PYTHON", "3.13"), ("UV_PYTHON", "python3.13"), ("UV_PYTHON", "/usr/bin/python3"),
+    ("UV_CACHE_DIR", "/var/cache/uv"), ("SSL_CERT_DIR", "/etc/ssl/certs:/usr/certs"),
+    ("UV_PYTHON_DOWNLOADS_JSON_URL", "https://files.test/downloads.json"),
+    ("UV_PROJECT_ENVIRONMENT", "envs/project"),
+])
+def test_what_is_no_relative_path_is_not_refused(repo, tools, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    resolved(repo, tools)
+
+
+# --- refusals: settings and workspaces above ---------------------------------------
+
+ABOVE = {
+    "a-uv-toml": ("uv.toml", "offline = true\n"),
+    "an-empty-uv-toml": ("uv.toml", ""),
+    "a-tool-uv-table": ("pyproject.toml", "[tool.uv]\noffline = true\n"),
+}
+
+
+@pytest.mark.parametrize("far", [False, True], ids=["next", "further"])
+@pytest.mark.parametrize("kind", ABOVE)
+def test_settings_above_the_repository_are_refused(repo, tools, capsys, kind, far):
+    name, content = ABOVE[kind]
+    folder = repo.parent.parent if far else repo.parent
+    write(folder, {name: content})
+    out = refused(repo, tools, capsys)
+    assert str(folder / name) in out and "[tool.uv] table" in out and "even an empty one" in out
+
+
+@pytest.mark.parametrize("own", ["[tool.uv]\n", "uv.toml"], ids=["a-table", "a-file"])
+def test_settings_of_its_own_stop_uv_reading_those_above(repo, tools, own):
+    write(repo.parent, {"uv.toml": "offline = true\n"})
+    if own == "uv.toml":
+        write(repo, {"uv.toml": ""})
+    else:
+        declare(repo, own)
+    resolved(repo, tools)
+
+
+@pytest.mark.parametrize("name", ["UV_CONFIG_FILE", "UV_NO_CONFIG"])
+def test_settings_above_are_not_read_where_uv_discovers_none(repo, tools, monkeypatch, tmp_path,
+                                                             name):
+    write(repo.parent, {"uv.toml": "offline = true\n"})
+    write(tmp_path, {"config.toml": ""})
+    monkeypatch.setenv(name, str(tmp_path / "config.toml") if name == "UV_CONFIG_FILE" else "1")
+    resolved(repo, tools)
+
+
+@pytest.mark.parametrize("content", ["[tool.ruff]\n", "not [ toml\n"])
+def test_a_project_file_above_that_says_nothing_of_uv_is_not_refused(repo, tools, content):
+    write(repo.parent, {"pyproject.toml": content})
+    resolved(repo, tools)
+
+
+@pytest.mark.parametrize("members", ['["repo"]', '["*"]', '["../up/*"]', '["**"]'])
+def test_a_workspace_above_that_lists_the_repository_is_refused(repo, tools, capsys, members):
+    top, members = ((repo.parent.parent, members.replace("../up", "up")
+                     .replace('"repo"', '"up/repo"').replace('["*"]', '["*/*"]'))
+                    if "up" in members else (repo.parent, members))
+    write(top, {"pyproject.toml": f"[tool.uv.workspace]\nmembers = {members}\n"})
+    assert f"uv would take {top}, above the repository, as the workspace root" in refused(
+        repo, tools, capsys)
+
+
+@pytest.mark.parametrize("above", [
+    {"pyproject.toml": '[tool.uv.workspace]\nmembers = ["other"]\n'},
+    {"pyproject.toml": '[tool.uv.workspace]\nmembers = ["*"]\nexclude = ["re*"]\n'},
+    # The nearest project file above decides.
+    {"pyproject.toml": "[tool.ruff]\n",
+     "../pyproject.toml": '[tool.uv.workspace]\nmembers = ["up/repo"]\n'},
+], ids=["not-listed", "excluded", "a-nearer-project-file"])
+def test_a_workspace_above_that_does_not_take_the_repository_is_not_refused(repo, tools, above):
+    """With settings of its own, since a workspace's [tool.uv] is settings too."""
+    write(repo.parent, above)
+    declare(repo, "[tool.uv]\n")
+    resolved(repo, tools)
+
+
+def test_a_workspace_above_is_settings_above_as_well(repo, tools, capsys):
+    write(repo.parent, {"pyproject.toml": '[tool.uv.workspace]\nmembers = ["other"]\n'})
+    assert "uv would read its settings from" in refused(repo, tools, capsys)
+
+
+def test_a_project_that_is_a_workspace_is_its_own_root(repo, tools):
+    write(repo.parent, {"pyproject.toml": '[tool.uv.workspace]\nmembers = ["repo"]\n'})
+    declare(repo, "[tool.uv.workspace]\nmembers = []\n")
+    resolved(repo, tools)
+
+
+def test_no_project_file_and_one_above_is_refused(repo, tools, capsys):
+    (repo / "pyproject.toml").unlink()
+    write(repo.parent, {"pyproject.toml": "[tool.ruff]\n"})
+    assert f"There is no pyproject.toml here, so uv would take {repo.parent}" in refused(
+        repo, tools, capsys)
+
+
+@pytest.mark.parametrize("name, value", [
+    ("UV_PROJECT", "{up}/other"), ("UV_WORKING_DIR", "{up}/other"),
+    ("UV_PROJECT", "../other"), ("UV_WORKING_DIR", "..")])
+def test_uv_sent_to_another_folder_is_refused(repo, tools, capsys, monkeypatch, name, value):
+    write(repo.parent, {"other/pyproject.toml": PROJECT})
+    monkeypatch.setenv(name, value.replace("{up}", str(repo.parent)))
+    assert f"{name} leads to another folder than the repository's root" in refused(
+        repo, tools, capsys)
+
+
+def test_a_project_named_from_another_working_directory_is_refused(repo, tools, capsys,
+                                                                   monkeypatch):
+    monkeypatch.setenv("UV_PROJECT", str(repo))
+    monkeypatch.setenv("UV_WORKING_DIR", str(repo.parent))
+    assert "UV_WORKING_DIR leads to another folder" in refused(repo, tools, capsys)
+
+
+@pytest.mark.parametrize("project, working", [
+    (".", None), (None, "."), ("../repo", "../repo"), ("{repo}", "{repo}")])
+def test_uv_sent_to_the_repository_is_not_refused(repo, tools, monkeypatch, project, working):
+    for name, value in (("UV_PROJECT", project), ("UV_WORKING_DIR", working)):
+        if value:
+            monkeypatch.setenv(name, value.replace("{repo}", str(repo)))
+    resolved(repo, tools)
+
+
+# --- refusals: the temporary directory ---------------------------------------------
+
+@pytest.mark.parametrize("name", ["TMPDIR", "TEMP", "TMP"])
+@pytest.mark.parametrize("value", ["{repo}/tmp", "tmp", "{repo}"])
+def test_a_temporary_directory_inside_the_repository_is_refused(repo, tools, capsys, monkeypatch,
+                                                                name, value):
+    (repo / "tmp").mkdir()
+    monkeypatch.setenv(name, value.replace("{repo}", str(repo)))
+    assert "inside the repository" in refused(repo, tools, capsys)
+
+
+def test_a_temporary_directory_chosen_inside_the_repository_is_refused(repo, tools, capsys,
+                                                                       monkeypatch):
+    """As `tempfile` does when it can write nowhere else."""
+    (repo / "tmp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(repo / "tmp"))
+    assert "lies inside the repository" in refused(repo, tools, capsys)
+
+
+# --- refusals: what would have to be built -----------------------------------------
+
+FIELDS = ("version", "dependencies", "optional-dependencies", "requires-python")
+BUILD_SYSTEM = '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+#: Where a package may be, and how the project comes to depend on it.
+PLACES = {
+    "the-project": ("pyproject.toml", ""),
+    "a-member": ("m/pyproject.toml", '[tool.uv.workspace]\nmembers = ["m"]\n'),
+    "a-path-dependency": ("m/pyproject.toml",
+                          'dependencies = ["built"]\n[tool.uv.sources]\nbuilt = { path = "m" }\n'),
+}
+
+
+def built(repo: Path, place: str, body: str) -> None:
+    """Put `body`, a pyproject.toml of the package `built`, at `place`."""
+    name, project = PLACES[place]
+    if place != "the-project":
+        declare(repo, project)
+    write(repo, {name: body})
+
+
+def dynamic(field: str, more: str = "") -> str:
+    version = "" if field == "version" else 'version = "1.0"\n'
+    return f'[project]\nname = "built"\n{version}dynamic = ["{field}"]\n{more}'
+
+
+@pytest.mark.parametrize("system", ["", BUILD_SYSTEM], ids=["no-build-system", "a-build-system"])
+@pytest.mark.parametrize("field", FIELDS)
+@pytest.mark.parametrize("place", PLACES)
+def test_a_dynamic_field_that_uv_builds_for_is_refused(repo, tools, capsys, place, field, system):
+    built(repo, place, dynamic(field, system))
+    out = refused(repo, tools, capsys)
+    assert f"{PLACES[place][0]}: uv would build built for its metadata" in out
+    assert f"`dynamic` names {field}" in out
+
+
+@pytest.mark.parametrize("source", ["hatch-version-file", "git-tags"])
+def test_a_version_read_from_elsewhere_is_refused(repo, tools, capsys, source):
+    table = ('[tool.hatch.version]\npath = "src/built/__init__.py"\n'
+             if source == "hatch-version-file" else '[tool.hatch.version]\nsource = "vcs"\n')
+    built(repo, "the-project", dynamic("version", BUILD_SYSTEM + table))
+    assert "`dynamic` names version" in refused(repo, tools, capsys)
+
+
+@pytest.mark.parametrize("requirement", ["x @ ./libs/x", "x @ libs/x", "x @ file:libs/x", "?? x"])
+@pytest.mark.parametrize("key", ["dependencies", "optional-dependencies"])
+def test_a_requirement_uv_reads_only_by_building_is_refused(repo, tools, capsys, key,
+                                                            requirement):
+    text = (f'dependencies = ["{requirement}"]\n' if key == "dependencies"
+            else f'[project.optional-dependencies]\ny = ["{requirement}"]\n')
+    declare(repo, text)
+    out = refused(repo, tools, capsys)
+    assert f"uv cannot read '{requirement}' in {key} without a build" in out
+
+
+def test_dependencies_only_for_poetry_are_refused(repo, tools, capsys):
+    declare(repo, '[tool.poetry.dependencies]\npython = "^3.13"\n')
+    assert "its dependencies are only in [tool.poetry]" in refused(repo, tools, capsys)
+
+
+@pytest.mark.parametrize("files", [{"m/setup.py": "x\n"}, {"m/setup.cfg": "x\n"}],
+                         ids=["setup-py", "setup-cfg"])
+def test_a_path_dependency_with_no_static_metadata_is_refused(repo, tools, capsys, files):
+    declare(repo, PLACES["a-path-dependency"][1], files)
+    assert "m: built has no static metadata" in refused(repo, tools, capsys)
+
+
+@pytest.mark.parametrize("content", ["[tool.ruff]\n", BUILD_SYSTEM], ids=["ruff", "a-backend"])
+def test_a_path_dependency_with_no_project_table_is_refused(repo, tools, capsys, content):
+    built(repo, "a-path-dependency", content)
+    assert "m/pyproject.toml: built has no static metadata" in refused(repo, tools, capsys)
+
+
+def stating(*entries: str) -> str:
+    return "".join(f"[[tool.uv.dependency-metadata]]\n{entry}\n" for entry in entries)
+
+
+NAMED = 'name = "Built"\nversion = "1.0"'
+
+
+@pytest.mark.parametrize("system", ["", BUILD_SYSTEM], ids=["no-build-system", "a-build-system"])
+@pytest.mark.parametrize("field", FIELDS)
+@pytest.mark.parametrize("place", PLACES)
+def test_stated_metadata_means_no_build(repo, tools, place, field, system):
+    """The entry has the package's name, spelled any way, and a version."""
+    body = dynamic(field, system)
+    name, project = PLACES[place]
+    if place == "the-project":
+        write(repo, {name: body + stating(NAMED)})
+    else:
+        declare(repo, project + stating(NAMED), {name: body})
+    resolved(repo, tools)
+
+
+@pytest.mark.parametrize("where", ["uv.toml", "UV_CONFIG_FILE"])
+def test_stated_metadata_is_read_from_where_uv_takes_it(repo, tools, monkeypatch, tmp_path,
+                                                        where):
+    write(repo, {"pyproject.toml": dynamic("dependencies")})
+    entry = f"[[dependency-metadata]]\n{NAMED}\n"
+    if where == "uv.toml":
+        write(repo, {"uv.toml": entry})
+    else:
+        write(tmp_path, {"config.toml": entry})
+        monkeypatch.setenv("UV_CONFIG_FILE", str(tmp_path / "config.toml"))
+    resolved(repo, tools)
+
+
+@pytest.mark.parametrize("case", ["a-uv-toml-hides-the-table", "UV_NO_CONFIG", "another-name",
+                                  "another-version", "no-version", "two-entries-for-a-dynamic-one",
+                                  "a-version-nobody-can-read"])
+def test_metadata_that_may_not_be_enough_is_refused(repo, tools, capsys, monkeypatch, case):
+    field = "version" if case in ("no-version", "two-entries-for-a-dynamic-one") else "dependencies"
+    entries = {
+        "another-name": ['name = "other"\nversion = "1.0"'],
+        "another-version": ['name = "built"\nversion = "2.0"'],
+        "no-version": ['name = "built"'],
+        "two-entries-for-a-dynamic-one": [NAMED, 'name = "built"\nversion = "2.0"'],
+        "a-version-nobody-can-read": ['name = "built"\nversion = "one"'],
+    }.get(case, [NAMED])
+    write(repo, {"pyproject.toml": dynamic(field) + stating(*entries)})
+    if case == "a-uv-toml-hides-the-table":
+        write(repo, {"uv.toml": ""})
+    if case == "UV_NO_CONFIG":
+        monkeypatch.setenv("UV_NO_CONFIG", "true")
+    assert "uv would build built for its metadata" in refused(repo, tools, capsys)
+
+
+def test_the_version_stated_has_to_be_the_packages_own(repo, tools):
+    """PEP 440, so 1.0.0 is 1.0."""
+    write(repo, {"pyproject.toml": dynamic("dependencies")
+                 + stating('name = "built"\nversion = "1.0.0"')})
+    resolved(repo, tools)
+
+
+@pytest.mark.parametrize("body", [
+    'dynamic = ["readme", "scripts", "classifiers"]\n',
+    'dependencies = ["x", "y[z] >= 1 ; python_version > \'3\'"]\n',
+    'dependencies = ["x @ https://files.test/x.tar.gz", "y @ git+ssh://git@h.test/y"]\n',
+    'dependencies = []\n[tool.poetry.dependencies]\npython = "^3.13"\n',
+    'dynamic = ["dependencies-of-another-kind"]\n',
+])
+def test_what_uv_reads_without_building_is_not_refused(repo, tools, body):
+    declare(repo, body)
+    resolved(repo, tools)
+
+
+def test_a_member_left_out_by_exclude_is_not_judged(repo, tools):
+    declare(repo, '[tool.uv.workspace]\nmembers = ["m/*"]\nexclude = ["m/b*"]\n',
+            {"m/built/pyproject.toml": dynamic("version")})
+    resolved(repo, tools)
+
+
+def test_a_project_file_on_the_way_to_a_member_is_not_judged(repo, tools):
+    """uv takes nothing from it but whether it declares a workspace."""
+    declare(repo, '[tool.uv.workspace]\nmembers = ["m/one"]\n', {
+        "m/one/pyproject.toml": package("one"),
+        "m/pyproject.toml": dynamic("version", '[tool.uv]\nfind-links = ["/srv"]\n')})
+    resolved(repo, tools)
+
+
+def test_a_workspace_on_the_way_to_a_package_brings_its_members(repo, tools, capsys):
+    declare(repo, 'dependencies = ["x"]\n[tool.uv.sources]\nx = { path = "libs/x" }\n', {
+        "libs/x/pyproject.toml": package("x"),
+        "libs/pyproject.toml": '[tool.uv.workspace]\nmembers = ["x", "built"]\n',
+        "libs/built/pyproject.toml": dynamic("version")})
+    assert "libs/built/pyproject.toml: uv would build built" in refused(repo, tools, capsys)
+
+
+def test_a_refusal_comes_before_anything_is_resolved_for_a_malformed_file_too(repo, tools, capsys):
+    """A malformed file of accepted advisories stops it first, as before."""
+    declare(repo, 'dependencies = ["x @ file:///srv/x"]\n')
+    write(repo, {"supply-chain/accepted-advisories.toml": "schema = 9\n"})
+    assert cli.main(["upgrade-safe"]) == 1
+    assert "is malformed" in capsys.readouterr().out and tools.calls() == []
+
+
+def test_a_value_of_the_wrong_kind_is_left_to_uv(repo, tools):
+    """uv fails on it; reading it must not fail here."""
+    write(repo, {"pyproject.toml": (
+        'dependency-groups = 3\n[project]\nname = "built"\nversion = "1.0"\n'
+        'dependencies = "x"\n[tool.uv]\nsources = 4\nindex = [5]\nfind-links = 6\n'
+        'workspace = 7\n')})
+    tools.on("uv", "lock --upgrade", exit=2)
+    assert cli.main(["upgrade-safe"]) == 1
+    assert [c["args"][0] for c in tools.calls("uv") if c["args"][0] != "python"] == ["lock"]
+
+
+def test_the_candidate_is_told_from_the_old_lock():
+    """So that a test that finds the old one cannot be finding the new."""
+    assert tomllib.loads(OLD_LOCK) == tomllib.loads(NEW_LOCK) and OLD_LOCK != NEW_LOCK
