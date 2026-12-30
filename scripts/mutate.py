@@ -214,8 +214,9 @@ def main(args: list[str]) -> int:
             print(f"share {index}/{total} has no rows: there are {len(MUTANTS)} in all")
             return 1
         # Said first, and again beside the count, which alone would read as the whole check.
-        print(f"share {index}/{total}: {len(rows)} of the {len(MUTANTS)} rows", flush=True)
-        of_share = f" in share {index}/{total}, {len(rows)} of the {len(MUTANTS)} rows"
+        which = f"share {index}/{total}, {len(rows)} of the {len(MUTANTS)} rows"
+        print(which, flush=True)
+        of_share = f" in {which}"
     problem = unmodified_problem()
     if problem:
         print(f"The suite does not pass on the unmodified code, so no mutant was run.\n{problem}")

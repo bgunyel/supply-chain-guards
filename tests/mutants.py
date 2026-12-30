@@ -2206,3 +2206,18 @@ MUTANTS += [
      "return advisories.parse(held.stdout, today())",
      "return advisories.parse(held.stdout, date.max)"),
 ]
+
+#: This repository's own CI.
+CI = "../../.github/workflows/ci.yml"
+
+MUTANTS += [
+    # --- the check a merge into main waits for ---
+    ("final-job-skipped-when-a-job-failed", CI, "    if: always()\n", ""),
+    ("final-job-does-not-wait-for-the-shares", CI,
+     "    needs: [suite, mutation]\n", "    needs: [suite]\n"),
+    ("final-job-passes-if-either-did", CI,
+     "$SUITE == success && $MUTATION == success", "$SUITE == success || $MUTATION == success"),
+    ("final-job-passes-what-did-not-fail", CI,
+     "$SUITE == success && $MUTATION == success", "$SUITE != failure && $MUTATION != failure"),
+    ("share-total-written-twice", CI, "/${{ strategy.job-total }}", "/40"),
+]

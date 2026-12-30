@@ -296,7 +296,7 @@ def test_a_share_says_which_rows_its_count_is_of(mutate):
     """"2 of 2 mutants caught" alone would read as the whole check."""
     code, out = mutate(*FIVE, args=("--share", "0/3"))
     assert code == 0, out
-    assert out.splitlines()[0] == "share 0/3: 2 of the 5 rows"
+    assert out.splitlines()[0] == "share 0/3, 2 of the 5 rows"
     assert out.splitlines()[-1] == "2 of 2 mutants caught in share 0/3, 2 of the 5 rows"
 
 
