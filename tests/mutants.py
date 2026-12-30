@@ -1837,7 +1837,7 @@ MUTANTS += [
      "        return 1\n    return 0 if advisories.FILE.exists() else scan(args)"),
     ("accepted-advisory-adopts-past-guarddog", "cli.py",
      "    if status != 0:\n        say(\"\", \"✗ Candidate fails GuardDog",
-     "    if status != 0 and not advisories.FILE.exists():\n"
+     "    if status != 0 and not (repository / advisories.FILE).exists():\n"
      "        say(\"\", \"✗ Candidate fails GuardDog"),
 
     # --- accepted advisories: what an entry covers ---
