@@ -482,15 +482,15 @@ def test_a_url_that_needs_a_credential_fails_without_asking_for_one(
     askpass.chmod(0o755)
     for variable in ("GIT_ASKPASS", "SSH_ASKPASS"):
         monkeypatch.setenv(variable, str(askpass))
-    url = f"https://us3r:tok3n@{host}/r?key=s3cr3t"
+    url = f"https://us!3r:tok!3n@{host}/r?key=s3cr3t"
     assert run(requirements(f"pkg @ git+{url}@{SHA}")) == 1
     out = capsys.readouterr().out
     assert f"INCOMPLETE pkg @ git+https://{host}/r@{SHA}  (git-access-refused)" in out
     assert not prompted.exists()
     # The user, the token and the query never left this process.
     assert asked and all(credential is None for _, credential in asked)
-    assert all("s3cr3t" not in path and "tok3n" not in path for path, _ in asked)
-    for secret in ("us3r", "tok3n", "s3cr3t"):
+    assert all("s3cr3t" not in path and "tok!3n" not in path for path, _ in asked)
+    for secret in ("us!3r", "tok!3n", "s3cr3t"):
         assert secret not in out
         assert not any(secret in path.read_text() for path in isolated_cache.rglob("*")
                        if path.is_file())
@@ -499,11 +499,11 @@ def test_a_url_that_needs_a_credential_fails_without_asking_for_one(
 def test_a_secret_that_git_repeats_is_taken_out(
         server, guarddog, requirements, isolated_cache, capsys):
     server.answer(stderr="fatal: deploy@example.test says hunter2 is wrong for "
-                         "https://tok3n@h/x?key=s3cr3t\n")
+                         "https://tok!3n@h/x?key=s3cr3t\n")
     assert run(requirements(f"pkg @ git+ssh://deploy:hunter2@example.test/pkg.git@{SHA}")) == 1
     out = capsys.readouterr().out
     assert "git-fetch-failed: git fetch failed: fatal: " in out
-    for secret in ("deploy", "hunter2", "tok3n", "s3cr3t"):
+    for secret in ("deploy", "hunter2", "tok!3n", "s3cr3t"):
         assert secret not in out
     # The user name ssh needs did reach ssh.
     assert server.fetches()[0]["args"][-2] == "deploy@example.test"
