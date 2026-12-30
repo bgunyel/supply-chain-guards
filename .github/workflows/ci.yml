@@ -27,7 +27,6 @@ concurrency:
 jobs:
   suite:
     name: suite
-    continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
@@ -39,7 +38,7 @@ jobs:
           version: "0.12.5"
           enable-cache: false
       - name: tests
-        run: exit 1
+        run: uv run --frozen --group test pytest -q tests
 
   mutation:
     name: mutation check
@@ -65,7 +64,9 @@ jobs:
           version: "0.12.5"
           enable-cache: false
       - name: mutation check, every known defect of this share caught
-        run: 'true'
+        run: >-
+          uv run --frozen --group test python scripts/mutate.py
+          --share ${{ strategy.job-index }}/${{ strategy.job-total }}
 
   # The one check named `tests`. GitHub skips a job when one it needs has failed,
   # and a skipped required check may not block a merge, so this one always runs
