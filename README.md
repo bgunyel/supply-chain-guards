@@ -80,13 +80,18 @@ upgrade-safe: ; supply-chain-guards upgrade-safe
    `.python-version` and `.python-versions`, what uv reads of each workspace
    member and each path dependency inside the repository, and the wheels and
    archives given by a relative path.
-2. There it runs `uv lock --upgrade --no-build --binary` and both scans. The
-   repository's `uv.lock` stays the old one for as long as this takes. An empty
-   `uv.toml` and `pyproject.toml` above the copy keep uv from reading anything
-   planted higher up. `UV_PROJECT` and `UV_WORKING_DIR` are not passed on, and
+2. It locks the copy with `uv --directory <repository> --project <copy> lock
+   --upgrade --no-build --binary`, and runs both scans on the result. The
+   repository's `uv.lock` stays the old one for as long as this takes. uv runs
+   in the repository, as `uv lock` there would, so what it reads against that
+   folder means what it did: a relative path in `.python-version` or in your
+   own, the `home` of an environment, a version manager's shim on `PATH`. It
+   locks the copy, and writes nothing in the repository.
    `UV_PROJECT_ENVIRONMENT` names the repository's environment (`.venv`, or the
-   one you set it to), so uv takes the Python `uv lock` would take there. It
-   reads that environment and does not write to it.
+   one you set it to), which the copy does not have, and `PROJECT_ROOT` names
+   the copy. `UV_PROJECT` and `UV_WORKING_DIR` are not passed on. An empty
+   `uv.toml` and `pyproject.toml` above the copy keep uv from reading anything
+   planted higher up.
 3. When both scans have passed, it compares the repository with what it copied.
    If `uv.lock` or another copied file has changed, is gone or has become a
    link, or a `uv.toml`, a `.python-version` or a workspace member has appeared,
@@ -124,6 +129,8 @@ with earlier versions:
 | an absolute path back into the repository, a workspace's `members` or `exclude` pattern included | write it relative; in a `[project]` requirement, as `name @ file:///${PROJECT_ROOT}/path` |
 | a local package folder (`find-links`) or a local index (a folder or a `file://` URL), inside the repository too, set in the project, in your or the system's `uv.toml`, in `UV_CONFIG_FILE` or in `UV_FIND_LINKS`, `UV_INDEX`, `UV_DEFAULT_INDEX`, `UV_INDEX_URL` or `UV_EXTRA_INDEX_URL` | serve it over http or https, or depend on each wheel by path. A package locked from a local folder has no hash, so an upgrade that took one never passed |
 | a relative path in an environment variable uv reads: `UV_CACHE_DIR`, `UV_CONFIG_FILE`, `UV_PYTHON` (a version or a name is no path), `UV_PYTHON_INSTALL_DIR`, `UV_PYTHON_CACHE_DIR`, `UV_PYTHON_BIN_DIR`, `UV_PYTHON_SEARCH_PATH`, `UV_PYTHON_DOWNLOADS_JSON_URL`, `UV_CREDENTIALS_DIR`, `NETRC`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SSL_CLIENT_CERT`, `HOME`, `CONDA_PREFIX`, `XDG_CONFIG_DIRS` | make it absolute, or unset it |
+| `cache-dir` is a relative path (`~` and `$HOME` are relative to uv), in the project's settings or in yours, and `UV_CACHE_DIR` is not set: uv would write its cache in the repository | make it absolute, or set `UV_CACHE_DIR` |
+| a `${PROJECT_ROOT}` reference while `PROJECT_ROOT` is set to anything but the repository's root: uv would expand it to that | unset it |
 | `UV_FROZEN` is on: `uv lock --upgrade` then resolves nothing and reports success, so earlier versions said that they had updated a lock they had not | unset it |
 | a `uv.toml`, or a `pyproject.toml` with `[tool.uv]`, above the repository, that uv would read | give the project a `[tool.uv]` table, even an empty one |
 | uv would take a folder above the repository as the workspace root, by what its `pyproject.toml` says or by what `uv workspace dir` says | exclude the repository from that workspace, or give it a `[tool.uv.workspace]` of its own |
@@ -602,13 +609,13 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-2270 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+2313 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
-network beyond the machine and no access to the real cache. The 40 that depend
+network beyond the machine and no access to the real cache. The 62 that depend
 on what uv does, when told to build nothing and when run in the private copy,
 run the real `uv`, with a cache and settings of their own. Those that tell which
 Python uv takes need two minor versions of Python on the machine, and are
-skipped, saying so, where there is one. A mutation check plants 892
+skipped, saying so, where there is one. A mutation check plants 906
 known defects in the code and the workflow, one at a time, and requires the
 tests to catch each one: to run, and to fail. Both run on every push to a
 `dev-NN` branch and every pull request into one or into main, and the gate
