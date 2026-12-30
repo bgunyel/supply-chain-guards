@@ -31,7 +31,7 @@ from pathlib import Path
 import pytest
 from packaging.utils import canonicalize_name
 
-from supply_chain_guards import gitsource
+from supply_chain_guards import cli, gitsource
 
 #: Exits that all mean "failed": what a tool returns for a finding, for a wrong
 #: call or an error of its own, and -9, which is `subprocess`'s way of saying
@@ -410,7 +410,8 @@ def real_uv(tmp_path, tools, monkeypatch) -> str:
     """The real `uv` on PATH ahead of the fake, reading nothing of this machine's.
 
     No settings, cache, index or download of the machine's: the interpreters it
-    has are the one thing left to find, where CI installs them included.
+    has are the one thing left to find, where CI installs them included. They are
+    never to be written to, which a sync could: see `own_environment_only`.
     """
     assert REAL_UV, "this test needs uv on PATH"
     for variable in [name for name in os.environ if name.startswith("UV_")]:
@@ -425,7 +426,26 @@ def real_uv(tmp_path, tools, monkeypatch) -> str:
     uv_bin.mkdir()
     (uv_bin / "uv").symlink_to(REAL_UV)
     monkeypatch.setenv("PATH", f"{uv_bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(cli, "run", own_environment_only(cli.run, tmp_path))
     return REAL_UV
+
+
+def own_environment_only(run, root: Path):
+    """`run`, but no `uv sync` except into a virtual environment under `root`.
+
+    A sync takes a folder with an interpreter and no pyvenv.cfg for that
+    interpreter's own installation, and uninstalls from it what the lock does
+    not name: from the machine's Python, when a test makes such a folder.
+    """
+    def guarded(*argv: str, **kwargs):
+        if argv[:2] == ("uv", "sync"):
+            chosen = Path(os.environ.get("UV_PROJECT_ENVIRONMENT") or ".venv").resolve()
+            assert chosen.is_relative_to(root.resolve()) and (
+                not chosen.exists() or (chosen / "pyvenv.cfg").is_file()), (
+                f"this test would let uv sync into {chosen}, which may not be its own")
+        return run(*argv, **kwargs)
+
+    return guarded
 
 
 def wheel(folder: Path, name: str, version: str) -> Path:

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import REAL_UV, snapshot, wheel, write
+from conftest import REAL_UV, own_environment_only, snapshot, wheel, write
 from supply_chain_guards import cli
 
 LOCK_BEFORE = 'version = 1\nrequires-python = ">=3.8"\n'
@@ -231,6 +231,9 @@ PYTHON_CASES = ["a-venv", "a-pin", "a-pin-over-a-venv", "VIRTUAL_ENV", "a-venv-f
 def test_the_python_is_the_one_uv_lock_takes_in_the_repository(repo, tools, monkeypatch,
                                                                tmp_path, case):
     """With no requires-python, the interpreter decides it."""
+    # The lock is what is asked about. A sync of some of these would reach past
+    # the test: see `own_environment_only`.
+    monkeypatch.setattr(cli, "_sync_adopted", lambda: 0)
     default, other = two_pythons()
     monkeypatch.setenv("UV_OFFLINE", "1")
     write(repo, {"pyproject.toml": project("the-project", requires="")})
@@ -423,3 +426,20 @@ def test_a_lock_that_does_not_fit_is_not_rewritten_by_the_sync(repo, tools, monk
     assert cli.main(["upgrade-safe"]) == 1
     assert (repo / "uv.lock").read_text() == expected
     assert "uv sync failed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("shape", ["no-pyvenv.cfg", "outside"])
+def test_no_test_here_can_sync_what_is_not_its_own(tmp_path, monkeypatch, shape):
+    """The guard the tests above stand behind, with nothing behind it to run."""
+    ran: list = []
+    guarded = own_environment_only(lambda *argv: ran.append(argv), tmp_path / "own")
+    chosen = tmp_path / ("own/.venv" if shape == "no-pyvenv.cfg" else "beside/.venv")
+    chosen.mkdir(parents=True)
+    if shape == "outside":
+        (chosen / "pyvenv.cfg").write_text("")
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(chosen))
+    with pytest.raises(AssertionError, match="may not be its own"):
+        guarded("uv", "sync", "--all-groups", "--locked")
+    assert ran == []
+    guarded("uv", "lock")
+    assert ran == [("uv", "lock")]
