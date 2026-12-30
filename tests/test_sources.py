@@ -122,7 +122,7 @@ def test_the_user_of_an_ssh_url_is_kept_for_the_fetch_alone(parse):
 
 
 def test_an_https_url_is_fetched_without_its_user_and_query(parse):
-    [source] = parse(f"p @ git+https://user:tok3n@h/r?key=s3cret@{SHA}")
+    [source] = parse(f"p @ git+https://user:tok!3n@h/r?key=s3cret@{SHA}")
     assert source.key == f"p @ git+https://h/r@{SHA}"
     assert source.git.url == "https://h/r"
 
@@ -173,7 +173,7 @@ LOCKED = lock_text(
     package("absdep", '{ directory = "/srv/abs dep" }'),
     package("whldep", '{ path = "dist/whldep-1.0-py3-none-any.whl" }',
             f'wheels = [{{ filename = "whldep-1.0-py3-none-any.whl", hash = "sha256:{HASH}" }}]'),
-    package("pysocks", f'{{ url = "https://user:pw9@{ARCHIVE}?token=s3cr3t" }}',
+    package("pysocks", f'{{ url = "https://user:pw!9@{ARCHIVE}?token=s3cr3t" }}',
             f'sdist = {{ hash = "sha256:{HASH}" }}'),
     package("nohash", '{ url = "https://h/nohash.tar.gz" }'),
     package("nopath", '{ path = "dist/nopath.tar.gz" }'),
@@ -199,7 +199,7 @@ def test_every_export_line_is_accounted_for(parse):
         "-e ../eddep",
         "file:///srv/abs%20dep",
         "./dist/whldep-1.0-py3-none-any.whl",
-        f"pysocks @ https://user:pw9@{ARCHIVE}?token=s3cr3t",
+        f"pysocks @ https://user:pw!9@{ARCHIVE}?token=s3cr3t",
         "    --hash=sha256:abc",
         "nohash @ https://h/nohash.tar.gz",
         "./dist/nopath.tar.gz",
@@ -237,7 +237,7 @@ def test_without_a_lock_no_local_line_is_quiet(parse):
 
 
 def test_without_a_lock_a_url_archive_has_no_exact_identity(parse):
-    assert seen(parse(f"pysocks @ https://user:pw9@{ARCHIVE}?token=s3cr3t")) == [
+    assert seen(parse(f"pysocks @ https://user:pw!9@{ARCHIVE}?token=s3cr3t")) == [
         (f"pysocks @ https://{ARCHIVE}", "source-unidentified")]
 
 
@@ -337,20 +337,20 @@ def test_a_line_that_is_not_understood_is_kept(parse, line):
 
 
 @pytest.mark.parametrize("line", [
-    "--index-url https://tok3n:pw9@h/simple?key=s3cr3t",
-    "git+https://tok3n:pw9@h/r?key=s3cr3t@" + SHA,
-    "p @ git+ext::sh https://tok3n@h/r?key=s3cr3t",
-    "nonsense tok3n@h:org/repo pw9 https://u:pw9@h/?s3cr3t",
-    "--index-url https://tok3n@host",
+    "--index-url https://tok!3n:pw!9@h/simple?key=s3cr3t",
+    "git+https://tok!3n:pw!9@h/r?key=s3cr3t@" + SHA,
+    "p @ git+ext::sh https://tok!3n@h/r?key=s3cr3t",
+    "nonsense tok!3n@h:org/repo pw!9 https://u:pw!9@h/?s3cr3t",
+    "--index-url https://tok!3n@host",
 ])
 def test_a_line_that_is_not_understood_is_named_without_its_secrets(parse, line):
     [source] = parse(line)
-    for secret in ("tok3n", ":pw9@", "s3cr3t"):
+    for secret in ("tok!3n", ":pw!9@", "s3cr3t"):
         assert secret not in source.key and secret not in source.problem[1]
 
 
 def test_scrub_takes_out_what_it_is_told_is_secret():
-    assert sources.scrub("no such user tok3n\x1b[31m", ("tok3n",)) == "no such user ***?[31m"
+    assert sources.scrub("no such user tok!3n\x1b[31m", ("tok!3n",)) == "no such user ***?[31m"
 
 
 # --- a path the export cannot carry ---------------------------------------------
@@ -495,7 +495,7 @@ def test_no_line_costs_more_than_its_length(parse, line):
 
 
 @pytest.mark.parametrize("text, shown", [
-    ("--index-url=tok3n@host:80/s", "--index-url=host:80/s"),
+    ("--index-url=tok!3n@host:80/s", "--index-url=host:80/s"),
     ("--token=u:pw@host/s", "--token=host/s"),
     ("u:pw=9@host:path", "host:path"),
     ("see deploy@h/r and a@b@host/r", "see h/r and a@host/r"),

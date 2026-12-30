@@ -524,15 +524,19 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-1646 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+1695 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
 network and no access to the real cache. The two that depend on what uv does
 when told to build nothing run the real `uv`, offline and with a cache and
-settings of their own. A mutation check plants 751
+settings of their own. A mutation check plants 763
 known defects in the code and the workflow, one at a time, and requires the
 tests to catch each one: to run, and to fail. Both run on every push to a
 `dev-NN` branch and every pull request into one or into main, and the gate
-itself runs on this repository's own lock.
+itself runs on this repository's own lock. In CI the suite is one job and the
+mutation check a matrix of jobs that run side by side, each planting its own
+share of the defects (`scripts/mutate.py --share INDEX/TOTAL`; without a share
+it plants them all). A last job, `tests`, passes only when the suite and every
+share did.
 
 ## Requirements
 

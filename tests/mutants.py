@@ -2206,3 +2206,31 @@ MUTANTS += [
      "return advisories.parse(held.stdout, today())",
      "return advisories.parse(held.stdout, date.max)"),
 ]
+
+#: This repository's own CI.
+CI = "../../.github/workflows/ci.yml"
+
+MUTANTS += [
+    # --- the check a merge into main waits for ---
+    ("final-job-skipped-when-a-job-failed", CI, "    if: always()\n", ""),
+    ("final-job-does-not-wait-for-the-shares", CI,
+     "    needs: [suite, mutation]\n", "    needs: [suite]\n"),
+    ("final-job-passes-if-either-did", CI,
+     "$SUITE == success && $MUTATION == success", "$SUITE == success || $MUTATION == success"),
+    ("final-job-passes-what-did-not-fail", CI,
+     "$SUITE == success && $MUTATION == success", "$SUITE != failure && $MUTATION != failure"),
+    ("share-total-written-twice", CI, "/${{ strategy.job-total }}", "/40"),
+    ("suite-may-fail-and-count-as-passed", CI,
+     "    name: suite\n", "    name: suite\n    continue-on-error: true\n"),
+    ("shares-may-fail-and-count-as-passed", CI,
+     "    name: mutation check\n", "    name: mutation check\n    continue-on-error: true\n"),
+    ("suite-also-named-tests", CI, "    name: suite\n", "    name: tests\n"),
+    ("job-of-another-workflow-named-tests", "../../.github/workflows/guards.yml",
+     "  agent-guards:\n",
+     "  tests:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: 'true'\n\n  agent-guards:\n"),
+    ("one-missed-share-cancels-the-others", CI, "fail-fast: false", "fail-fast: true"),
+    ("final-job-step-never-runs", CI,
+     "      - name: the suite and every share passed\n",
+     "      - name: the suite and every share passed\n        if: false\n"),
+    ("final-job-without-its-own-time-limit", CI, "    timeout-minutes: 2\n", ""),
+]

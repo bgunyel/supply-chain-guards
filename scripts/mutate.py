@@ -3,7 +3,15 @@
 
 Run from the repository root, in its environment:
 
-    uv run --group test python scripts/mutate.py
+    uv run --group test python scripts/mutate.py [--share INDEX/TOTAL]
+
+With no share it plants every row. With one it plants one of TOTAL shares: every
+TOTAL-th row, starting at row INDEX, both counted from 0. The shares of one TOTAL
+cover every row exactly once between them, so they can run side by side, as CI
+runs them. A share takes every TOTAL-th row, not a block of rows, because a
+module's rows stand together and a block would be uneven work. Its output names
+the share first and again beside the count. A share checks the unmodified code
+as a full run does, for every row and not only its own.
 
 Each mutant gets its own copy of src/, placed first on PYTHONPATH, with a copy
 of .github/workflows/ beside it, so the working tree is never modified and
@@ -12,8 +20,11 @@ one for a workflow starts `../../.github/workflows/`. A mutant is
 caught only when the tests ran on it and some failed. The test files named for
 the mutated module run first, and the whole suite only when they do not catch
 it, so that most mutants are settled without the rest. Exit 0 when every
-mutant is caught; 1 when
+mutant it planted is caught; 1 when
 
+* the arguments are anything but a share of TOTAL at least 1 and INDEX from 0 to
+  TOTAL - 1, or none;
+* the share has no rows, as when there are more shares than rows;
 * the suite, or one of those sets of files run by itself, does not pass on an
   unmodified copy, which is checked first: no mutant is run, because tests that
   cannot pass cannot catch anything;
@@ -168,19 +179,56 @@ def check(mutant: tuple[str, str, str, str]) -> tuple[str, str]:
         return mid, "caught"
 
 
-def main() -> int:
+def share_of(args: list[str]) -> tuple[int, int] | None:
+    """The (index, total) the arguments name, or None for every row.
+
+    Raises ValueError, saying what is wrong, for anything else: a mistyped share
+    must not run every row, or none, and pass.
+    """
+    if not args:
+        return None
+    if len(args) != 2 or args[0] != "--share":
+        raise ValueError("usage: mutate.py [--share INDEX/TOTAL]")
+    try:
+        index, total = (int(part) for part in args[1].split("/"))
+    except ValueError:
+        raise ValueError(f"--share {args[1]}: not two numbers, INDEX/TOTAL") from None
+    if total < 1:
+        raise ValueError(f"--share {args[1]}: TOTAL must be at least 1")
+    if not 0 <= index < total:
+        raise ValueError(f"--share {args[1]}: INDEX runs from 0 to {total - 1}")
+    return index, total
+
+
+def main(args: list[str]) -> int:
+    try:
+        share = share_of(args)
+    except ValueError as error:
+        print(error)
+        return 1
+    rows, of_share = MUTANTS, ""
+    if share:
+        index, total = share
+        rows = MUTANTS[index::total]
+        if not rows:
+            print(f"share {index}/{total} has no rows: there are {len(MUTANTS)} in all")
+            return 1
+        # Said first, and again beside the count, which alone would read as the whole check.
+        which = f"share {index}/{total}, {len(rows)} of the {len(MUTANTS)} rows"
+        print(which, flush=True)
+        of_share = f" in {which}"
     problem = unmodified_problem()
     if problem:
         print(f"The suite does not pass on the unmodified code, so no mutant was run.\n{problem}")
         return 1
     with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
-        results = list(pool.map(check, MUTANTS))
+        results = list(pool.map(check, rows))
     for mid, outcome in results:
         print(f"{outcome:8s} {mid}" if outcome in ("caught", "MISSED") else f"{mid}: {outcome}")
     failed = [mid for mid, outcome in results if outcome != "caught"]
-    print(f"\n{len(results) - len(failed)} of {len(results)} mutants caught")
+    print(f"\n{len(results) - len(failed)} of {len(results)} mutants caught{of_share}")
     return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

@@ -409,7 +409,7 @@ def test_a_refused_file_is_named_by_what_names_it(run, capsys, wheel, said):
 
 
 def test_an_accepted_file_with_no_name_to_show_is_named_by_its_place(run, capsys):
-    assert run(lock(entry(table("https://t0ken"), index=OTHER))) == 1
+    assert run(lock(entry(table("https://t0!ken"), index=OTHER))) == 1
     assert f"wheel 1  sha256:{H1}" in capsys.readouterr().out
 
 
@@ -430,10 +430,10 @@ def test_the_key_follows_the_distinct_hashes(run, isolated_cache, digests, same)
 
 
 @pytest.mark.parametrize("index, named", [
-    ("https://u:pw9@Other.Example/simple/?token=s3cr3t#frag", OTHER),
+    ("https://u:pw!9@Other.Example/simple/?token=s3cr3t#frag", OTHER),
     ("https://Other.Example:8443/A/Simple/", "https://other.example:8443/A/Simple"),
     ("../links/", "../links/"),
-    ("//t0ken@Other.Example/simple/", "//other.example/simple"),
+    ("//t0!ken@Other.Example/simple/", "//other.example/simple"),
     ("file:///srv/Links/", "file:///srv/Links"),
     ("https://other.example/a:b@c", "https://other.example/a:b@c"),
     ("../li\x1bnks", "../li?nks"),
@@ -443,12 +443,12 @@ def test_the_key_names_the_index(run, capsys, index, named):
     assert run(lock(entry(table(path=f"x/{WHEEL}"), index=index))) == 1
     out = capsys.readouterr().out
     assert f"INCOMPLETE {key(H1, index=named)}  " in out
-    assert "t0ken" not in out and "\x1b" not in out
+    assert "t0!ken" not in out and "\x1b" not in out
 
 
 @pytest.mark.parametrize("index, named", [
-    ("https://dl.example/t0ken/org/python/simple/",
-     "https://dl.example/t0ken/org/python/simple"),
+    ("https://dl.example/t0!ken/org/python/simple/",
+     "https://dl.example/t0!ken/org/python/simple"),
     ("name@h.test/simple", "name@h.test/simple"),
 ], ids=["a token in the path", "a name before an at sign, with no scheme"])
 def test_what_a_path_holds_is_part_of_the_key_and_printed(run, capsys, index, named):
@@ -465,17 +465,17 @@ def test_each_accepted_file_is_printed_with_its_hash(run, capsys):
     assert "other.example/f/" not in out
 
 
-SECRETS = ("pw9", "s3cr3t", "u:", "t0ken")
+SECRETS = ("pw!9", "s3cr3t", "u:", "t0!ken")
 
 
 @pytest.mark.parametrize("text", [
-    entry(table(f"https://u:pw9@other.example/{WHEEL}?t=s3cr3t"),
-          index="https://u:pw9@other.example/simple?token=t0ken"),
-    entry(table(f"https://u:pw9@other.example/{WHEEL}?t=s3cr3t", None),
-          table("https://t0ken@other.example"), table("https://t0ken"),
-          index="https://u:pw9@other.example/simple?token=t0ken"),
-    entry(table(f"https://u:pw9@files.pythonhosted.org/packages/{WHEEL}?t=s3cr3t"),
-          table("https://t0ken"), table(f"{PACKAGES}/{WHEEL}?token=t0ken")),
+    entry(table(f"https://u:pw!9@other.example/{WHEEL}?t=s3cr3t"),
+          index="https://u:pw!9@other.example/simple?token=t0!ken"),
+    entry(table(f"https://u:pw!9@other.example/{WHEEL}?t=s3cr3t", None),
+          table("https://t0!ken@other.example"), table("https://t0!ken"),
+          index="https://u:pw!9@other.example/simple?token=t0!ken"),
+    entry(table(f"https://u:pw!9@files.pythonhosted.org/packages/{WHEEL}?t=s3cr3t"),
+          table("https://t0!ken"), table(f"{PACKAGES}/{WHEEL}?token=t0!ken")),
 ], ids=["another index", "another index, unhashed", "PyPI"])
 @pytest.mark.parametrize("waived", [False, True], ids=["failing", "waived"])
 def test_no_credential_reaches_a_key_a_file_or_the_output(
@@ -887,24 +887,24 @@ def test_a_lock_is_judged_by_guarddog_cached_itself(run, guarddog, tmp_path, mon
 
 
 @pytest.mark.parametrize("index", [
-    "https://u:pw9?x@other.example/simple", "https://u:pw9#x@other.example/simple",
-    "https://u:pw9/x@other.example/simple", "https://[pw9/simple",
+    "https://u:pw!9?x@other.example/simple", "https://u:pw!9#x@other.example/simple",
+    "https://u:pw!9/x@other.example/simple", "https://[pw!9/simple",
 ])
 def test_an_index_that_cannot_be_taken_apart_is_not_shown(run, capsys, index):
     assert run(lock(entry(pypi(), index=index))) == 1
     out = capsys.readouterr().out
-    assert "demo==1.0 @ no registry  (source-unidentified)" in out and "pw9" not in out
+    assert "demo==1.0 @ no registry  (source-unidentified)" in out and "pw!9" not in out
 
 
 #: URLs whose last part reads as a file's name and holds a password or token.
 SECRET_AS_FILE = {
-    "user before a host that reads as an sdist": "https://u:pw9@host-1.0.tar.gz",
-    "a token for a host": "https://t0ken-1.0.tar.gz",
-    "a slash in the password": "https://u:x/pw9@host-1.0.tar.gz",
-    "no scheme": "//u:pw9@host-1.0.zip",
-    "an encoded at sign": "https://files.test/pw9%40host-1.0.tar.gz",
-    "a query that holds a slash": "https://files.test/f?t=x/pw9",
-    "a fragment that holds a slash": "https://files.test/f#x/pw9",
+    "user before a host that reads as an sdist": "https://u:pw!9@host-1.0.tar.gz",
+    "a token for a host": "https://t0!ken-1.0.tar.gz",
+    "a slash in the password": "https://u:x/pw!9@host-1.0.tar.gz",
+    "no scheme": "//u:pw!9@host-1.0.zip",
+    "an encoded at sign": "https://files.test/pw!9%40host-1.0.tar.gz",
+    "a query that holds a slash": "https://files.test/f?t=x/pw!9",
+    "a fragment that holds a slash": "https://files.test/f#x/pw!9",
 }
 
 
@@ -913,7 +913,7 @@ SECRET_AS_FILE = {
 def test_no_password_is_printed_as_a_files_name(run, isolated_cache, capsys, url, index):
     assert run(lock(entry(table(url), index=index))) == 1
     captured = capsys.readouterr()
-    for secret in ("pw9", "t0ken"):
+    for secret in ("pw!9", "t0!ken"):
         assert secret not in captured.out + captured.err + stored(isolated_cache)
 
 
@@ -938,13 +938,13 @@ def test_a_url_source_with_a_subdirectory_is_one_kind(run, capsys):
 
 
 @pytest.mark.parametrize("url", [
-    "https://user:pw9-1.0.zip", "https://h.test/x%3Ftoken%3Dpw9-1.0.tar.gz",
-    "https://h.test/u%3Apw9%40h-1.0.tar.gz",
+    "https://user:pw!9-1.0.zip", "https://h.test/x%3Ftoken%3Dpw!9-1.0.tar.gz",
+    "https://h.test/u%3Apw!9%40h-1.0.tar.gz",
 ], ids=["password read as a version", "an encoded query", "an encoded user"])
 @pytest.mark.parametrize("index", [PYPI, OTHER], ids=["PyPI", "another index"])
 def test_no_secret_in_a_files_name_is_printed(run, capsys, url, index):
     assert run(lock(entry(table(url), index=index))) == 1
-    assert "pw9" not in capsys.readouterr().out
+    assert "pw!9" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("name", ["demo-1.0.whl", "demo-1.0.tar.bz2", "demo-1.0-py3.egg"])
@@ -964,13 +964,13 @@ def test_a_new_file_with_an_odd_name_is_still_a_change(run, capsys):
 
 
 @pytest.mark.parametrize("index", [
-    "u:pw9@h.test/simple", "https:/u:pw9@h.test/simple", "https:\\\\u:pw9@h.test/simple",
-    "https:///u:pw9@h.test/simple", "https:/h.test/simple?token=pw9",
+    "u:pw!9@h.test/simple", "https:/u:pw!9@h.test/simple", "https:\\\\u:pw!9@h.test/simple",
+    "https:///u:pw!9@h.test/simple", "https:/h.test/simple?token=pw!9",
 ])
 def test_an_index_that_is_nearly_a_url_is_not_shown(run, capsys, index):
     assert run(lock(entry(pypi(), source=f"{{ registry = '{index}' }}"))) == 1
     out = capsys.readouterr().out
-    assert "demo==1.0 @ no registry  (source-unidentified)" in out and "pw9" not in out
+    assert "demo==1.0 @ no registry  (source-unidentified)" in out and "pw!9" not in out
     assert "one registry that can be shown" in out
 
 

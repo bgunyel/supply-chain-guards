@@ -18,7 +18,7 @@ from supply_chain_guards import cli, sources
 
 HASH = "3" * 64
 SHA = "1" * 40
-ARCHIVE = "https://user:pw9@files.test/p/pysocks-1.7.1.tar.gz?token=s3cr3t"
+ARCHIVE = "https://user:pw!9@files.test/p/pysocks-1.7.1.tar.gz?token=s3cr3t"
 KEY = {
     "url": f"pysocks @ https://files.test/p/pysocks-1.7.1.tar.gz#sha256={HASH}",
     "whl": f"whldep @ path:dist/whldep-1.0-py3-none-any.whl#sha256={HASH}",
@@ -105,7 +105,7 @@ def test_a_source_that_cannot_be_read_is_incomplete_and_named(scan, capsys, kind
     assert scan(locked(kind), SOURCES[kind][0]) == 1
     out = capsys.readouterr().out
     assert f"INCOMPLETE {KEY[kind]}  (source-unreadable)" in out
-    for secret in ("pw9", "s3cr3t", "user:"):
+    for secret in ("pw!9", "s3cr3t", "user:"):
         assert secret not in out
     reach = ("a waiver for this covers the path, not what is in it: the same path in every "
              "repository on this machine")
