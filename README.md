@@ -80,20 +80,24 @@ upgrade-safe: ; supply-chain-guards upgrade-safe
    `.python-version` and `.python-versions`, what uv reads of each workspace
    member and each path dependency inside the repository, and the wheels and
    archives given by a relative path.
-2. There it runs `uv lock --upgrade --no-build --binary` and both scans, with
-   the Python `uv lock` would take in the repository. The repository's `uv.lock`
-   stays the old one for as long as this takes. An empty `uv.toml` and
-   `pyproject.toml` above the copy keep uv from reading anything planted
-   higher up. `UV_PROJECT` and `UV_WORKING_DIR` are not passed on.
+2. There it runs `uv lock --upgrade --no-build --binary` and both scans. The
+   repository's `uv.lock` stays the old one for as long as this takes. An empty
+   `uv.toml` and `pyproject.toml` above the copy keep uv from reading anything
+   planted higher up. `UV_PROJECT` and `UV_WORKING_DIR` are not passed on, and
+   `UV_PROJECT_ENVIRONMENT` names the repository's environment (`.venv`, or the
+   one you set it to), so uv takes the Python `uv lock` would take there. It
+   reads that environment and does not write to it.
 3. When both scans have passed, it compares the repository with what it copied.
    If `uv.lock` or another copied file has changed, is gone or has become a
    link, or a `uv.toml`, a `.python-version` or a workspace member has appeared,
    it adopts nothing, names it and exits 1. Completed scans are cached, so
    another run is short. Settings outside the repository are not compared.
-4. It writes the scanned candidate to a new file beside `uv.lock` and renames
-   it over `uv.lock`, which keeps its permissions: a reader sees the old file
+4. It writes the scanned candidate to a new file beside `uv.lock`, reads the
+   files once more, `uv.lock` last and without starting uv, and renames the new
+   file over `uv.lock`, which keeps its permissions: a reader sees the old file
    or the new one. This needs the repository's folder to be writable. What is
-   left open is the instant between the comparison and the rename.
+   left open is that last reading and the rename: an edit made to a file after
+   it was read there is not seen.
 5. It runs `uv sync --all-groups --locked` in the repository. A plain `uv sync`
    would rewrite a lock that does not fit the project, with versions no scan
    has read. If the sync fails, the new lock stays and the run exits 1: fix
@@ -116,16 +120,18 @@ with earlier versions:
 | Refused | The way out |
 |---|---|
 | `uv.lock` is a link | make it a file |
-| a path that leads outside the repository, by `..` or through a link: a path dependency, a workspace member, a `file://` or bare-path reference | bring the package into the repository, or depend on it from an index, git or a URL |
-| an absolute path back into the repository | write it relative; in a `[project]` requirement, as `name @ file:///${PROJECT_ROOT}/path` |
+| a path that leads outside the repository, by `..` or through a link: a path dependency, a workspace member, an absolute `exclude` pattern, a `file://` or bare-path reference | bring the package into the repository, or depend on it from an index, git or a URL |
+| an absolute path back into the repository, a workspace's `members` or `exclude` pattern included | write it relative; in a `[project]` requirement, as `name @ file:///${PROJECT_ROOT}/path` |
 | a local package folder (`find-links`) or a local index (a folder or a `file://` URL), inside the repository too, set in the project, in your or the system's `uv.toml`, in `UV_CONFIG_FILE` or in `UV_FIND_LINKS`, `UV_INDEX`, `UV_DEFAULT_INDEX`, `UV_INDEX_URL` or `UV_EXTRA_INDEX_URL` | serve it over http or https, or depend on each wheel by path. A package locked from a local folder has no hash, so an upgrade that took one never passed |
-| a relative path in an environment variable uv reads: `UV_CACHE_DIR`, `UV_CONFIG_FILE`, `UV_PYTHON` (a version or a name is no path), `UV_PYTHON_INSTALL_DIR`, `UV_PYTHON_CACHE_DIR`, `UV_PYTHON_BIN_DIR`, `UV_PYTHON_SEARCH_PATH`, `UV_PYTHON_DOWNLOADS_JSON_URL`, `UV_CREDENTIALS_DIR`, `NETRC`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SSL_CLIENT_CERT` | make it absolute, or unset it |
+| a relative path in an environment variable uv reads: `UV_CACHE_DIR`, `UV_CONFIG_FILE`, `UV_PYTHON` (a version or a name is no path), `UV_PYTHON_INSTALL_DIR`, `UV_PYTHON_CACHE_DIR`, `UV_PYTHON_BIN_DIR`, `UV_PYTHON_SEARCH_PATH`, `UV_PYTHON_DOWNLOADS_JSON_URL`, `UV_CREDENTIALS_DIR`, `NETRC`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SSL_CLIENT_CERT`, `HOME`, `CONDA_PREFIX`, `XDG_CONFIG_DIRS` | make it absolute, or unset it |
+| `UV_FROZEN` is on: `uv lock --upgrade` then resolves nothing and reports success, so earlier versions said that they had updated a lock they had not | unset it |
 | a `uv.toml`, or a `pyproject.toml` with `[tool.uv]`, above the repository, that uv would read | give the project a `[tool.uv]` table, even an empty one |
-| uv would take a folder above the repository as the workspace root | exclude the repository from that workspace, or give it a `[tool.uv.workspace]` of its own |
+| uv would take a folder above the repository as the workspace root, by what its `pyproject.toml` says or by what `uv workspace dir` says | exclude the repository from that workspace, or give it a `[tool.uv.workspace]` of its own |
 | `UV_PROJECT` or `UV_WORKING_DIR` leads to another folder than the repository's root | unset it |
 | the temporary directory lies inside the repository | set `TMPDIR` to a folder outside it |
 | the project, a member or a path dependency [needs a build](#what-upgrade-safe-will-not-build) for its metadata | state the metadata in `[[tool.uv.dependency-metadata]]`, or make it static |
 | a folder that `members` match, with no `pyproject.toml` and a file somewhere in it, that `uv workspace list` does not say uv passes over (or a uv too old to have that command) | add it to `exclude`, or remove it |
+| such a folder that the copy would hold files in: it holds a link to a member, which uv does not count as a file and the copy makes a real folder | add it to `exclude` |
 | a file uv needs cannot be copied: unreadable, not a file, or a `pyproject.toml` that is not TOML; a variable in a path or `file://` reference other than `${PROJECT_ROOT}` | repair it |
 
 Anything named `uv.lock.preupgrade` also stops it, as before: versions before
@@ -596,13 +602,13 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-2152 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+2267 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
-network beyond the machine and no access to the real cache. The 27 that depend
+network beyond the machine and no access to the real cache. The 40 that depend
 on what uv does, when told to build nothing and when run in the private copy,
 run the real `uv`, with a cache and settings of their own. Those that tell which
 Python uv takes need two minor versions of Python on the machine, and are
-skipped, saying so, where there is one. A mutation check plants 870
+skipped, saying so, where there is one. A mutation check plants 892
 known defects in the code and the workflow, one at a time, and requires the
 tests to catch each one: to run, and to fail. Both run on every push to a
 `dev-NN` branch and every pull request into one or into main, and the gate
