@@ -92,6 +92,15 @@ MUTANTS = [
      '    except UnicodeDecodeError:\n        return _ignored("it is not UTF-8 text")\n'
      "    except ValueError as exc:\n",
      "    except json.JSONDecodeError as exc:\n"),
+    ("waiver-shape-checked-before-schema", "guarddog_cached.py",
+     '    # Before the shape: another schema may well have another one.\n',
+     '    if not isinstance(data.get("accepted"), dict):\n'
+     '        return _ignored(\'it has no "accepted" object\')\n'),
+    ("waiver-parse-error-not-given", "guarddog_cached.py",
+     'it is not JSON ({exc})', 'it is not JSON'),
+    ("waiver-file-read-in-the-locales-encoding", "guarddog_cached.py",
+     '        data = json.loads(path.read_text(encoding="utf-8"))\n',
+     "        data = json.loads(path.read_text())\n"),
     ("deeply-nested-waiver-file-raises", "guarddog_cached.py",
      '    except RecursionError:\n        return _ignored("it is nested too deeply to read")\n',
      ""),

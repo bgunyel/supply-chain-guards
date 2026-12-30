@@ -957,8 +957,10 @@ UNUSABLE = {
     "null schema": (b'{"schema": null, "accepted": {}}',
                     'its "schema" is null, and 1 is expected'),
     "no schema": (b'{"accepted": {}}', 'it has no "schema", and 1 is expected'),
-    "not JSON": (b"nope", "it is not JSON"),
-    "empty": (b"", "it is not JSON"),
+    "another schema and shape": (b'{"schema": 99, "accepted": []}',
+                                 'its "schema" is 99, and 1 is expected'),
+    "not JSON": (b"nope", "it is not JSON (Expecting value: line 1 column 1"),
+    "empty": (b"", "it is not JSON (Expecting value: line 1 column 1"),
     "not an object": (b"[]", "it is not a JSON object"),
     "accepted a list": (b'{"schema": 1, "accepted": []}', 'it has no "accepted" object'),
     "no accepted": (b'{"schema": 1}', 'it has no "accepted" object'),
@@ -979,6 +981,22 @@ def test_an_ignored_waiver_file_is_named_once_with_the_reason(
     [said] = said_of_waivers(capsys.readouterr().out)
     assert f"{isolated_cache / 'accepted.json'} is ignored: {reason}" in said
     assert (isolated_cache / "accepted.json").read_bytes() == content
+
+
+def test_the_waiver_file_is_read_as_utf8_under_any_locale(
+        guarddog, requirements, isolated_cache):
+    """A note need not be ASCII, and `read_text()` defaults to the locale's encoding."""
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    noted = {pin: {**record, "note": "read — harmless"} for pin, record in WAIVER.items()}
+    write_accepted(isolated_cache, json.dumps(
+        {"schema": 1, "accepted": noted}, ensure_ascii=False).encode())
+    ascii_locale = {"LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0",
+                    # What the sweep prints is not ASCII either.
+                    "PYTHONIOENCODING": "utf-8"}
+    proc = subprocess.run([sys.executable, "-m", "supply_chain_guards.guarddog_cached",
+                           str(requirements("bad==1.0"))], capture_output=True,
+                          encoding="utf-8", env={**os.environ, **ascii_locale})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def directory_in_its_place(path):
