@@ -29,7 +29,7 @@ PATH_VARIABLES = ("UV_PROJECT", "UV_WORKING_DIR", "UV_CONFIG_FILE", "UV_PYTHON",
                   "UV_PYTHON_DOWNLOADS_JSON_URL", "UV_PROJECT_ENVIRONMENT", "UV_NO_CONFIG",
                   "UV_NO_SYSTEM_CONFIG", "UV_PYTHON_PREFERENCE", "UV_MANAGED_PYTHON",
                   "UV_NO_MANAGED_PYTHON", "SSL_CERT_FILE", "SSL_CERT_DIR", "SSL_CLIENT_CERT",
-                  "NETRC", "VIRTUAL_ENV", "CONDA_PREFIX")
+                  "NETRC", "VIRTUAL_ENV", "CONDA_PREFIX", "PROJECT_ROOT")
 
 
 @pytest.fixture(autouse=True)
@@ -315,9 +315,16 @@ def test_uv_is_run_in_the_copy_without_what_would_send_it_elsewhere(repo, tools,
         assert calls[step]["env"]["VIRTUAL_ENV"] == str(tmp_path / "elsewhere")
         assert calls[step]["env"]["UV_PROJECT_ENVIRONMENT"] == os.path.join(
             str(repo), chosen or ".venv")
+        assert calls[step]["env"]["PROJECT_ROOT"] == calls["export"]["cwd"]
+    # The lock is made from the repository, of the copy, and nothing else is.
+    assert calls["lock"]["directory"] == str(repo)
+    assert calls["lock"]["project"] == calls["export"]["cwd"]
+    assert not any("directory" in c or "project" in c
+                   for c in tools.calls("uv") if c["args"][0] != "lock")
     # The sync runs here, with the environment as it was.
     assert calls["sync"]["cwd"] == str(repo)
     assert calls["sync"]["env"]["UV_PROJECT"] == str(repo)
+    assert calls["sync"]["env"]["PROJECT_ROOT"] is None
     assert calls["sync"]["env"]["UV_PROJECT_ENVIRONMENT"] == chosen
     assert os.environ["PATH"] == path and os.environ["UV_PROJECT"] == str(repo)
     assert Path.cwd() == repo
@@ -1416,4 +1423,60 @@ def test_an_entry_with_no_version_does_not_hide_one_that_matches(repo, tools):
     write(repo, {"pyproject.toml": package("built", more='dynamic = ["dependencies"]\n') +
                  '[[tool.uv.dependency-metadata]]\nname = "built"\n'
                  '[[tool.uv.dependency-metadata]]\nname = "built"\nversion = "1.0"\n'})
+    resolved(repo, tools)
+
+
+CACHE_SETTINGS = {
+    "the-project": lambda repo, folder: declare(repo, f'[tool.uv]\ncache-dir = "{folder}"\n'),
+    "its-uv-toml": lambda repo, folder: write(repo, {"uv.toml": f'cache-dir = "{folder}"\n'}),
+    "the-users": lambda repo, folder: write(
+        Path(os.environ["XDG_CONFIG_HOME"]), {"uv/uv.toml": f'cache-dir = "{folder}"\n'}),
+}
+
+
+@pytest.mark.parametrize("folder", ["cache", "~/cache", "$HOME/cache"])
+@pytest.mark.parametrize("where", CACHE_SETTINGS)
+def test_a_cache_that_uv_would_write_in_the_repository_is_refused(repo, tools, capsys, where,
+                                                                 folder):
+    """uv expands neither `~` nor a variable there."""
+    CACHE_SETTINGS[where](repo, folder)
+    named = {"the-project": "pyproject.toml", "its-uv-toml": "uv.toml",
+             "the-users": f"{os.environ['XDG_CONFIG_HOME']}/uv/uv.toml"}[where]
+    assert f"{named} sets cache-dir to the relative path {folder}" in refused(repo, tools, capsys)
+
+
+def test_a_relative_cache_of_a_config_file_is_refused(repo, tools, capsys, monkeypatch, tmp_path):
+    write(tmp_path, {"c.toml": 'cache-dir = "cache"\n'})
+    monkeypatch.setenv("UV_CONFIG_FILE", str(tmp_path / "c.toml"))
+    assert "UV_CONFIG_FILE" in (out := refused(repo, tools, capsys))
+    assert "sets cache-dir to the relative path cache" in out
+
+
+@pytest.mark.parametrize("where", CACHE_SETTINGS)
+def test_a_cache_setting_that_uv_does_not_follow_is_not_refused(repo, tools, monkeypatch, where,
+                                                               tmp_path):
+    CACHE_SETTINGS[where](repo, "cache")
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "cache"))
+    resolved(repo, tools)
+
+
+@pytest.mark.parametrize("where", CACHE_SETTINGS)
+def test_a_cache_given_by_an_absolute_path_is_not_refused(repo, tools, where, tmp_path):
+    CACHE_SETTINGS[where](repo, str(tmp_path / "cache"))
+    resolved(repo, tools)
+
+
+ROOTED = '[tool.uv]\nconstraint-dependencies = ["x @ file:///${PROJECT_ROOT}/libs/x"]\n'
+
+
+@pytest.mark.parametrize("value", ["/elsewhere", ".", "", "relative"])
+def test_project_root_set_to_somewhere_else_is_refused(repo, tools, capsys, monkeypatch, value):
+    """uv expands the reference to it, and not to the repository."""
+    declare(repo, ROOTED, {"libs/x/pyproject.toml": package("x")})
+    monkeypatch.setenv("PROJECT_ROOT", value)
+    assert f"PROJECT_ROOT is set to {value!r}" in refused(repo, tools, capsys)
+
+
+def test_project_root_is_no_matter_where_nothing_refers_to_it(repo, tools, monkeypatch):
+    monkeypatch.setenv("PROJECT_ROOT", "/elsewhere")
     resolved(repo, tools)

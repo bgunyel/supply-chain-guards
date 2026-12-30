@@ -98,19 +98,24 @@ leave(item.get("exit", 0))
 """
 
 # A generic stand-in for `uv` and `osv-scanner`: it logs its arguments, where it
-# ran, the working directory's uv.lock, the file that --lockfile names and the
-# variables that say where uv works, then does what the plan says for the first
-# plan key that prefixes its arguments.
+# ran, the uv.lock it works on, the file that --lockfile names and the variables
+# that say where uv works, then does what the plan says for the first plan key
+# that prefixes its arguments. `--directory` and `--project` are logged apart
+# from the arguments, and the lock is the project's, as with uv.
 FAKE_TOOL = LEAVE + """\
 import json, shutil, time
 tool = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
-lock = os.path.join(os.getcwd(), "uv.lock")
+where = {}
+while args[:1] in (["--directory"], ["--project"]):
+    where[args[0][2:]], args = args[1], args[2:]
+lock = os.path.join(where.get("project") or os.getcwd(), "uv.lock")
 named = next((a.split("=", 1)[1] for a in args if a.startswith("--lockfile=")), None)
 with open(os.environ["FAKE_TOOL_LOG"], "a") as log:
     env = {name: os.environ.get(name) for name in
-           ("UV_PROJECT", "UV_WORKING_DIR", "UV_PYTHON", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")}
-    log.write(json.dumps({"tool": tool, "args": args, "cwd": os.getcwd(), "env": env,
+           ("UV_PROJECT", "UV_WORKING_DIR", "UV_PYTHON", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT",
+            "PROJECT_ROOT")}
+    log.write(json.dumps({"tool": tool, "args": args, "cwd": os.getcwd(), "env": env, **where,
                           "lock": open(lock, errors="replace").read() if os.path.exists(lock) else None,
                           "lockfile": open(named).read() if named else None}) + "\\n")
 plan = json.load(open(os.environ["FAKE_TOOL_PLAN"])).get(tool, {})

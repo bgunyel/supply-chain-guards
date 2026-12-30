@@ -454,7 +454,8 @@ def _resolve_and_scan(args: argparse.Namespace, repository: Path, project: Path,
     # --binary: it is not in uv's help, and without it `no-binary-package` in
     # [tool.uv] or UV_NO_BINARY_PACKAGE turns that package's build back on,
     # --no-build notwithstanding, with no warning.
-    if run("uv", "lock", "--upgrade", "--no-build", "--binary") != 0:
+    if run("uv", *private_copy.from_the_repository(str(repository), project),
+           "lock", "--upgrade", "--no-build", "--binary") != 0:
         # Much besides a refused build fails this, and uv's messages are not
         # parsed to tell which, so the note only says what one of them means.
         say("", "✗ uv did not resolve an upgrade. If it says that a package has no usable",

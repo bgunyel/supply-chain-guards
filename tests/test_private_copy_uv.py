@@ -7,13 +7,15 @@ scanners are the fakes.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
 
 from conftest import REAL_UV, own_environment_only, snapshot, wheel, write
-from supply_chain_guards import cli
+from supply_chain_guards import cli, private_copy
 
 LOCK_BEFORE = 'version = 1\nrequires-python = ">=3.8"\n'
 LOCK = ["uv", "lock", "--upgrade", "--no-build", "--binary"]
@@ -215,6 +217,26 @@ def two_pythons() -> tuple[str, str]:
                 f"cannot be told: the case is not tested here")
 
 
+def shim(tmp_path: Path, above: Path, otherwise: str, pinned: str, monkeypatch) -> None:
+    """A `python3` on PATH that picks as a version manager does: by a file in the
+    folder it runs in, or in one above it."""
+    shims = tmp_path / "shims"
+    text = ("#!/bin/sh\n"
+            'folder="$PWD"\n'
+            'while [ "$folder" != / ]; do\n'
+            '  [ -f "$folder/.shim-python" ] && exec "$(cat "$folder/.shim-python")" "$@"\n'
+            '  folder=$(dirname "$folder")\n'
+            "done\n"
+            f'exec "{otherwise}" "$@"\n')
+    write(shims, {"python": text, "python3": text})  # uv looks for `python` first
+    for script in shims.iterdir():
+        script.chmod(0o755)
+    write(above, {".shim-python": pinned})
+    monkeypatch.setenv("PATH", f"{shims}{os.pathsep}{os.environ['PATH']}")
+    # With none of uv's own Pythons where uv looks for them, it takes PATH's.
+    monkeypatch.setenv("UV_PYTHON_INSTALL_DIR", str(tmp_path / "no-pythons"))
+
+
 def venv(where: Path, version: str) -> None:
     subprocess.run(["uv", "venv", "-q", "-p", version, str(where)], check=True,
                    capture_output=True)
@@ -224,7 +246,11 @@ PYTHON_CASES = ["a-venv", "a-pin", "a-pin-over-a-venv", "VIRTUAL_ENV", "a-venv-f
                 "UV_PROJECT_ENVIRONMENT", "UV_PROJECT_ENVIRONMENT-relative",
                 "UV_PROJECT_ENVIRONMENT-not-there", "UV_PYTHON-over-a-venv",
                 "UV_PROJECT_ENVIRONMENT-empty", "a-venv-without-pyvenv.cfg", "conda-base",
-                "conda-named"]
+                "conda-named",
+                # Each read against the folder uv runs in.
+                "pin-a-folder", "pin-a-path", "pin-the-venvs-python", "pin-beside-the-repository",
+                "pins-file", "pin-a-path-with-requires-python", "the-users-pin",
+                "a-relative-home", "a-shim-on-PATH"]
 
 
 @pytest.mark.parametrize("case", PYTHON_CASES)
@@ -236,7 +262,8 @@ def test_the_python_is_the_one_uv_lock_takes_in_the_repository(repo, tools, monk
     monkeypatch.setattr(cli, "_sync_adopted", lambda: 0)
     default, other = two_pythons()
     monkeypatch.setenv("UV_OFFLINE", "1")
-    write(repo, {"pyproject.toml": project("the-project", requires="")})
+    requires = f'requires-python = ">={other}"\n' if "requires-python" in case else ""
+    write(repo, {"pyproject.toml": project("the-project", requires=requires)})
     takes = other
     if case == "a-venv":
         venv(repo / ".venv", other)
@@ -274,6 +301,28 @@ def test_the_python_is_the_one_uv_lock_takes_in_the_repository(repo, tools, monk
         (tmp_path / "conda" / "conda-meta").mkdir()
         monkeypatch.setenv("CONDA_PREFIX", str(tmp_path / "conda"))
         monkeypatch.setenv("CONDA_DEFAULT_ENV", "base" if case == "conda-base" else "work")
+    elif case.startswith(("pin", "the-users-pin")):
+        folder, pinned, name = {
+            "pin-a-folder": (repo / "ve", "ve", ".python-version"),
+            "pin-a-path": (repo / "ve", "ve/bin/python", ".python-version"),
+            "pin-the-venvs-python": (repo / ".venv", ".venv/bin/python", ".python-version"),
+            "pin-beside-the-repository": (repo.parent / "ve", "../ve/bin/python", ".python-version"),
+            "pins-file": (repo / "ve", "ve/bin/python", ".python-versions"),
+            "pin-a-path-with-requires-python": (repo / "ve", "ve/bin/python", ".python-version"),
+            "the-users-pin": (repo / "ve", "ve", ".python-version"),
+        }[case]
+        venv(folder, other)
+        where = Path(os.environ["XDG_CONFIG_HOME"]) / "uv" if case == "the-users-pin" else repo
+        write(where, {name: f"{pinned}\n"})
+    elif case == "a-relative-home":
+        venv(repo / ".venv", other)
+        settings = repo / ".venv" / "pyvenv.cfg"
+        home = os.path.relpath(os.path.dirname(os.path.realpath(repo / ".venv/bin/python")), repo)
+        settings.write_text("".join(
+            f"home = {home}\n" if line.startswith("home =") else line
+            for line in settings.read_text().splitlines(keepends=True)))
+    elif case == "a-shim-on-PATH":
+        shim(tmp_path, repo.parent, found(default), found(other), monkeypatch)
     else:
         venv(repo / ".venv", default)
         monkeypatch.setenv("UV_PYTHON", other)
@@ -443,3 +492,84 @@ def test_no_test_here_can_sync_what_is_not_its_own(tmp_path, monkeypatch, shape)
     assert ran == []
     guarded("uv", "lock")
     assert ran == [("uv", "lock")]
+
+
+# --- uv runs in the repository ----------------------------------------------------
+
+COPY_STATES = ["whole", "gone", "all-of-it-gone", "no-project-file", "empty", "a-file",
+               "no-project-file-and-no-barrier"]
+
+
+@pytest.mark.parametrize("state", COPY_STATES)
+def test_uv_run_in_the_repository_writes_nothing_there(repo, tmp_path, monkeypatch, state):
+    """Whatever has become of the copy: this is what keeps the real uv.lock."""
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    private = tmp_path / "private"
+    copy = private / "project"
+    write(private, {"pyproject.toml": "", "uv.toml": "",
+                    "project/pyproject.toml": project("the-project"),
+                    "project/uv.lock": LOCK_BEFORE})
+    if state == "gone":
+        shutil.rmtree(copy)
+    elif state == "all-of-it-gone":
+        shutil.rmtree(private)
+    elif state == "no-project-file":
+        (copy / "pyproject.toml").unlink()
+    elif state == "no-project-file-and-no-barrier":
+        (copy / "pyproject.toml").unlink()
+        (private / "pyproject.toml").unlink()
+    elif state == "empty":
+        shutil.rmtree(copy)
+        copy.mkdir()
+    elif state == "a-file":
+        shutil.rmtree(copy)
+        copy.write_text("x")
+    before = snapshot(repo)
+    done = subprocess.run(["uv", *private_copy.from_the_repository(str(repo), copy), *LOCK[1:]],
+                          cwd=tmp_path, capture_output=True)
+    assert snapshot(repo) == before
+    assert done.returncode == 0 or state != "whole"
+
+
+ROOTED = 'x @ file:///${PROJECT_ROOT}/libs/x'
+
+
+def test_project_root_set_to_the_repository_means_the_copy(repo, tools, monkeypatch):
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.setenv("PROJECT_ROOT", str(repo))
+    write(repo, {"pyproject.toml": project("the-project", f'dependencies = ["{ROOTED}"]\n'),
+                 "libs/x/pyproject.toml": project("x")})
+    expected = as_in_the_repository(repo)
+    assert 'directory = "libs/x"' in expected
+    assert cli.main(["upgrade-safe"]) == 1  # a path source is not scanned
+    assert scanned(tools) == expected
+
+
+@pytest.mark.parametrize("name, members", [
+    (b"repo ", '"members/*"'), (b"repo ", None), (b"re\xffpo", None), (b"re\xffpo", ""),
+], ids=["ends-in-a-space-with-a-member", "ends-in-a-space", "not-utf-8",
+        "not-utf-8-with-a-workspace-of-its-own-only"])
+def test_a_folder_name_that_is_hard_to_compare(tmp_path, monkeypatch, real_uv, guarddog, tools,
+                                               temporary, name, members):
+    """uv prints it with the space, and with the byte replaced."""
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.setattr(cli, "_sync_adopted", lambda: 0)  # uv sync fails on such a byte
+    root = tmp_path / os.fsdecode(name)
+    workspace = "" if members is None else f"[tool.uv.workspace]\nmembers = [{members}]\n"
+    write(root, {"uv.lock": LOCK_BEFORE, "pyproject.toml": project("the-project", workspace),
+                 **({"members/one/pyproject.toml": project("one")} if members else {})})
+    monkeypatch.chdir(root)
+    expected = as_in_the_repository(root)
+    assert cli.main(["upgrade-safe"]) == 0
+    assert (root / "uv.lock").read_text() == expected
+
+
+def test_a_temporary_directory_that_is_hard_to_compare(repo, tools, monkeypatch, tmp_path):
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    expected = as_in_the_repository(repo)
+    folder = tmp_path / os.fsdecode(b"te\xffmp")
+    folder.mkdir()
+    monkeypatch.setenv("TMPDIR", str(folder))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    assert cli.main(["upgrade-safe"]) == 0
+    assert scanned(tools) == expected
