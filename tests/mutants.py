@@ -141,13 +141,15 @@ MUTANTS = [
     ("verify-ignores-audit", "cli.py",
      "    if not osv_passes():\n        return 1\n    return scan(args)",
      "    osv_passes()\n    return scan(args)"),
-    ("backup-overwritten", "cli.py",
-     "    if BACKUP.exists():\n        say(", "    if False:\n        say("),
-    ("lock-not-restored", "cli.py",
-     "    finally:\n        if BACKUP.exists():", "    finally:\n        if False:"),
+    ("backup-not-reported", "cli.py",
+     "        return leftover_backup()\n", "        pass\n"),
+    ("candidate-written-into-the-repository-at-once", "cli.py",
+     "    candidate = private_copy.candidate(project, members)\n",
+     "    candidate = private_copy.candidate(project, members)\n"
+     "    (repository / LOCK).write_bytes(candidate)\n"),
     ("adopted-past-osv", "cli.py",
-     '    if not osv_passes():\n        say("", "✗ Candidate fails OSV',
-     '    if not osv_passes() and False:\n        say("", "✗ Candidate fails OSV'),
+     '    if not osv_passes(None, repository):\n        say("", "✗ Candidate fails OSV',
+     '    if not osv_passes(None, repository) and False:\n        say("", "✗ Candidate fails OSV'),
     ("adopted-past-guarddog", "cli.py",
      "    if status != 0:\n        say(\"\", \"✗ Candidate fails GuardDog",
      "    if False:\n        say(\"\", \"✗ Candidate fails GuardDog"),
@@ -473,11 +475,11 @@ MUTANTS += [
      '"cat-file", "-e", f"{ref}:./{LOCK}"', '"cat-file", "-e", f"HEAD:./{LOCK}"'),
     ("changed-since-reads-the-lock-at-the-top", "cli.py",
      '"show", f"{ref}:./{LOCK}"', '"show", f"{ref}:{LOCK}"'),
-    ("osv-reads-the-lock-from-before", "cli.py",
-     'f"--lockfile={LOCK}"', 'f"--lockfile={BACKUP if BACKUP.exists() else LOCK}"'),
-    ("guarddog-reads-the-lock-from-before", "cli.py",
+    ("osv-reads-the-repositorys-lock", "cli.py",
+     'f"--lockfile={LOCK}"', 'f"--lockfile={repository / LOCK}"'),
+    ("guarddog-reads-the-repositorys-lock", "cli.py",
      "    status = guarddog_sweep(args.time_budget, args.scan_timeout)\n",
-     "    new = LOCK.read_bytes()\n    shutil.copy2(BACKUP, LOCK)\n"
+     "    new = LOCK.read_bytes()\n    LOCK.write_bytes((repository / LOCK).read_bytes())\n"
      "    status = guarddog_sweep(args.time_budget, args.scan_timeout)\n"
      "    LOCK.write_bytes(new)\n"),
     ("waivers-read-from-the-repository", "guarddog_cached.py",
@@ -500,7 +502,7 @@ MUTANTS += [
      "    if not osv_passes():\n        return 1\n",
      '    if run("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null") == 1:\n        return 1\n'),
     ("candidate-fails-only-on-osv-1", "cli.py",
-     '    if not osv_passes():\n        say("", "✗ Candidate',
+     '    if not osv_passes(None, repository):\n        say("", "✗ Candidate',
      '    if run("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null") == 1:\n        say("", "✗ Candidate'),
     ("candidate-fails-only-on-guarddog-1", "cli.py",
      '    if status != 0:\n        say("", "✗ Candidate fails GuardDog',
@@ -520,7 +522,7 @@ MUTANTS += [
     ("resolution-fails-only-on-1", "cli.py",
      '"--no-build", "--binary") != 0', '"--no-build", "--binary") == 1'),
     ("sync-fails-only-on-1", "cli.py",
-     'if run("uv", "sync", "--all-groups") != 0', 'if run("uv", "sync", "--all-groups") == 1'),
+     'if run("uv", "sync", "--all-groups", "--locked") != 0', 'if run("uv", "sync", "--all-groups", "--locked") == 1'),
     ("export-fails-only-on-2", "cli.py",
      '"-o", str(requirements), quiet=True) != 0', '"-o", str(requirements), quiet=True) == 2'),
     ("ref-unknown-only-on-1", "cli.py",
@@ -531,7 +533,7 @@ MUTANTS += [
      "    if not osv_passes():\n        return 1\n",
      '    if run("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null") > 0:\n        return 1\n'),
     ("candidate-passes-a-killed-osv", "cli.py",
-     '    if not osv_passes():\n        say("", "✗ Candidate',
+     '    if not osv_passes(None, repository):\n        say("", "✗ Candidate',
      '    if run("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null") > 0:\n        say("", "✗ Candidate'),
     ("killed-guarddog-passes", "guarddog_cached.py",
      "if proc.returncode != 0:", "if proc.returncode > 0:"),
@@ -544,7 +546,7 @@ MUTANTS += [
     ("killed-export-passes", "cli.py",
      '"-o", str(requirements), quiet=True) != 0', '"-o", str(requirements), quiet=True) > 0'),
     ("killed-sync-passes", "cli.py",
-     'if run("uv", "sync", "--all-groups") != 0', 'if run("uv", "sync", "--all-groups") > 0'),
+     'if run("uv", "sync", "--all-groups", "--locked") != 0', 'if run("uv", "sync", "--all-groups", "--locked") > 0'),
 
     # --- an exit status that never leaves the process ---
     ("command-drops-its-exit", "cli.py",
@@ -607,15 +609,23 @@ MUTANTS += [
      '    if run("uv", "lock", "--upgrade", "--no-build", "--binary") != 0:\n',
      '    if (code := run("uv", "lock", "--upgrade", "--no-build", "--binary")) != 0:\n'
      "        if code in (75, 130, 143):\n"
-     "            return code\n"),
+     '            return code, b""\n'),
     ("sync-passes-uvs-reserved-exit", "cli.py",
-     '    if run("uv", "sync", "--all-groups") != 0:\n'
-     '        say("", f"✗ {LOCK} is updated, but uv sync failed: the environment is not in step",\n'
-     '            "  with it. Fix the error above and run uv sync --all-groups.")\n'
+     '    if run("uv", "sync", "--all-groups", "--locked") != 0:\n'
+     '        say("", f"✗ {LOCK} is updated, and both scans passed it, but uv sync failed: the",\n'
+     '            "  environment may not be in step with it. uv\'s own error is above. The adopted",\n'
+     '            "  lock may not fit this repository. If uv advises uv lock there, know that it",\n'
+     '            "  would write versions that no scan has read.",\n'
+     '            "  Fix the error above and run uv sync --all-groups --locked, or, if the lock",\n'
+     '            "  does not fit, run upgrade-safe again.")\n'
      "        return 1\n",
-     '    if (code := run("uv", "sync", "--all-groups")) != 0:\n'
-     '        say("", f"✗ {LOCK} is updated, but uv sync failed: the environment is not in step",\n'
-     '            "  with it. Fix the error above and run uv sync --all-groups.")\n'
+     '    if (code := run("uv", "sync", "--all-groups", "--locked")) != 0:\n'
+     '        say("", f"✗ {LOCK} is updated, and both scans passed it, but uv sync failed: the",\n'
+     '            "  environment may not be in step with it. uv\'s own error is above. The adopted",\n'
+     '            "  lock may not fit this repository. If uv advises uv lock there, know that it",\n'
+     '            "  would write versions that no scan has read.",\n'
+     '            "  Fix the error above and run uv sync --all-groups --locked, or, if the lock",\n'
+     '            "  does not fit, run upgrade-safe again.")\n'
      "        return code if code in (75, 130, 143) else 1\n"),
     ("upgrade-passes-uvs-reserved-exit", "cli.py",
      "    return 0 if status == 0 else 1\n",
@@ -1760,35 +1770,35 @@ MUTANTS += [
      '        say(f"⚠ {REPOSITORY_OSV_CONFIG} is there and is not read.")\n',
      "        pass\n"),
     ("osv-config-said-to-be-there-when-not", "cli.py",
-     "    if os.path.lexists(REPOSITORY_OSV_CONFIG):\n", "    if True:\n"),
+     "    if os.path.lexists(repository / REPOSITORY_OSV_CONFIG):\n", "    if True:\n"),
     ("repository-osv-config-quoted", "cli.py",
      'is there and is not read.")\n',
      'is there and is not read.", REPOSITORY_OSV_CONFIG.read_text())\n'),
     ("repository-osv-config-fails-the-scan", "cli.py",
      "    return code == 0\n",
-     "    return code == 0 and not os.path.lexists(REPOSITORY_OSV_CONFIG)\n"),
+     "    return code == 0 and not os.path.lexists(repository / REPOSITORY_OSV_CONFIG)\n"),
     ("repository-osv-config-read-when-there", "cli.py",
      '"--config=/dev/null")',
-     '*([] if os.path.lexists(REPOSITORY_OSV_CONFIG) else ["--config=/dev/null"]))'),
+     '*([] if os.path.lexists(repository / REPOSITORY_OSV_CONFIG) else ["--config=/dev/null"]))'),
     # What is asked about the path: the entry itself, whatever it is. is_file()
     # follows a link and can raise.
     ("osv-config-asked-is-file", "cli.py",
-     "    if os.path.lexists(REPOSITORY_OSV_CONFIG):\n",
-     "    if REPOSITORY_OSV_CONFIG.is_file():\n"),
+     "    if os.path.lexists(repository / REPOSITORY_OSV_CONFIG):\n",
+     "    if (repository / REPOSITORY_OSV_CONFIG).is_file():\n"),
     ("osv-config-link-followed", "cli.py",
-     "    if os.path.lexists(REPOSITORY_OSV_CONFIG):\n",
-     "    if os.path.exists(REPOSITORY_OSV_CONFIG):\n"),
+     "    if os.path.lexists(repository / REPOSITORY_OSV_CONFIG):\n",
+     "    if os.path.exists(repository / REPOSITORY_OSV_CONFIG):\n"),
     ("osv-config-link-not-said", "cli.py",
-     "    if os.path.lexists(REPOSITORY_OSV_CONFIG):\n",
-     "    if os.path.lexists(REPOSITORY_OSV_CONFIG) and not REPOSITORY_OSV_CONFIG.is_symlink():\n"),
+     "    if os.path.lexists(repository / REPOSITORY_OSV_CONFIG):\n",
+     "    if os.path.lexists(repository / REPOSITORY_OSV_CONFIG) and not (repository / REPOSITORY_OSV_CONFIG).is_symlink():\n"),
     ("osv-config-directory-not-said", "cli.py",
-     "    if os.path.lexists(REPOSITORY_OSV_CONFIG):\n",
-     "    if os.path.lexists(REPOSITORY_OSV_CONFIG) and not os.path.isdir(REPOSITORY_OSV_CONFIG):\n"),
+     "    if os.path.lexists(repository / REPOSITORY_OSV_CONFIG):\n",
+     "    if os.path.lexists(repository / REPOSITORY_OSV_CONFIG) and not os.path.isdir(repository / REPOSITORY_OSV_CONFIG):\n"),
     ("osv-config-empty-file-not-said", "cli.py",
-     "    if os.path.lexists(REPOSITORY_OSV_CONFIG):\n",
-     "    if os.path.lexists(REPOSITORY_OSV_CONFIG) and not (\n"
-     "            os.path.isfile(REPOSITORY_OSV_CONFIG)\n"
-     "            and not os.path.getsize(REPOSITORY_OSV_CONFIG)):\n"),
+     "    if os.path.lexists(repository / REPOSITORY_OSV_CONFIG):\n",
+     "    if os.path.lexists(repository / REPOSITORY_OSV_CONFIG) and not (\n"
+     "            os.path.isfile(repository / REPOSITORY_OSV_CONFIG)\n"
+     "            and not os.path.getsize(repository / REPOSITORY_OSV_CONFIG)):\n"),
 ]
 
 #: The reusable workflow, named from the package as every row's file is.
@@ -1807,8 +1817,8 @@ MUTANTS += [
      "    if not osv_passes():\n        return 1\n",
      "    if not osv_passes() or advisories.FILE.exists():\n        return 1\n"),
     ("upgrade-safe-does-not-accept", "cli.py",
-     '    if not osv_passes():\n        say("", "✗ Candidate',
-     '    if not osv_passes() or advisories.FILE.exists():\n        say("", "✗ Candidate'),
+     '    if not osv_passes(None, repository):\n        say("", "✗ Candidate',
+     '    if not osv_passes(None, repository) or (repository / advisories.FILE).exists():\n        say("", "✗ Candidate'),
     ("accepted-without-its-id", "advisories.py",
      '{since}: {entry.id}{_also(ids, entry.id)} in "', '{since}: {_also(ids, entry.id)} in "'),
     ("accepted-without-its-package", "advisories.py",
@@ -1910,8 +1920,8 @@ MUTANTS += [
 
     # --- accepted advisories: a file that is malformed ---
     ("malformed-file-is-an-empty-one", "cli.py",
-     "        return advisories.load(today())\n    except advisories.Malformed as exc:\n",
-     "        return advisories.load(today())\n    except advisories.Malformed as exc:\n"
+     "        return advisories.load(today(), repository)\n    except advisories.Malformed as exc:\n",
+     "        return advisories.load(today(), repository)\n    except advisories.Malformed as exc:\n"
      "        return []\n"),
     ("malformed-reason-not-said", "cli.py",
      'f"nothing was scanned: {exc}"))', 'f"nothing was scanned."))'),
@@ -1919,13 +1929,13 @@ MUTANTS += [
      'data.decode("utf-8"))\n    except UnicodeDecodeError:',
      'data.decode("utf-8", "replace"))\n    except UnicodeDecodeError:'),
     ("unreadable-file-is-no-file", "advisories.py",
-     "        data = FILE.read_bytes()\n    except OSError as exc:\n",
-     "        data = FILE.read_bytes()\n    except OSError as exc:\n        return None\n"),
+     "        data = file.read_bytes()\n    except OSError as exc:\n",
+     "        data = file.read_bytes()\n    except OSError as exc:\n        return None\n"),
     ("file-that-is-not-regular-opened", "advisories.py",
-     "        if not stat.S_ISREG(os.stat(FILE).st_mode):",
-     "        if stat.S_ISDIR(os.stat(FILE).st_mode):"),
+     "        if not stat.S_ISREG(os.stat(file).st_mode):",
+     "        if stat.S_ISDIR(os.stat(file).st_mode):"),
     ("link-to-nothing-is-no-file", "advisories.py",
-     "        os.lstat(FILE)\n", "        os.stat(FILE)\n"),
+     "        os.lstat(file)\n", "        os.stat(file)\n"),
     ("folder-that-cannot-be-entered-is-no-file", "advisories.py",
      "    except (FileNotFoundError, NotADirectoryError):\n", "    except OSError:\n"),
     ("not-toml-is-empty", "advisories.py",
@@ -1994,7 +2004,8 @@ MUTANTS += [
 
     # --- accepted advisories: upgrade-safe, and an entry nothing matches ---
     ("malformed-file-found-after-resolving", "cli.py",
-     "    accepted_advisories()\n    shutil.copy2(LOCK, BACKUP)", "    shutil.copy2(LOCK, BACKUP)"),
+     "    accepted_advisories()\n    repository = Path.cwd()\n",
+     "    repository = Path.cwd()\n"),
     ("unused-entry-not-reported", "advisories.py",
      "if used else _unused_line(entry))", 'if used else "")'),
     ("unused-entry-fails-the-run", "advisories.py",
@@ -2093,7 +2104,7 @@ MUTANTS += [
      '                             f"cannot be compared with it: {exc}"))\n', ""),
     ("base-read-from-the-working-tree", "cli.py",
      "        return advisories.parse(held.stdout, today())",
-     "        return advisories.load(today())"),
+     "        return advisories.load(today(), repository)"),
     ("base-read-from-the-top", "cli.py",
      'f"{ref}:./{advisories.FILE}"', 'f"{ref}:{advisories.FILE}"'),
     ("unknown-base-ref-audited", "cli.py",
@@ -2233,4 +2244,303 @@ MUTANTS += [
      "      - name: the suite and every share passed\n",
      "      - name: the suite and every share passed\n        if: false\n"),
     ("final-job-without-its-own-time-limit", CI, "    timeout-minutes: 2\n", ""),
+]
+
+PRIVATE = "private_copy.py"
+
+MUTANTS += [
+    # --- upgrade-safe: when uv.lock is written ---
+    ("adopted-before-the-second-scan", "cli.py",
+     '    say("→ Tier 2 — GuardDog static analysis on candidate deps (cached)...")\n',
+     '    private_copy.adopt(repository / LOCK, candidate)\n'
+     '    say("→ Tier 2 — GuardDog static analysis on candidate deps (cached)...")\n'),
+    ("candidate-changed-while-scanned-adopted", "cli.py",
+     "    if LOCK.read_bytes() != candidate:\n", "    if False:\n"),
+    ("no-comparison", "cli.py",
+     "    changed = private_copy.changes(copied)\n", "    changed = []\n"),
+    ("comparison-misses-new-files", PRIVATE,
+     "for name in old.keys() | new.keys() if", "for name in old.keys() if"),
+    ("comparison-misses-what-is-gone", PRIVATE,
+     "for name in old.keys() | new.keys() if", "for name in new.keys() if"),
+    ("comparison-misses-a-link", PRIVATE,
+     "        return {**self.passed_over, **self.folders, **self.watched, **self.files}\n",
+     "        return {**self.passed_over, **self.folders,\n"
+     "                **{name: held for name, (held, _) in self.watched.items()},\n"
+     "                **{name: held for name, (held, _) in self.files.items()}}\n"),
+    ("comparison-misses-the-config-file", PRIVATE,
+     "**self.watched, **self.files}", "**self.files}"),
+    ("comparison-that-cannot-read-finds-nothing", PRIVATE,
+     "        return [str(refused)]\n", "        return []\n"),
+
+    # --- upgrade-safe: how uv.lock is replaced ---
+    ("lock-written-in-place", PRIVATE,
+     "        os.replace(short_lived, lock)\n",
+     "        lock.write_bytes(content)\n        short_lived.unlink()\n"),
+    ("short-lived-file-not-exclusive", PRIVATE,
+     "os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600", "os.O_WRONLY | os.O_CREAT, 0o600"),
+    ("short-lived-name-foreseeable", PRIVATE, "secrets.token_hex(8)", '"0" * 16'),
+    ("lock-permissions-not-kept", PRIVATE,
+     "            os.fchmod(handle.fileno(), mode)\n", ""),
+    ("short-lived-file-left-after-a-failure", PRIVATE,
+     "            with suppress(OSError):\n                short_lived.unlink()\n",
+     "            pass\n"),
+    ("short-lived-file-of-another-removed", PRIVATE,
+     "    created = False\n", "    created = True\n"),
+    ("failure-to-replace-not-caught", "cli.py",
+     '    except OSError as exc:\n        say("", f"✗ {LOCK} could not be replaced',
+     '    except ZeroDivisionError as exc:\n        say("", f"✗ {LOCK} could not be replaced'),
+    ("leftover-not-reported", "cli.py",
+     "    for name in private_copy.leftovers(repository):\n", "    for name in []:\n"),
+
+    # --- upgrade-safe: the sync, and what is said ---
+    ("sync-without-locked", "cli.py",
+     '"sync", "--all-groups", "--locked") != 0', '"sync", "--all-groups") != 0'),
+    ("failed-sync-advises-a-plain-sync", "cli.py",
+     "run uv sync --all-groups --locked, or, if the lock",
+     "run uv sync --all-groups, or, if the lock"),
+    ("failed-sync-does-not-warn-of-uv-lock", "cli.py",
+     '            "  would write versions that no scan has read.",\n', ""),
+    ("lock-unchanged-not-said", "cli.py",
+     '            say("", f"{LOCK} was not changed.")\n', ""),
+
+    # --- upgrade-safe: refusals of the lock and the backup ---
+    ("linked-lock-not-refused", "cli.py", "    if os.path.islink(LOCK):\n", "    if False:\n"),
+    ("linked-lock-refused-only-if-it-leads-somewhere", "cli.py",
+     "    if os.path.islink(LOCK):\n", "    if os.path.islink(LOCK) and os.path.exists(LOCK):\n"),
+    ("backup-link-to-nothing-not-seen", "cli.py",
+     "    if os.path.lexists(BACKUP):\n", "    if os.path.exists(BACKUP):\n"),
+    ("backup-link-advised-like-a-file", "cli.py",
+     "    if BACKUP.is_symlink():\n", "    if False:\n"),
+    ("refusal-not-scrubbed", "cli.py", "{sources.scrub(str(refused))}", "{refused}"),
+]
+
+MUTANTS += [
+    # --- the private copy: what it is given and what it reads ---
+    ("uv-project-passed-on", PRIVATE,
+     '        for name in ("UV_PROJECT", "UV_WORKING_DIR", "VIRTUAL_ENV",',
+     '        for name in ("VIRTUAL_ENV",'),
+    ("files-above-the-copy-read", PRIVATE,
+     "        for barrier in (SETTINGS_FILE, PROJECT_FILE):\n", "        for barrier in ():\n"),
+    ("settings-above-the-copy-read", PRIVATE,
+     "        for barrier in (SETTINGS_FILE, PROJECT_FILE):\n",
+     "        for barrier in (PROJECT_FILE,):\n"),
+    ("workspace-above-the-copy-read", PRIVATE,
+     "        for barrier in (SETTINGS_FILE, PROJECT_FILE):\n",
+     "        for barrier in (SETTINGS_FILE,):\n"),
+    ("repositorys-python-not-used", PRIVATE,
+     '            os.environ["UV_PYTHON"] = python\n', "            pass\n"),
+    ("python-search-takes-a-venv", PRIVATE,
+     '"python", "find", "--system", *request', '"python", "find", *request'),
+    ("python-project-environment-variable-ignored", PRIVATE,
+     'os.environ.get("UV_PROJECT_ENVIRONMENT") or ".venv"', '".venv"'),
+    ("python-preference-ignored", PRIVATE,
+     "            and _preference_allows(environment, found.python_preference)):\n",
+     "            ):\n"),
+    ("python-preference-of-a-file-ignored", PRIVATE,
+     'os.environ.get("UV_PYTHON_PREFERENCE") or configured',
+     'os.environ.get("UV_PYTHON_PREFERENCE")'),
+    ("python-request-ignored", PRIVATE,
+     '    request = [os.environ["UV_PYTHON"]] if os.environ.get("UV_PYTHON") else []\n',
+     "    request = []\n"),
+    ("copy-not-checked", PRIVATE, "        if missing:\n", "        if False:\n"),
+    ("copy-written-over-what-is-there", PRIVATE, 'open(path, "xb")', 'open(path, "wb")'),
+    ("copy-follows-a-link-out", PRIVATE,
+     "        if not _within(real, self.root):\n", "        if False:\n"),
+    ("root-files-not-copied", PRIVATE,
+     "        for name in ROOT_FILES:\n", "        for name in (SETTINGS_FILE,):\n"),
+    ("path-archive-not-copied", PRIVATE,
+     "            # A missing one stays missing in the copy, and uv says so.\n"
+     "            self.copy(name)\n",
+     "            pass\n"),
+    ("workspace-on-the-way-not-read", PRIVATE,
+     '                    self.queue.append((str(parent), "ancestor", ""))\n',
+     "                    pass\n"),
+    ("project-file-on-the-way-judged", PRIVATE,
+     '        if how == "ancestor" and not isinstance(workspace, dict):\n',
+     "        if False:\n"),
+    ("hidden-folder-mirrored", PRIVATE,
+     '                elif not os.path.basename(name).startswith("."):\n',
+     "                else:\n"),
+    ("exclude-not-applied", PRIVATE,
+     "                if any(fnmatchcase(os.path.relpath(name, base), item) "
+     "for item in excluded):\n",
+     "                if False:\n"),
+
+    # --- the private copy: the lock uv left in it ---
+    ("copys-lock-not-checked", PRIVATE,
+     "    if lock.is_symlink() or not lock.is_file():\n", "    if False:\n"),
+    ("lock-above-the-copy-not-noticed", PRIVATE,
+     "    if os.path.lexists(project.parent / LOCK_NAME):\n", "    if False:\n"),
+    ("another-workspace-root-not-noticed", PRIVATE,
+     "        if root is not None and os.path.realpath(root) != os.path.realpath(project):\n",
+     "        if False:\n"),
+    ("candidate-paths-not-checked", PRIVATE,
+     '        if (os.path.isabs(path) or os.path.normpath(path).split(os.sep)[0] == ".."\n',
+     '        if False and (os.path.isabs(path) or os.path.normpath(path).split(os.sep)[0] == ".."\n'),
+    ("candidate-path-need-not-be-there", PRIVATE,
+     "                or (has_project and not os.path.exists(full))\n", ""),
+    ("candidate-local-index-not-checked", PRIVATE,
+     '            elif (key == "registry" and isinstance(value, str)\n',
+     '            elif (False and isinstance(value, str)\n'),
+    ("candidate-file-url-not-checked", PRIVATE,
+     '    elif isinstance(node, str) and node.lower().startswith(("file:", "git+file:")):\n',
+     "    elif False:\n"),
+    ("unreadable-candidate-passes", PRIVATE,
+     '        raise Unsound(f"The candidate {LOCK_NAME} cannot be read ({exc}).") from None\n',
+     "        paths = []\n"),
+]
+
+MUTANTS += [
+    # --- refusals: paths ---
+    ("path-that-leaves-and-returns-allowed", PRIVATE,
+     '        if name == ".." or name.startswith("../"):\n', "        if False:\n"),
+    ("path-through-a-link-out-allowed", PRIVATE,
+     "        if not _within(os.path.realpath(os.path.join(self.root, name)), self.root):\n",
+     "        if False:\n"),
+    ("absolute-path-allowed", PRIVATE,
+     "        if os.path.isabs(declared):\n            self.absolute(declared, declared, where)\n",
+     ""),
+    ("absolute-member-allowed", PRIVATE,
+     "            if os.path.isabs(pattern):\n                self.absolute(pattern, pattern, where)\n",
+     ""),
+    ("member-outside-allowed", PRIVATE,
+     '            if full == ".." or full.startswith("../"):\n', "            if False:\n"),
+    ("file-url-allowed", PRIVATE,
+     "        if os.path.isabs(path):\n            self.absolute(url, path, where)\n", ""),
+    ("file-url-with-a-variable-allowed", PRIVATE,
+     '        if "${" in url:\n', "        if False:\n"),
+    ("direct-references-not-read", PRIVATE,
+     "                self.local_url(parsed.url, where, parsed.name)\n",
+     "                pass\n"),
+    ("url-sources-not-read", PRIVATE,
+     "                        self.local_url(item[key], where, package)\n",
+     "                        pass\n"),
+    ("dependency-groups-not-read", PRIVATE,
+     ',\n                             *_table(document, "dependency-groups").values()):', "):"),
+    ("constraints-not-read", PRIVATE,
+     '        for key in ("dev-dependencies", "constraint-dependencies", '
+     '"override-dependencies",\n                    "build-constraint-dependencies"):\n',
+     "        for key in ():\n"),
+
+    # --- refusals: local package folders and indexes ---
+    ("local-index-allowed", PRIVATE,
+     "        if isinstance(value, str) and value and not value.lower().startswith(_REMOTE):\n",
+     "        if False:\n"),
+    ("find-links-not-checked", PRIVATE,
+     '("index-url", "extra-index-url", "find-links")', '("index-url", "extra-index-url")'),
+    ("index-tables-not-checked", PRIVATE,
+     '            self.index(index.get("url"), where)\n', "            pass\n"),
+    ("environment-indexes-not-checked", PRIVATE,
+     '                self.index(_INDEX_NAME_RE.sub("", item.strip()), name)\n',
+     "                pass\n"),
+    ("index-name-taken-for-a-path", PRIVATE,
+     'self.index(_INDEX_NAME_RE.sub("", item.strip()), name)', "self.index(item.strip(), name)"),
+    ("users-settings-not-read", PRIVATE,
+     "            self.settings(document, str(path))\n", ""),
+    ("config-file-not-read", PRIVATE,
+     '            self.settings(document, f"UV_CONFIG_FILE ({config_file})")\n', ""),
+    ("config-file-not-watched", PRIVATE,
+     "                    self.found.watched[name] = read\n", "                    pass\n"),
+
+    # --- refusals: the environment ---
+    ("relative-variable-allowed", PRIVATE,
+     "            if value and not os.path.isabs(value):\n", "            if False:\n"),
+    ("python-version-taken-for-a-path", PRIVATE,
+     '        if python and (os.sep in python or python.startswith((".", "~"))\n',
+     '        if python and (True or python.startswith((".", "~"))\n'),
+    ("relative-python-allowed", PRIVATE,
+     '            values.append(("UV_PYTHON", python))\n', "            pass\n"),
+    ("sent-to-another-folder", PRIVATE,
+     "            if os.environ.get(name) and os.path.realpath(folder) != self.root:\n",
+     "            if False:\n"),
+    ("temporary-variable-inside-allowed", PRIVATE,
+     "        if value and _within(os.path.realpath(os.path.join(self.root, value)), self.root):\n",
+     "        if False:\n"),
+    ("temporary-directory-inside-allowed", PRIVATE,
+     "        if _within(os.path.realpath(tempfile.gettempdir()), self.root):\n",
+     "        if False:\n"),
+
+    # --- refusals: what stands above the repository ---
+    ("settings-above-allowed", PRIVATE,
+     "            if found is not None:\n", "            if False:\n"),
+    ("uv-toml-above-missed", PRIVATE,
+     "            if os.path.lexists(parent / SETTINGS_FILE):\n", "            if False:\n"),
+    ("own-settings-not-noticed", PRIVATE,
+     '        if (own_settings or os.environ.get("UV_CONFIG_FILE")',
+     '        if (os.environ.get("UV_CONFIG_FILE")'),
+    ("workspace-above-allowed", PRIVATE,
+     "            if listed and not excluded:\n", "            if False:\n"),
+    ("workspace-above-ignores-exclude", PRIVATE,
+     "            if listed and not excluded:\n", "            if listed:\n"),
+    ("further-workspace-read", PRIVATE,
+     '                            f"would lock there.")\n            return\n',
+     '                            f"would lock there.")\n            continue\n'),
+    ("no-project-file-and-one-above-allowed", PRIVATE,
+     "                if (parent / PROJECT_FILE).is_file():\n", "                if False:\n"),
+
+    # --- refusals: what would have to be built ---
+    *((f"dynamic-{field}-not-refused", PRIVATE,
+       'BUILT_FIELDS = ("version", "dependencies", "optional-dependencies", "requires-python")',
+       "BUILT_FIELDS = " + repr(tuple(
+           f for f in ("version", "dependencies", "optional-dependencies", "requires-python")
+           if f != field)))
+      for field in ("version", "dependencies", "optional-dependencies", "requires-python")),
+    ("build-not-refused", PRIVATE,
+     "        if not self.stated(package, version if isinstance(version, str) else None):\n",
+     "        if False:\n"),
+    ("only-the-project-judged", PRIVATE,
+     "        self.build(document, name, how, depended_as)\n",
+     '        if how == "root":\n            self.build(document, name, how, depended_as)\n'),
+    ("poetry-only-dependencies-allowed", PRIVATE,
+     '            reasons.append("its dependencies are only in [tool.poetry]")\n',
+     "            pass\n"),
+    ("unreadable-requirement-allowed", PRIVATE,
+     "for requirement in requirements if _needs_a_build(requirement)]",
+     "for requirement in requirements if False]"),
+    ("relative-reference-allowed", PRIVATE,
+     '    return not url.startswith("/")\n', "    return False\n"),
+    ("relative-file-reference-allowed", PRIVATE,
+     '        return not url[len("file:"):].startswith("/")\n', "        return False\n"),
+    ("no-project-table-allowed", PRIVATE,
+     '            if how == "dependency" and not self.stated(depended_as, None):\n',
+     "            if False:\n"),
+    ("setup-py-only-allowed", PRIVATE,
+     "        if not self.stated(depended_as, None):\n            self.refuse(f\"{name}:",
+     "        if False:\n            self.refuse(f\"{name}:"),
+    ("any-metadata-entry-is-enough", PRIVATE,
+     "            return len(versions) == 1 and isinstance(versions[0], str)\n",
+     "            return bool(versions)\n"),
+    ("metadata-of-another-version-is-enough", PRIVATE,
+     "            return any(isinstance(item, str) and Version(item) == Version(version)\n"
+     "                       for item in versions)\n",
+     "            return bool(versions)\n"),
+    ("metadata-names-not-canonical", PRIVATE,
+     'canonicalize_name(entry["name"]) == canonicalize_name(package)',
+     'entry["name"] == package'),
+    ("uv-toml-does-not-hide-the-table", PRIVATE,
+     "        elif settings is None:\n", "        elif True:\n"),
+]
+
+MUTANTS += [
+    # --- what members match and uv passes over ---
+    ("folder-members-match-not-noted", PRIVATE,
+     "                        self.found.passed_over[name] = base\n",
+     "                        pass\n"),
+    ("folder-with-files-taken-for-empty", PRIVATE,
+     "    return any(names or any(", "    return any(False and names or any("),
+    ("uv-not-asked-about-the-folders", PRIVATE,
+     "            if _workspace_members(os.path.join(self.root, base)) is None:\n",
+     "            if False:\n"),
+    ("other-members-in-the-copy-not-noticed", PRIVATE,
+     "    if members is not None and _workspace_members(str(project)) != members:\n",
+     "    if False:\n"),
+
+    # --- references to a place on this machine ---
+    ("bare-path-taken-for-remote", PRIVATE,
+     "    return url.lower().startswith(_REMOTE_REFERENCES)\n",
+     '    return not url.lower().startswith(("file:", "git+file:"))\n'),
+    ("project-root-path-without-file-not-copied", PRIVATE,
+     r"(?:file:/*)?\$\{PROJECT_ROOT\}", r"file:/*\$\{PROJECT_ROOT\}"),
+    ("temporary-variables-after-tmpdir-not-checked", PRIVATE,
+     '("TMPDIR", "TEMP", "TMP")\n', '("TMPDIR",)\n'),
 ]

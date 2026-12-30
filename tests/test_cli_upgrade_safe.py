@@ -12,7 +12,6 @@ import os
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -28,15 +27,6 @@ MEMBER = '[project]\nname = "one"\nversion = "1.0"\n'
 OLD_LOCK = "# old\n" + toml_lock("a==1.0.1")
 NEW_LOCK = candidate_lock("a==1.0.1")
 MODE = 0o640
-
-
-@pytest.fixture
-def temporary(tmp_path, monkeypatch) -> Path:
-    folder = tmp_path / "temporary"
-    folder.mkdir()
-    monkeypatch.setenv("TMPDIR", str(folder))
-    monkeypatch.setattr(tempfile, "tempdir", None)
-    return folder
 
 
 @pytest.fixture
@@ -164,9 +154,11 @@ def test_a_signal_during_a_scan_leaves_the_repository_as_it_was(
         assert snapshot(repo) == before
         assert [c["lockfile"] for c in tools.calls("osv-scanner")] == [NEW_LOCK]
         (os.killpg if to_the_group else os.kill)(proc.pid, signum)
-        out = proc.communicate(timeout=30)[0]
+        proc.wait(timeout=30)
     finally:
+        # A scanner the command left behind holds its output open.
         end(proc)
+    out = proc.communicate(timeout=30)[0]
     code = proc.returncode
     assert (128 - code if code < 0 else code) == status, out
     assert snapshot(repo) == before and lock(repo) == OLD

@@ -41,16 +41,6 @@ def environment(monkeypatch):
 
 
 @pytest.fixture
-def temporary(tmp_path, monkeypatch) -> Path:
-    """The temporary directory of the run, to see what is left in it."""
-    folder = tmp_path / "temporary"
-    folder.mkdir()
-    monkeypatch.setenv("TMPDIR", str(folder))
-    monkeypatch.setattr(tempfile, "tempdir", None)
-    return folder
-
-
-@pytest.fixture
 def repo(tmp_path, monkeypatch, tools, guarddog, temporary) -> Path:
     """A project two folders down, so that there is room above it and beside it."""
     root = tmp_path / "up" / "repo"
@@ -94,14 +84,14 @@ def copy_of(monkeypatch) -> dict[str, str]:
     seen: dict[str, str] = {}
     real = private_copy.candidate
 
-    def look(project: Path) -> bytes:
+    def look(project: Path, members) -> bytes:
         for path in sorted(project.rglob("*")):
             name = path.relative_to(project).as_posix()
             seen[name] = "folder" if path.is_dir() else path.read_text(errors="replace")
         seen[".."] = " ".join(sorted(p.name for p in project.parent.iterdir()))
         seen["mode"] = oct(project.parent.stat().st_mode & 0o777)
         seen["root"] = str(project)
-        return real(project)
+        return real(project, members)
 
     monkeypatch.setattr(private_copy, "candidate", look)
     return seen
@@ -153,20 +143,73 @@ def test_a_path_dependency_brings_its_own_workspace(repo, tools, monkeypatch):
     assert "libs/x/sub/y/pyproject.toml" in seen
 
 
-def test_a_folder_that_members_match_and_is_no_package_keeps_its_names(repo, tools, monkeypatch):
-    """uv passes over an empty one and fails on any other, in the copy as here."""
-    declare(repo, '[tool.uv.workspace]\nmembers = ["m/*"]\nexclude = ["m/gone*"]\n', {
-        "m/one/pyproject.toml": package("one"),
-        "m/half/notes.txt": "words\n", "m/half/inner/deep.txt": "words\n",
+WORKSPACE = '[tool.uv.workspace]\nmembers = ["m/*"]\nexclude = ["m/gone*"]\n'
+
+
+def uv_lists_the_members(tools) -> None:
+    """A `uv workspace list` that lists each workspace's own folder, wherever asked."""
+    tools.on("uv", "workspace list", stdout=".\n")
+
+
+def test_a_folder_that_members_match_and_is_no_package_is_not_copied(repo, tools, monkeypatch):
+    """uv here says that it passes over it, so the copy does without it."""
+    declare(repo, WORKSPACE, {
+        "m/one/pyproject.toml": package("one"), "m/half/inner/deep.txt": "words\n",
         "m/.hidden/x": "x\n", "m/plain-file": "x\n", "m/gone/by/x": "x\n"})
-    (repo / "m" / "empty").mkdir()
+    (repo / "m" / "empty" / "nested").mkdir(parents=True)
+    uv_lists_the_members(tools)
     seen = copy_of(monkeypatch)
     resolved(repo, tools)
-    assert {name: content for name, content in seen.items() if name.startswith("m")
-            and name != "mode"} == {
-        "m": "folder", "m/one": "folder", "m/one/pyproject.toml": package("one"),
-        "m/half": "folder", "m/half/notes.txt": "", "m/half/inner": "folder",
-        "m/empty": "folder"}
+    assert sorted(name for name in seen if name.startswith("m") and name != "mode") == [
+        "m", "m/one", "m/one/pyproject.toml"]
+
+
+@pytest.mark.parametrize("holds", ["a-file", "a-deep-file", "a-hidden-file", "a-link"])
+@pytest.mark.parametrize("says", [{"exit": 2, "stdout": ".\n"}, {}],
+                         ids=["uv-fails", "uv-cannot-say"])
+def test_a_folder_uv_does_not_say_it_passes_over_is_refused(repo, tools, capsys, holds, says):
+    declare(repo, WORKSPACE, {"m/one/pyproject.toml": package("one")})
+    folder = repo / "m" / "half"
+    folder.mkdir()
+    name = {"a-file": "x", "a-deep-file": "a/b/x", "a-hidden-file": ".x"}.get(holds)
+    if name:
+        write(folder, {name: "x\n"})
+    else:
+        (folder / "link").symlink_to(repo / "m")
+    tools.on("uv", "workspace list", **says)
+    before = snapshot(repo)
+    assert cli.main(["upgrade-safe"]) == 2
+    assert snapshot(repo) == before
+    assert {c["args"][0] for c in tools.calls()} == {"workspace"}
+    out = capsys.readouterr().out
+    assert "m/half is matched by `members` and has no pyproject.toml" in out
+
+
+@pytest.mark.parametrize("empty", ["m/half", "m/half/a/b"])
+def test_a_folder_with_no_file_in_it_needs_no_word_from_uv(repo, tools, empty):
+    declare(repo, WORKSPACE, {"m/one/pyproject.toml": package("one")})
+    (repo / empty).mkdir(parents=True)
+    resolved(repo, tools)
+
+
+def test_uv_is_asked_in_the_folder_whose_members_they_are(repo, tools):
+    """A path dependency's own workspace."""
+    declare(repo, 'dependencies = ["x"]\n[tool.uv.sources]\nx = { path = "libs/x" }\n', {
+        "libs/x/pyproject.toml": package("x", more='[tool.uv.workspace]\nmembers = ["s/*"]\n'),
+        "libs/x/s/half/x": "x\n"})
+    uv_lists_the_members(tools)
+    resolved(repo, tools)
+    asked = [c["cwd"] for c in tools.calls("uv") if c["args"][:2] == ["workspace", "list"]]
+    # Once when the repository is read, and again when it is compared.
+    assert asked == [str(repo / "libs" / "x")] * 2
+
+
+def test_other_members_in_the_copy_than_in_the_repository_stop_the_run(
+        repo, tools, guarddog, capsys):
+    declare(repo, "[tool.uv.workspace]\nmembers = []\n")
+    # An absolute path: one place from the repository, another from the copy.
+    tools.on("uv", "workspace list", stdout=f"{repo}\n")
+    assert "other workspace members" in stopped(repo, tools, guarddog, capsys)
 
 
 def test_a_link_inside_the_repository_is_copied_as_what_it_leads_to(repo, tools, monkeypatch):
@@ -303,9 +346,9 @@ def test_a_lock_written_above_the_copy_stops_it(repo, tools, guarddog, capsys, m
     tools.on("uv", "lock --upgrade")
     real = private_copy.candidate
 
-    def above(project: Path) -> bytes:
+    def above(project: Path, members) -> bytes:
         (project.parent / "uv.lock").write_text(NEW_LOCK)
-        return real(project)
+        return real(project, members)
 
     monkeypatch.setattr(private_copy, "candidate", above)
     assert "above the private copy" in stopped(repo, tools, guarddog, capsys)
@@ -328,11 +371,11 @@ def test_a_copy_with_no_lock_of_its_own_stops_it(repo, tools, guarddog, capsys, 
                                                  remove):
     real = private_copy.candidate
 
-    def spoil(project: Path) -> bytes:
+    def spoil(project: Path, members) -> bytes:
         (project / "uv.lock").unlink()
         if not remove:
             (project / "uv.lock").symlink_to(repo / "uv.lock")
-        return real(project)
+        return real(project, members)
 
     monkeypatch.setattr(private_copy, "candidate", spoil)
     assert "no uv.lock of its own" in stopped(repo, tools, guarddog, capsys)
@@ -494,14 +537,66 @@ def test_a_file_url_is_refused_wherever_it_stands(repo, tools, capsys, how, wher
             else "back into the repository") in out
 
 
-def test_a_file_url_with_a_variable_is_refused(repo, tools, capsys):
-    declare(repo, 'dependencies = ["x @ file:///${HOME}/x"]\n')
+@pytest.mark.parametrize("url", ["file:///${HOME}/x", "${HOME}/x", "${INDEX}/x.tar.gz"])
+def test_a_reference_with_a_variable_is_refused(repo, tools, capsys, url):
+    declare(repo, f'[dependency-groups]\ny = ["x @ {url}"]\n')
     assert "with a variable in it" in refused(repo, tools, capsys)
+
+
+@pytest.mark.parametrize("where", ["outside", "inside"])
+@pytest.mark.parametrize("how", [how for how, text in URLS.items() if "source" not in how
+                                 and "git" not in how])
+def test_a_bare_absolute_path_is_refused_wherever_it_stands(repo, tools, capsys, how, where):
+    """uv takes one without `file:` too."""
+    outside_package(repo)
+    write(repo, {"libs/x/pyproject.toml": package("x")})
+    target = repo.parent / "outside" if where == "outside" else repo / "libs" / "x"
+    declare(repo, URLS[how].replace("{url}", str(target)))
+    out = refused(repo, tools, capsys)
+    assert f"declares {target}," in out
+    assert ("leads outside the repository" if where == "outside"
+            else "back into the repository") in out
+
+
+@pytest.mark.parametrize("key", ["dependencies", "a-group", "constraints"])
+def test_a_project_root_path_with_no_file_scheme_is_copied(repo, tools, monkeypatch, key):
+    declare(repo, {"dependencies": 'dependencies = ["x @ ${PROJECT_ROOT}/libs/x"]\n',
+                   "a-group": '[dependency-groups]\ny = ["x @ ${PROJECT_ROOT}/libs/x"]\n',
+                   "constraints": '[tool.uv]\nconstraint-dependencies = '
+                                  '["x @ ${PROJECT_ROOT}/libs/x"]\n'}[key],
+            {"libs/x/pyproject.toml": package("x")})
+    seen = copy_of(monkeypatch)
+    resolved(repo, tools)
+    assert "libs/x/pyproject.toml" in seen
+
+
+@pytest.mark.parametrize("url", ["https://files.test/x.tar.gz", "http://files.test/x.whl",
+                                 "git+https://h.test/x", "git+ssh://git@h.test/x",
+                                 "git+git://h.test/x", "https://${TOKEN}@h.test/x.tar.gz"])
+def test_a_reference_to_another_machine_is_not_refused(repo, tools, url):
+    declare(repo, f'dependencies = ["x @ {url}"]\n')
+    resolved(repo, tools)
+
+
+@pytest.mark.parametrize("key, value", [("git", "ssh://git@h.test/x"), ("git", "git://h.test/x"),
+                                        ("url", "https://files.test/x.tar.gz")])
+def test_a_source_on_another_machine_is_not_refused(repo, tools, key, value):
+    declare(repo, f'dependencies = ["x"]\n[tool.uv.sources]\nx = {{ {key} = "{value}" }}\n')
+    resolved(repo, tools)
 
 
 def test_a_project_root_path_out_of_the_repository_is_refused(repo, tools, capsys):
     declare(repo, 'dependencies = ["x @ file:///${PROJECT_ROOT}/../outside"]\n')
     assert "leads outside the repository" in refused(repo, tools, capsys)
+
+
+@pytest.mark.parametrize("path", ["../repo/libs/x", "libs/../../repo/libs/x"])
+@pytest.mark.parametrize("how", DECLARATIONS)
+def test_a_path_that_leaves_and_comes_back_is_refused(repo, tools, capsys, how, path):
+    """From the copy it would lead somewhere else."""
+    write(repo, {"libs/x/pyproject.toml": package("x")})
+    declare(repo, DECLARATIONS[how].replace("{path}", path))
+    assert f"declares {path}, which leads outside the repository." in refused(repo, tools, capsys)
 
 
 @pytest.mark.parametrize("pattern", ["../*", "libs/../../outside"])
@@ -807,8 +902,15 @@ def test_uv_sent_to_the_repository_is_not_refused(repo, tools, monkeypatch, proj
 def test_a_temporary_directory_inside_the_repository_is_refused(repo, tools, capsys, monkeypatch,
                                                                 name, value):
     (repo / "tmp").mkdir()
+    monkeypatch.delenv("TMPDIR")
     monkeypatch.setenv(name, value.replace("{repo}", str(repo)))
     assert "inside the repository" in refused(repo, tools, capsys)
+
+
+@pytest.mark.parametrize("name", ["TEMP", "TMP"])
+def test_a_variable_that_tmpdir_overrides_is_not_refused(repo, tools, monkeypatch, name):
+    monkeypatch.setenv(name, str(repo))
+    resolved(repo, tools)
 
 
 def test_a_temporary_directory_chosen_inside_the_repository_is_refused(repo, tools, capsys,

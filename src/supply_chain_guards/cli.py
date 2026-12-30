@@ -32,7 +32,7 @@ Four things the recipes did are done differently here, all on purpose:
   moved that file out of /tmp so that another repository's export could not
   replace it between this repository's export and its read; a fixed path in
   the repository still let two sweeps in the same repository do the same.
-* `upgrade-safe` does not let uv near the repository's lock: the recipe's
+* `upgrade-safe` does not let uv lock in the repository: the recipe's
   `uv lock` overwrote it, so the unscanned candidate was the repository's lock
   for as long as the scans ran. The candidate is resolved and scanned in a
   private copy (see `private_copy`), renamed over uv.lock only when both scans
@@ -419,7 +419,7 @@ def _upgrade_candidate(args: argparse.Namespace, repository: Path) -> int:
         return 2
     try:
         with private_copy.private_copy(copied, private_copy.project_python(copied)) as project:
-            status, candidate = _resolve_and_scan(args, repository, project)
+            status, candidate = _resolve_and_scan(args, repository, project, copied.members)
     except private_copy.Unsound as problem:
         say("", f"✗ {sources.scrub(str(problem))}")
         return 1
@@ -440,8 +440,8 @@ def _upgrade_candidate(args: argparse.Namespace, repository: Path) -> int:
     return 0
 
 
-def _resolve_and_scan(args: argparse.Namespace, repository: Path,
-                      project: Path) -> tuple[int, bytes]:
+def _resolve_and_scan(args: argparse.Namespace, repository: Path, project: Path,
+                      members: frozenset[str] | None) -> tuple[int, bytes]:
     """Run in the private copy: (exit code, the candidate that was scanned)."""
     say("→ Resolving candidate upgrade...")
     # --no-build: uv builds a package that has no wheel and no static metadata,
@@ -458,7 +458,7 @@ def _resolve_and_scan(args: argparse.Namespace, repository: Path,
             "  wheels, or that building is disabled, that is on purpose:",
             "  a build runs the package's code before either scan has read it.")
         return 1, b""
-    candidate = private_copy.candidate(project)
+    candidate = private_copy.candidate(project, members)
 
     say("→ Tier 1 — OSV/GHSA known-advisory scan...")
     if not osv_passes(None, repository):

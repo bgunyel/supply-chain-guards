@@ -1,7 +1,7 @@
 """`upgrade-safe` builds no dependency it downloads: a build runs its code.
 
-The one place the tests use the real `uv`, because what is at stake is what uv
-does with these flags. It is run offline, on a cache and settings of the test's
+It uses the real `uv`, as test_private_copy_uv.py does, because what is at stake
+is what uv does with these flags. uv is run offline, on a cache and settings of the test's
 own, against a package that is a source archive given by path. Building it
 writes a marker file, so a test can tell that its code ran.
 """

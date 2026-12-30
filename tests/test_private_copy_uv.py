@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -22,15 +21,6 @@ LOCK = ["uv", "lock", "--upgrade", "--no-build", "--binary"]
 
 def project(name: str, more: str = "", requires: str = 'requires-python = ">=3.13"\n') -> str:
     return f'[project]\nname = "{name}"\nversion = "1.0"\n{requires}{more}'
-
-
-@pytest.fixture
-def temporary(tmp_path, monkeypatch) -> Path:
-    folder = tmp_path / "temporary"
-    folder.mkdir()
-    monkeypatch.setenv("TMPDIR", str(folder))
-    monkeypatch.setattr(tempfile, "tempdir", None)
-    return folder
 
 
 @pytest.fixture
@@ -151,6 +141,52 @@ def test_settings_above_the_copy_are_not_read(repo, tools, temporary, local_inde
     assert control.returncode != 0 and "127.0.0.1:9" in control.stderr
 
     assert cli.main(["upgrade-safe"]) == 1  # the index is not PyPI, so it is not scanned
+    assert scanned(tools) == expected
+
+
+# --- what members match ----------------------------------------------------------
+
+def workspace_with(repo: Path, monkeypatch) -> None:
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    write(repo, {"pyproject.toml": project("the-project", '[tool.uv.workspace]\n'
+                                                          'members = ["m/*"]\n'),
+                 "m/one/pyproject.toml": project("one")})
+
+
+@pytest.mark.parametrize("left", ["a-source-file", "a-file-deep-down"])
+def test_a_member_that_lost_its_project_file_is_not_dropped(repo, tools, monkeypatch, capsys,
+                                                           left):
+    """uv fails on the folder here; a copy without it would lock without it."""
+    workspace_with(repo, monkeypatch)
+    write(repo, {"m/two/pyproject.toml": project("two")})
+    subprocess.run(LOCK, cwd=repo, check=True, capture_output=True)
+    before = (repo / "uv.lock").read_bytes()
+    (repo / "m" / "two" / "pyproject.toml").unlink()
+    write(repo, {"m/two/src/two/__init__.py" if left == "a-file-deep-down"
+                 else "m/two/two.py": ""})
+    failed = subprocess.run(LOCK, cwd=repo, capture_output=True, text=True)
+    assert failed.returncode != 0 and "is missing a `pyproject.toml`" in failed.stderr
+
+    assert cli.main(["upgrade-safe"]) == 2
+    assert "m/two is matched by `members`" in capsys.readouterr().out
+    assert (repo / "uv.lock").read_bytes() == before
+    assert not (tmp_log := Path(os.environ["FAKE_TOOL_LOG"])).exists() or not tmp_log.read_text()
+
+
+@pytest.mark.parametrize("passed_over", ["ignored-by-git", "ignored-by-a-file", "empty-folders"])
+def test_a_folder_uv_passes_over_changes_nothing(repo, tools, monkeypatch, passed_over):
+    workspace_with(repo, monkeypatch)
+    if passed_over == "empty-folders":
+        (repo / "m" / "old" / "x" / "y").mkdir(parents=True)
+    else:
+        write(repo, {"m/old/logs/build.log": "x\n"})
+        if passed_over == "ignored-by-git":
+            write(repo, {".gitignore": "*.log\n"})
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        else:
+            write(repo, {".ignore": "*.log\n"})
+    expected = as_in_the_repository(repo)
+    assert cli.main(["upgrade-safe"]) == 0
     assert scanned(tools) == expected
 
 

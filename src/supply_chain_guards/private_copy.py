@@ -63,9 +63,13 @@ INDEX_VARIABLES = {
 }
 
 _REMOTE = ("http://", "https://")
+#: What a direct reference or a source starts with when it is on another machine.
+#: Anything else, a bare path too, is taken for a place on this one.
+_REMOTE_REFERENCES = ("http:", "https:", "ssh:", "git:", "git+http:", "git+https:", "git+ssh:",
+                      "git+git:")
 _SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 #: The one way to write a path relative to the project in a direct reference.
-_PROJECT_ROOT_RE = re.compile(r"file:/*\$\{PROJECT_ROOT\}([^#?]*)")
+_PROJECT_ROOT_RE = re.compile(r"(?:file:/*)?\$\{PROJECT_ROOT\}([^#?]*)")
 _INDEX_NAME_RE = re.compile(r"^[\w.-]+=")
 
 
@@ -110,6 +114,10 @@ def _readable_toml(path: Path) -> dict | None:
         return None
 
 
+def _is_remote(url: str) -> bool:
+    return url.lower().startswith(_REMOTE_REFERENCES)
+
+
 def _needs_a_build(requirement: str) -> bool:
     """Whether uv cannot read this requirement of a project, and so builds it.
 
@@ -120,11 +128,11 @@ def _needs_a_build(requirement: str) -> bool:
         url = Requirement(requirement).url
     except InvalidRequirement:
         return True
-    if url is None or _PROJECT_ROOT_RE.match(url):
+    if url is None or _is_remote(url) or _PROJECT_ROOT_RE.match(url):
         return False
-    scheme = _SCHEME_RE.match(url)
-    return scheme is None or (url.lower().startswith("file:")
-                              and not url[scheme.end():].startswith("/"))
+    if url.lower().startswith("file:"):
+        return not url[len("file:"):].startswith("/")
+    return not url.startswith("/")
 
 
 @dataclass
@@ -140,9 +148,14 @@ class Survey:
     watched: dict[str, tuple[bytes, str]] = field(default_factory=dict)
     #: The `python-preference` of the settings uv reads, if they set one.
     python_preference: str = ""
+    #: The folders that `members` match, hold something and are no package: each
+    #: with the folder of the workspace whose `members` they are.
+    passed_over: dict[str, str] = field(default_factory=dict)
+    #: The members uv finds in the repository's workspace, where it can say.
+    members: frozenset[str] | None = None
 
-    def state(self) -> dict[str, tuple]:
-        return {**self.folders, **self.watched, **self.files}
+    def state(self) -> dict[str, object]:
+        return {**self.passed_over, **self.folders, **self.watched, **self.files}
 
     def write(self, project: Path) -> None:
         """Write the copy, and check that all of it is there."""
@@ -158,6 +171,29 @@ class Survey:
         if missing:
             raise Unsound(f"The private copy is missing {', '.join(sorted(missing))}, so "
                           f"nothing was resolved.")
+
+
+def _holds_a_file(folder: str) -> bool:
+    """Whether anything but folders is in `folder`, at any depth."""
+    def cannot(exc: OSError) -> None:
+        raise exc
+
+    return any(names or any(os.path.islink(os.path.join(at, inner)) for inner in folders)
+               for at, folders, names in os.walk(folder, onerror=cannot))
+
+
+def _workspace_members(folder: str) -> frozenset[str] | None:
+    """The members `uv workspace list` finds from `folder`, relative to it.
+
+    None when it fails: uv cannot read the workspace, or is too old to say.
+    """
+    env = {name: value for name, value in os.environ.items()
+           if name not in ("UV_PROJECT", "UV_WORKING_DIR")}
+    said = _uv_says("workspace", "list", "--paths", env=env, cwd=folder)
+    if said is None:
+        return None
+    real = os.path.realpath(folder)
+    return frozenset(os.path.relpath(os.path.realpath(line), real) for line in said.splitlines())
 
 
 def _write_new(path: Path, content: bytes) -> None:
@@ -294,10 +330,11 @@ class _Walk:
                 parsed = Requirement(requirement)
             except InvalidRequirement:
                 continue
-            if parsed.url is not None and parsed.url.lower().startswith(("file:", "git+file:")):
-                self.file_url(parsed.url, where, parsed.name)
+            if parsed.url is not None and not _is_remote(parsed.url):
+                self.local_url(parsed.url, where, parsed.name)
 
-    def file_url(self, url: str, where: str, package: str) -> None:
+    def local_url(self, url: str, where: str, package: str) -> None:
+        """A reference to a place on this machine: a path, or a `file:` URL."""
         rooted = _PROJECT_ROOT_RE.match(url)
         if rooted:
             # uv expands PROJECT_ROOT to the root of the project it locks,
@@ -308,7 +345,8 @@ class _Walk:
         if "${" in url:
             self.refuse(f"{where} declares {url}, with a variable in it, so where it leads "
                         f"in the private copy is unknown.")
-        path = unquote(urlsplit(url.removeprefix("git+")).path)
+        path = (unquote(urlsplit(url.removeprefix("git+")).path)
+                if _SCHEME_RE.match(url) else url)
         if os.path.isabs(path):
             self.absolute(url, path, where)
 
@@ -331,8 +369,8 @@ class _Walk:
                     name = self.relative(item["path"], base, where)
                     self.depend(name, package)
                 for key in ("url", "git"):
-                    if str(item.get(key, "")).lower().startswith(("file:", "git+file:")):
-                        self.file_url(item[key], where, package)
+                    if isinstance(item.get(key), str) and not _is_remote(item[key]):
+                        self.local_url(item[key], where, package)
 
     def members(self, base: str, workspace: dict) -> None:
         """Read every folder a workspace's `members` match, as uv globs them.
@@ -360,32 +398,36 @@ class _Walk:
                     self.queue.append((name, "member", ""))
                 elif not os.path.basename(name).startswith("."):
                     self.contained(name, pattern, where)
-                    self.mirror(name)
+                    # uv passes over one with no file anywhere in it, so the
+                    # copy, which does not have it, comes to the same.
+                    if _holds_a_file(os.path.join(self.root, name)):
+                        self.found.passed_over[name] = base
 
-    def mirror(self, name: str) -> None:
-        """The names in a folder that `members` match and that is no package.
+    def workspaces(self, root_document: dict | None) -> None:
+        """Ask uv, in the repository, about what the copy cannot show it.
 
-        uv passes over an empty one and fails on any other, so the copy holds
-        the same names, with nothing in them.
+        uv passes over a folder that `members` match and that is no package by
+        its ignore files, which depend on much the copy does not hold, and fails
+        on any other. So the copy holds none of them, and uv here has to say
+        that it passes over each.
         """
-        folder = os.path.realpath(os.path.join(self.root, name))
-        self.found.folders[name] = os.path.relpath(folder, self.root)
-        try:
-            entries = sorted(os.scandir(folder), key=lambda entry: entry.name)
-        except OSError as exc:
-            self.refuse(f"{name} cannot be read ({exc.strerror}), so it cannot be copied.")
-        for entry in entries:
-            inner = os.path.join(name, entry.name)
-            if entry.is_dir():
-                self.found.folders.setdefault(inner, inner)
-            else:
-                self.found.files.setdefault(inner, (b"", inner))
+        for base in sorted(set(self.found.passed_over.values())):
+            if _workspace_members(os.path.join(self.root, base)) is None:
+                name = next(name for name, held in self.found.passed_over.items()
+                            if held == base)
+                self.refuse(f"{name} is matched by `members` and has no {PROJECT_FILE}. The "
+                            f"private copy does not hold it, and `uv workspace list` here "
+                            f"does not say that uv passes over it: it fails, or this uv is "
+                            f"too old to have it. Add it to `exclude`, or remove it.")
+        if isinstance(_table(_table(root_document, "tool"), "uv").get("workspace"), dict):
+            self.found.members = _workspace_members(self.root)
 
     def stated(self, package: str, version: str | None) -> bool:
         """Whether `dependency-metadata` states this package, so uv builds nothing.
 
-        With no static version, only an entry that is the one for the name is
-        certain to be the one uv takes.
+        The entry has to have the name and a version: the static version of the
+        package, or, where it has none, the version of the only entry for the
+        name, which is then certain to be the one uv takes.
         """
         entries = [entry for entry in self.metadata
                    if isinstance(entry.get("name"), str)
@@ -495,11 +537,13 @@ class _Walk:
             if os.environ.get(name) and os.path.realpath(folder) != self.root:
                 self.refuse(f"{name} leads to another folder than the repository's root, "
                             f"{self.root}. Unset it.")
-        for name in ("TMPDIR", "TEMP", "TMP"):
-            value = os.environ.get(name)
-            if value and _within(os.path.realpath(os.path.join(self.root, value)), self.root):
-                self.refuse(f"{name} puts the temporary directory inside the repository, "
-                            f"where the private copy must not be.")
+        # The first of these that is set is the one `tempfile` tries, and asking
+        # it would write a probe there.
+        name, value = next(((name, os.environ[name]) for name in ("TMPDIR", "TEMP", "TMP")
+                            if os.environ.get(name)), ("", ""))
+        if value and _within(os.path.realpath(os.path.join(self.root, value)), self.root):
+            self.refuse(f"{name} puts the temporary directory inside the repository, "
+                        f"where the private copy must not be.")
         if _within(os.path.realpath(tempfile.gettempdir()), self.root):
             self.refuse("The temporary directory lies inside the repository, where the "
                         "private copy must not be. Set TMPDIR to a folder outside it.")
@@ -624,6 +668,7 @@ class _Walk:
         self.user_settings()
         self.queue.append((".", "root", ""))
         self.follow()
+        self.workspaces(document)
         return self.found
 
 
@@ -652,10 +697,11 @@ def changes(before: Survey) -> list[str]:
 
 # --- the Python uv would take ------------------------------------------------------
 
-def _uv_says(*argv: str, env: dict[str, str] | None = None) -> str | None:
+def _uv_says(*argv: str, env: dict[str, str] | None = None,
+             cwd: str | None = None) -> str | None:
     """What one uv query prints, or None when it fails, as an older uv does."""
     done = subprocess.run(["uv", *argv], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          env=env)
+                          env=env, cwd=cwd)
     said = done.stdout.decode(errors="surrogateescape").strip()
     return said if done.returncode == 0 and said else None
 
@@ -763,7 +809,7 @@ def _local_paths(node: object) -> Iterator[str]:
         yield node
 
 
-def candidate(project: Path) -> bytes:
+def candidate(project: Path, members: frozenset[str] | None) -> bytes:
     """The bytes of the lock uv has just left in the copy, or Unsound.
 
     uv does not rewrite a lock that comes out unchanged, so what shows that the
@@ -784,6 +830,9 @@ def candidate(project: Path) -> bytes:
         if root is not None and os.path.realpath(root) != os.path.realpath(project):
             raise Unsound(f"uv took {root} as the workspace root, not the private copy, so "
                           f"the {LOCK_NAME} in it is not the candidate.")
+    if members is not None and _workspace_members(str(project)) != members:
+        raise Unsound("uv finds other workspace members in the private copy than in the "
+                      "repository.")
     content = lock.read_bytes()
     try:
         paths = list(_local_paths(tomllib.loads(content.decode("utf-8"))))
@@ -813,7 +862,8 @@ def adopt(lock: Path, content: bytes) -> None:
     A reader sees the old file or the new one. The content goes to a file beside
     it, on the same filesystem, created under a name nobody can foresee and
     never through anything already there, and that file is renamed over the
-    lock. Raises OSError, with the lock unchanged and nothing left.
+    lock. Raises OSError with the lock unchanged, after removing the file this
+    call created, if it can.
     """
     mode = stat.S_IMODE(os.stat(lock).st_mode)
     short_lived = lock.with_name(f"{SHORT_LIVED}{secrets.token_hex(8)}")
