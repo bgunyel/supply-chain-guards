@@ -1410,3 +1410,10 @@ def test_path_dependencies_that_go_round_are_each_read_once(repo, tools):
         "libs/b/pyproject.toml": package("b", more=on("a", "../a"))})
     with within(20):
         resolved(repo, tools)
+
+
+def test_an_entry_with_no_version_does_not_hide_one_that_matches(repo, tools):
+    write(repo, {"pyproject.toml": package("built", more='dynamic = ["dependencies"]\n') +
+                 '[[tool.uv.dependency-metadata]]\nname = "built"\n'
+                 '[[tool.uv.dependency-metadata]]\nname = "built"\nversion = "1.0"\n'})
+    resolved(repo, tools)
