@@ -408,7 +408,8 @@ def _upgrade_candidate(args: argparse.Namespace, repository: Path) -> int:
     """Resolve and scan a candidate in a private copy, and adopt it if it passes.
 
     uv.lock is written in one place, after both scans have passed and the
-    repository has been compared with what was copied.
+    repository has been compared with what was copied: in full, and once more,
+    reading files only, between the writing of the new lock and its rename.
     """
     try:
         copied = private_copy.survey(repository)
@@ -418,7 +419,7 @@ def _upgrade_candidate(args: argparse.Namespace, repository: Path) -> int:
             f"  {sources.scrub(str(refused))}")
         return 2
     try:
-        with private_copy.private_copy(copied, private_copy.project_python(copied)) as project:
+        with private_copy.private_copy(copied) as project:
             status, candidate = _resolve_and_scan(args, repository, project, copied.members)
     except private_copy.Unsound as problem:
         say("", f"✗ {sources.scrub(str(problem))}")
@@ -427,15 +428,17 @@ def _upgrade_candidate(args: argparse.Namespace, repository: Path) -> int:
         return status
 
     changed = private_copy.changes(copied)
+    if not changed:
+        try:
+            changed = private_copy.adopt(repository / LOCK, candidate,
+                                         lambda: private_copy.last_look(copied))
+        except OSError as exc:
+            say("", f"✗ {LOCK} could not be replaced ({exc.strerror or exc}).")
+            return 1
     if changed:
         say("", "✗ The repository changed while the scans ran, so nothing is adopted:",
             *(f"    {sources.scrub(name)}" for name in changed),
             "  Completed scans are cached, so another run is short.")
-        return 1
-    try:
-        private_copy.adopt(repository / LOCK, candidate)
-    except OSError as exc:
-        say("", f"✗ {LOCK} could not be replaced ({exc.strerror or exc}).")
         return 1
     return 0
 

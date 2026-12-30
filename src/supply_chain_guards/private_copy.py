@@ -9,7 +9,10 @@ says why: it never resolves to something else in silence.
 `survey` reads the repository once: every file the copy will hold, by its path
 in the repository. `private_copy` writes those bytes out, `candidate` reads the
 lock uv left there, `changes` says what has become different in the repository
-since, and `adopt` replaces uv.lock in one step.
+since, and `adopt` replaces uv.lock in one step, after a `last_look` at it.
+
+The Python is not looked up here: the copy's uv is pointed at the repository's
+environment and left to take the one it would take there.
 
 What uv reads, and where, was measured on uv 0.12.5.
 """
@@ -27,7 +30,7 @@ from contextlib import chdir, contextmanager, suppress
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
-from typing import Iterator
+from typing import Callable, Iterator
 from urllib.parse import unquote, urlsplit
 
 from packaging.requirements import InvalidRequirement, Requirement
@@ -47,15 +50,16 @@ SHORT_LIVED = f"{LOCK_NAME}.upgrade-safe-"
 #: The metadata uv builds a package to learn, when `dynamic` names it.
 BUILT_FIELDS = ("version", "dependencies", "optional-dependencies", "requires-python")
 
-#: Environment variables uv reads as a path. `UV_PROJECT_ENVIRONMENT` is one
-#: that the copy's uv is not given, and `UV_PROJECT` and `UV_WORKING_DIR` must
-#: lead to the repository, so none of the three is here.
+#: Environment variables uv reads as a path. The copy's uv is given
+#: `UV_PROJECT_ENVIRONMENT` made absolute, and `UV_PROJECT` and `UV_WORKING_DIR`
+#: must lead to the repository, so none of the three is here.
 PATH_VARIABLES = (
     "UV_CACHE_DIR", "UV_CONFIG_FILE", "UV_PYTHON_INSTALL_DIR", "UV_PYTHON_CACHE_DIR",
     "UV_PYTHON_BIN_DIR", "UV_CREDENTIALS_DIR", "NETRC", "SSL_CERT_FILE", "SSL_CLIENT_CERT",
+    "HOME", "CONDA_PREFIX",
 )
 #: The same, holding several.
-PATH_LIST_VARIABLES = ("SSL_CERT_DIR", "UV_PYTHON_SEARCH_PATH")
+PATH_LIST_VARIABLES = ("SSL_CERT_DIR", "UV_PYTHON_SEARCH_PATH", "XDG_CONFIG_DIRS")
 #: Each variable that names an index or a find-links place, with what splits it.
 INDEX_VARIABLES = {
     "UV_INDEX": None, "UV_DEFAULT_INDEX": None, "UV_INDEX_URL": None,
@@ -146,8 +150,6 @@ class Survey:
     folders: dict[str, str] = field(default_factory=dict)
     #: What uv reads from the repository itself, so compared and not copied.
     watched: dict[str, tuple[bytes, str]] = field(default_factory=dict)
-    #: The `python-preference` of the settings uv reads, if they set one.
-    python_preference: str = ""
     #: The folders that `members` match, hold something and are no package: each
     #: with the folder of the workspace whose `members` they are.
     passed_over: dict[str, str] = field(default_factory=dict)
@@ -182,18 +184,25 @@ def _holds_a_file(folder: str) -> bool:
                for at, folders, names in os.walk(folder, onerror=cannot))
 
 
+def _uv_in(folder: str, *argv: str) -> str | None:
+    """What uv says about the project in `folder`, whatever it was sent to."""
+    env = {name: value for name, value in os.environ.items()
+           if name not in ("UV_PROJECT", "UV_WORKING_DIR")}
+    return _uv_says(*argv, env=env, cwd=folder)
+
+
 def _workspace_members(folder: str) -> frozenset[str] | None:
     """The members `uv workspace list` finds from `folder`, relative to it.
 
-    None when it fails: uv cannot read the workspace, or is too old to say.
+    Each is spelled as uv spells it: a member reached through a link keeps the
+    link's name, which is the name the copy has a folder at. None when it fails:
+    uv cannot read the workspace, or is too old to say.
     """
-    env = {name: value for name, value in os.environ.items()
-           if name not in ("UV_PROJECT", "UV_WORKING_DIR")}
-    said = _uv_says("workspace", "list", "--paths", env=env, cwd=folder)
+    said = _uv_in(folder, "workspace", "list", "--paths")
     if said is None:
         return None
     real = os.path.realpath(folder)
-    return frozenset(os.path.relpath(os.path.realpath(line), real) for line in said.splitlines())
+    return frozenset(os.path.relpath(line, real) for line in said.splitlines())
 
 
 def _write_new(path: Path, content: bytes) -> None:
@@ -299,12 +308,6 @@ class _Walk:
                         f"pass it. Serve the packages over http or https, or depend on the "
                         f"files by path.")
 
-    def prefer(self, table: dict) -> None:
-        """Note a `python-preference`: the first one noted is the one uv takes."""
-        preference = table.get("python-preference")
-        if isinstance(preference, str) and not self.found.python_preference:
-            self.found.python_preference = preference
-
     def settings(self, table: dict, where: str) -> None:
         """What a `uv.toml`, or a `[tool.uv]` table, names that is a place."""
         for key in ("index-url", "extra-index-url", "find-links"):
@@ -379,9 +382,11 @@ class _Walk:
         """
         where = os.path.normpath(os.path.join(base, PROJECT_FILE))
         excluded = [os.path.normpath(item) for item in _strings(workspace.get("exclude"))]
-        for pattern in _strings(workspace.get("members")):
+        # An absolute pattern names the repository's folders, never the copy's.
+        for pattern in (*_strings(workspace.get("members")), *excluded):
             if os.path.isabs(pattern):
                 self.absolute(pattern, pattern, where)
+        for pattern in _strings(workspace.get("members")):
             full = os.path.normpath(os.path.join(base, pattern))
             if full == ".." or full.startswith("../"):
                 self.outside(pattern, where)
@@ -406,6 +411,9 @@ class _Walk:
     def workspaces(self, root_document: dict | None) -> None:
         """Ask uv, in the repository, about what the copy cannot show it.
 
+        Which folder it takes as the workspace root: `above` says so for what
+        it reads of the folders above, and uv is asked too, where it can say.
+
         uv passes over a folder that `members` match and that is no package by
         its ignore files, which depend on much the copy does not hold, and fails
         on any other. So the copy holds none of them, and uv here has to say
@@ -421,6 +429,23 @@ class _Walk:
                             f"too old to have it. Add it to `exclude`, or remove it.")
         if isinstance(_table(_table(root_document, "tool"), "uv").get("workspace"), dict):
             self.found.members = _workspace_members(self.root)
+        if root_document is not None:
+            root = _uv_in(self.root, "workspace", "dir")
+            if root is not None and os.path.realpath(root) != self.root:
+                self.refuse(f"uv takes {root} as the workspace root, not this folder, and "
+                            f"would lock there.")
+
+    def holds_no_stray_file(self) -> None:
+        """A folder that is no package must not come to hold files in the copy.
+
+        uv passes over one here that holds only links. In the copy each link is
+        what it leads to, so uv would find files there and fail.
+        """
+        for name in sorted(self.found.passed_over):
+            if any(file.startswith(f"{name}/") for file in self.found.files):
+                self.refuse(f"{name} is matched by `members` and has no {PROJECT_FILE}, and "
+                            f"the private copy would hold files in it, so uv would not pass "
+                            f"over it there. Add it to `exclude`.")
 
     def stated(self, package: str, version: str | None) -> bool:
         """Whether `dependency-metadata` states this package, so uv builds nothing.
@@ -529,6 +554,9 @@ class _Walk:
 
     def environment(self) -> None:
         """What an environment variable would lead elsewhere from the copy."""
+        if _is_set("UV_FROZEN"):
+            self.refuse("UV_FROZEN is set, so `uv lock` would only look at the lock that is "
+                        "there, resolve nothing and report success. Unset it.")
         working = os.environ.get("UV_WORKING_DIR") or "."
         working = os.path.realpath(os.path.join(self.root, working))
         for name, folder in (("UV_WORKING_DIR", working),
@@ -575,7 +603,6 @@ class _Walk:
         if config_file:
             document = _readable_toml(Path(config_file)) or {}
             self.settings(document, f"UV_CONFIG_FILE ({config_file})")
-            self.prefer(document)
             if _within(os.path.realpath(config_file), self.root):
                 name = os.path.relpath(os.path.realpath(config_file), self.root)
                 read = self.read(name)
@@ -587,13 +614,13 @@ class _Walk:
         home = os.environ.get("XDG_CONFIG_HOME", "")
         folders = [home if os.path.isabs(home) else os.path.expanduser("~/.config")]
         if not _is_set("UV_NO_SYSTEM_CONFIG"):
-            system = os.environ.get("XDG_CONFIG_DIRS", "").split(os.pathsep)
-            folders += [*filter(os.path.isabs, system), "/etc"]
+            system = (os.environ.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(os.pathsep)
+            folders += [*filter(None, system), "/etc"]
+        # uv takes the first system file it finds. Each is looked at all the same:
+        # to refuse for one uv passes over is the smaller error.
         for folder in folders:
             path = Path(folder) / "uv" / SETTINGS_FILE
-            document = _readable_toml(path) or {}
-            self.settings(document, str(path))
-            self.prefer(document)
+            self.settings(_readable_toml(path) or {}, str(path))
 
     def above(self, document: dict | None, own_settings: bool) -> None:
         """Refuse what uv reads above the repository and the copy cannot hold."""
@@ -627,18 +654,22 @@ class _Walk:
                 continue
             settings = _table(_table(_readable_toml(parent / PROJECT_FILE), "tool"), "uv")
             workspace = _table(settings, "workspace")
-            here = Path(self.root).relative_to(parent).as_posix()
-            listed = any(PurePosixPath(here).full_match(os.path.normpath(pattern))
-                         for pattern in _strings(workspace.get("members")))
-            excluded = any(fnmatchcase(here, os.path.normpath(pattern))
-                           for pattern in _strings(workspace.get("exclude")))
+
+            def patterns(key: str) -> list[str]:
+                # As uv does: each joined to the folder that declares it, which
+                # leaves an absolute one as it is.
+                return [os.path.join(glob.escape(str(parent)), os.path.normpath(pattern))
+                        for pattern in _strings(workspace.get(key))]
+
+            listed = any(PurePosixPath(self.root).full_match(item) for item in patterns("members"))
+            excluded = any(fnmatchcase(self.root, item) for item in patterns("exclude"))
             if listed and not excluded:
                 self.refuse(f"uv would take {parent}, above the repository, as the workspace "
                             f"root: its {PROJECT_FILE} lists this folder as a member, and uv "
                             f"would lock there.")
             return
 
-    def survey(self) -> Survey:
+    def survey(self, ask_uv: bool) -> Survey:
         self.environment()
         self.copy(LOCK_NAME)
         for name in ROOT_FILES:
@@ -663,12 +694,12 @@ class _Walk:
         elif settings is None:
             table = _table(_table(document, "tool"), "uv")
         self.metadata = _tables(table.get("dependency-metadata"))
-        # The project's own setting comes before the user's.
-        self.prefer(table)
         self.user_settings()
         self.queue.append((".", "root", ""))
         self.follow()
-        self.workspaces(document)
+        self.holds_no_stray_file()
+        if ask_uv:
+            self.workspaces(document)
         return self.found
 
 
@@ -676,26 +707,45 @@ _STATE_IT = ("State its name, version and dependencies in [[tool.uv.dependency-m
              "or make the metadata static.")
 
 
-def survey(root: Path) -> Survey:
-    """Everything the copy will hold, or Refused."""
+def survey(root: Path, ask_uv: bool = True) -> Survey:
+    """Everything the copy will hold, or Refused.
+
+    Without `ask_uv` only files are read, and uv is not started.
+    """
     try:
-        return _Walk(root).survey()
+        return _Walk(root).survey(ask_uv)
     except (OSError, ValueError, RecursionError) as exc:
         # Such as a path with a null byte in it: what uv would read is unknown.
         raise Refused(f"What uv needs could not be read ({exc}).") from None
 
 
-def changes(before: Survey) -> list[str]:
+def changes(before: Survey, ask_uv: bool = True) -> list[str]:
     """What in the repository differs from what was copied, each named."""
     try:
-        after = survey(Path(before.root))
+        after = survey(Path(before.root), ask_uv)
     except Refused as refused:
         return [str(refused)]
     old, new = before.state(), after.state()
     return sorted(name for name in old.keys() | new.keys() if old.get(name) != new.get(name))
 
 
-# --- the Python uv would take ------------------------------------------------------
+def last_look(before: Survey) -> list[str]:
+    """`changes` with nothing slow in it, for the instant before the rename.
+
+    uv.lock is read once more at the end: the rename would destroy an edit to it,
+    where an edit to another file is only left unresolved.
+    """
+    changed = changes(before, ask_uv=False)
+    if changed:
+        return changed
+    try:
+        now = _Walk(Path(before.root)).read(LOCK_NAME)
+    except Refused as refused:
+        return [str(refused)]
+    return [] if now == before.files[LOCK_NAME] else [LOCK_NAME]
+
+
+# --- what uv says --------------------------------------------------------------------
 
 def _uv_says(*argv: str, env: dict[str, str] | None = None,
              cwd: str | None = None) -> str | None:
@@ -706,63 +756,26 @@ def _uv_says(*argv: str, env: dict[str, str] | None = None,
     return said if done.returncode == 0 and said else None
 
 
-def _preference_allows(environment: str, configured: str) -> bool:
-    """Whether uv lock would take this environment under uv's Python preference.
-
-    `uv python find` names an environment it is given, whatever the preference;
-    `uv lock` passes over one the preference rules out.
-    """
-    preference = os.environ.get("UV_PYTHON_PREFERENCE") or configured
-    if _is_set("UV_MANAGED_PYTHON"):
-        preference = "only-managed"
-    if _is_set("UV_NO_MANAGED_PYTHON"):
-        preference = "only-system"
-    if preference not in ("only-managed", "only-system"):
-        return True
-    managed = _uv_says("python", "dir")
-    base = os.path.realpath(os.path.join(environment, "bin", "python"))
-    is_managed = managed is not None and _within(base, os.path.realpath(managed))
-    return is_managed == (preference == "only-managed")
-
-
-def project_python(found: Survey) -> str | None:
-    """The interpreter `uv lock` would take in the repository, or None.
-
-    It decides the candidate when there is no `requires-python`, and the copy
-    has no environment of its own to take it from. uv takes the project's
-    environment when it fits and searches the system otherwise. It never takes
-    `VIRTUAL_ENV` or a `.venv` further up, which `uv python find` would.
-    """
-    if PROJECT_FILE not in found.files:
-        return None
-    hidden = ("VIRTUAL_ENV", "CONDA_PREFIX", "UV_PROJECT", "UV_WORKING_DIR")
-    env = {name: value for name, value in os.environ.items() if name not in hidden}
-    request = [os.environ["UV_PYTHON"]] if os.environ.get("UV_PYTHON") else []
-    environment = os.path.join(found.root, os.environ.get("UV_PROJECT_ENVIRONMENT") or ".venv")
-    if (os.path.isfile(os.path.join(environment, "pyvenv.cfg"))
-            and _preference_allows(environment, found.python_preference)):
-        python = _uv_says("python", "find", *request, env=dict(env, VIRTUAL_ENV=environment))
-        if python and _within(os.path.realpath(os.path.dirname(python)),
-                              os.path.realpath(environment)):
-            return python
-    # None is left to the copy's uv: it then finds or downloads one as it would here.
-    return _uv_says("python", "find", "--system", *request, env=env)
-
-
 # --- the copy ----------------------------------------------------------------------
 
 @contextmanager
-def _environment_of_the_copy(python: str | None) -> Iterator[None]:
-    """The environment uv runs under in the copy, put back afterwards."""
+def _environment_of_the_copy(root: str) -> Iterator[None]:
+    """The environment uv runs under in the copy, put back afterwards.
+
+    The Python decides the candidate when there is no `requires-python`, and uv
+    looks first in the project's environment, which the copy does not have. So
+    it is pointed at the repository's, and every other choice is uv's own, as it
+    would be there. `uv lock` reads that environment and never writes to it.
+    """
     saved = dict(os.environ)
     try:
         # A relative entry means the repository's, from wherever it is read.
         os.environ["PATH"] = os.pathsep.join(
             map(os.path.abspath, os.environ.get("PATH", os.defpath).split(os.pathsep)))
-        for name in ("UV_PROJECT", "UV_WORKING_DIR", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT"):
+        for name in ("UV_PROJECT", "UV_WORKING_DIR"):
             os.environ.pop(name, None)
-        if python is not None:
-            os.environ["UV_PYTHON"] = python
+        os.environ["UV_PROJECT_ENVIRONMENT"] = os.path.join(
+            root, os.environ.get("UV_PROJECT_ENVIRONMENT") or ".venv")
         yield
     finally:
         os.environ.clear()
@@ -770,7 +783,7 @@ def _environment_of_the_copy(python: str | None) -> Iterator[None]:
 
 
 @contextmanager
-def private_copy(found: Survey, python: str | None) -> Iterator[Path]:
+def private_copy(found: Survey) -> Iterator[Path]:
     """Work inside a private copy of what `found` holds, removed afterwards.
 
     The folder is this user's alone and new to each run. Above the copy stand
@@ -787,7 +800,7 @@ def private_copy(found: Survey, python: str | None) -> Iterator[Path]:
         except OSError as exc:
             raise Unsound(f"The private copy could not be written ({exc.strerror or exc}), "
                           f"so nothing was resolved.") from None
-        with _environment_of_the_copy(python), chdir(project):
+        with _environment_of_the_copy(found.root), chdir(project):
             yield project
 
 
@@ -856,29 +869,35 @@ def leftovers(root: Path) -> list[str]:
     return sorted(path.name for path in root.glob(f"{SHORT_LIVED}*"))
 
 
-def adopt(lock: Path, content: bytes) -> None:
+def adopt(lock: Path, content: bytes, changed_since: Callable[[], list[str]]) -> list[str]:
     """Replace `lock` with `content` in one step, keeping its permissions.
 
     A reader sees the old file or the new one. The content goes to a file beside
     it, on the same filesystem, created under a name nobody can foresee and
     never through anything already there, and that file is renamed over the
-    lock. Raises OSError with the lock unchanged, after removing the file this
-    call created, if it can.
+    lock. `changed_since` is asked between the writing and the renaming: if it
+    names anything, the lock stays and the names are returned. Raises OSError
+    with the lock unchanged. Unless it renamed it, this call removes the file it
+    created, if it can.
     """
-    mode = stat.S_IMODE(os.stat(lock).st_mode)
     short_lived = lock.with_name(f"{SHORT_LIVED}{secrets.token_hex(8)}")
-    created = False
+    created = renamed = False
     try:
         descriptor = os.open(short_lived, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         created = True
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(content)
-            os.fchmod(handle.fileno(), mode)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(short_lived, lock)
-    except BaseException:
-        if created:
+            changed = changed_since()
+            if not changed:
+                # Read after the look, which names a lock that is gone.
+                os.fchmod(handle.fileno(), stat.S_IMODE(os.stat(lock).st_mode))
+        if not changed:
+            os.replace(short_lived, lock)
+            renamed = True
+        return changed
+    finally:
+        if created and not renamed:
             with suppress(OSError):
                 short_lived.unlink()
-        raise

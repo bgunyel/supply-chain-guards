@@ -287,30 +287,145 @@ CHANGES = {
     "the lock became a link out":
         ("uv.lock", lambda r: made_a_link(r / "uv.lock", r.parent / "kept")),
     "the lock became a folder": ("uv.lock", lambda r: now_a_folder(r / "uv.lock")),
+    # One that only the reading of it refuses, the lock being as it was.
+    "the project file became a link out":
+        ("pyproject.toml", lambda r: made_a_link(r / "pyproject.toml", r.parent / "kept")),
 }
 
 
+def after_the_sweep(monkeypatch, when: str, change) -> None:
+    """Make `change` to the repository at a point after GuardDog has scanned.
+
+    "during-the-scans" is before anything is compared, "during-the-comparison"
+    is while uv is asked about the repository, after every file was read, and
+    "during-the-write" is while the new lock is written, after the comparison.
+    """
+    if when == "during-the-scans":
+        return during_the_sweep(monkeypatch, change)
+    due: list = []
+    during_the_sweep(monkeypatch, lambda: due.append(change))
+
+    def now() -> None:
+        while due:
+            due.pop()()
+
+    if when == "during-the-comparison":
+        real_uv_in = private_copy._uv_in
+
+        def asked(folder, *argv):
+            now()
+            return real_uv_in(folder, *argv)
+
+        monkeypatch.setattr(private_copy, "_uv_in", asked)
+    else:
+        real_fsync = os.fsync
+
+        def fsync(descriptor):
+            if ours(descriptor):
+                now()
+            real_fsync(descriptor)
+
+        monkeypatch.setattr(os, "fsync", fsync)
+
+
+def opened_beside_the_lock(monkeypatch, repo: Path) -> list[str]:
+    """Each file made beside uv.lock, from now on."""
+    made: list[str] = []
+    real = os.open
+
+    def opening(path, flags, *args, **kwargs):
+        if str(path).startswith(str(repo / "uv.lock.")):
+            made.append(str(path))
+        return real(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opening)
+    return made
+
+
+def without_short_lived(entries: dict) -> dict:
+    return {name: entry for name, entry in entries.items()
+            if not name.startswith("uv.lock.upgrade-safe-")}
+
+
+@pytest.mark.parametrize("when", ["during-the-scans", "during-the-comparison",
+                                  "during-the-write"])
 @pytest.mark.parametrize("case", CHANGES)
-def test_a_repository_that_changed_during_the_scans_adopts_nothing(
-        repo, tools, capsys, monkeypatch, case):
+def test_a_repository_that_changed_before_the_rename_adopts_nothing(
+        repo, tools, capsys, monkeypatch, case, when):
     name, make = CHANGES[case]
     change = make(repo)
     changed: dict = {}
 
     def change_and_look():
         change()
-        changed.update(snapshot(repo))
+        changed.update(without_short_lived(snapshot(repo)))
 
-    during_the_sweep(monkeypatch, change_and_look)
+    after_the_sweep(monkeypatch, when, change_and_look)
+    made = opened_beside_the_lock(monkeypatch, repo)
     assert cli.main(["upgrade-safe"]) == 1
+    # The new file is made only where the first comparison found nothing: a change
+    # during it comes after every file was read.
+    assert len(made) == (0 if when == "during-the-scans" else 1)
     # The change is kept, and nothing is adopted or added.
-    assert snapshot(repo) == changed
+    assert changed and snapshot(repo) == changed
     out = capsys.readouterr().out
     assert "The repository changed while the scans ran, so nothing is adopted:" in out
     assert name in out.split("nothing is adopted:")[1].split("Completed scans")[0]
     assert "Completed scans are cached, so another run is short." in out
     assert "uv.lock was not changed." in out
     assert not any(c["args"][0] == "sync" for c in tools.calls("uv"))
+
+
+@pytest.mark.parametrize("how", ["edited", "a-link-out"])
+def test_the_lock_is_read_last(repo, capsys, monkeypatch, how):
+    """A change to it during the last look, after the look has read it."""
+    change = (changed_to(repo / "uv.lock", "# mine\n") if how == "edited"
+              else made_a_link(repo / "uv.lock", repo.parent / "kept"))
+    due: list = []
+    changed: dict = {}
+    real_fsync, real_members = os.fsync, private_copy._Walk.members
+
+    def fsync(descriptor):
+        if ours(descriptor):
+            due.append(change)
+        real_fsync(descriptor)
+
+    def members(walk, base, workspace):
+        while due:
+            due.pop()()
+            changed.update(without_short_lived(snapshot(repo)))
+        real_members(walk, base, workspace)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(private_copy._Walk, "members", members)
+    assert cli.main(["upgrade-safe"]) == 1
+    assert changed and snapshot(repo) == changed
+    assert "uv.lock" in capsys.readouterr().out.split("nothing is adopted:")[1]
+
+
+def test_nothing_is_started_between_the_writing_and_the_rename(repo, monkeypatch):
+    seen: list[str] = []
+    real_fsync, real_replace, real_run = os.fsync, os.replace, subprocess.run
+
+    def fsync(descriptor):
+        if ours(descriptor):
+            seen.append("written")
+        real_fsync(descriptor)
+
+    def replace(source, target):
+        if os.path.basename(target) == "uv.lock":
+            seen.append("renamed")
+        real_replace(source, target)
+
+    def run(*args, **kwargs):
+        seen.append("started")
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert cli.main(["upgrade-safe"]) == 0
+    assert seen[seen.index("written"):seen.index("renamed") + 1] == ["written", "renamed"]
 
 
 def test_the_config_file_uv_read_from_the_repository_is_compared(repo, capsys, monkeypatch):
@@ -331,20 +446,20 @@ def test_the_short_lived_file_is_made_only_after_the_comparison(repo, monkeypatc
     seen = []
     real_compare, real_open = private_copy.changes, os.open
 
-    def compare(copied):
-        seen.append(("compared", short_lived(repo)))
-        return real_compare(copied)
+    def compare(copied, *args, **kwargs):
+        seen.append(("compared", len(short_lived(repo))))
+        return real_compare(copied, *args, **kwargs)
 
     def opening(path, flags, *args, **kwargs):
         if str(path).startswith(str(repo / "uv.lock.")):
             seen.append(("opened", flags & os.O_EXCL and flags & os.O_CREAT and True))
         return real_open(path, flags, *args, **kwargs)
 
-    during_the_sweep(monkeypatch, lambda: seen.append(("scanned", short_lived(repo))))
+    during_the_sweep(monkeypatch, lambda: seen.append(("scanned", len(short_lived(repo)))))
     monkeypatch.setattr(private_copy, "changes", compare)
     monkeypatch.setattr(os, "open", opening)
     assert cli.main(["upgrade-safe"]) == 0
-    assert seen == [("scanned", []), ("compared", []), ("opened", True)]
+    assert seen == [("scanned", 0), ("compared", 0), ("opened", True), ("compared", 1)]
 
 
 # --- replacing uv.lock -------------------------------------------------------------

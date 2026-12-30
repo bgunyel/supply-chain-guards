@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import REAL_UV, wheel, write
+from conftest import REAL_UV, snapshot, wheel, write
 from supply_chain_guards import cli
 
 LOCK_BEFORE = 'version = 1\nrequires-python = ">=3.8"\n'
@@ -222,7 +222,9 @@ def venv(where: Path, version: str) -> None:
 
 PYTHON_CASES = ["a-venv", "a-pin", "a-pin-over-a-venv", "VIRTUAL_ENV", "a-venv-further-up",
                 "UV_PROJECT_ENVIRONMENT", "UV_PROJECT_ENVIRONMENT-relative",
-                "UV_PROJECT_ENVIRONMENT-not-there", "UV_PYTHON-over-a-venv"]
+                "UV_PROJECT_ENVIRONMENT-not-there", "UV_PYTHON-over-a-venv",
+                "UV_PROJECT_ENVIRONMENT-empty", "a-venv-without-pyvenv.cfg", "conda-base",
+                "conda-named"]
 
 
 @pytest.mark.parametrize("case", PYTHON_CASES)
@@ -257,6 +259,18 @@ def test_the_python_is_the_one_uv_lock_takes_in_the_repository(repo, tools, monk
         venv(repo / ".venv", other)
         monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(tmp_path / "not-there"))
         takes = default
+    elif case == "UV_PROJECT_ENVIRONMENT-empty":
+        venv(repo / ".venv", other)
+        monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "")
+    elif case == "a-venv-without-pyvenv.cfg":
+        venv(repo / ".venv", other)
+        (repo / ".venv" / "pyvenv.cfg").unlink()
+    elif case.startswith("conda-"):
+        venv(tmp_path / "conda", other)
+        (tmp_path / "conda" / "pyvenv.cfg").unlink()
+        (tmp_path / "conda" / "conda-meta").mkdir()
+        monkeypatch.setenv("CONDA_PREFIX", str(tmp_path / "conda"))
+        monkeypatch.setenv("CONDA_DEFAULT_ENV", "base" if case == "conda-base" else "work")
     else:
         venv(repo / ".venv", default)
         monkeypatch.setenv("UV_PYTHON", other)
@@ -299,6 +313,98 @@ def test_an_environment_uv_lock_passes_over_is_passed_over(repo, tools, monkeypa
     assert scanned(tools) == expected
 
 
+def test_an_environment_uv_cannot_take_stops_both(repo, tools, monkeypatch, capsys):
+    """`.venv` is a file: `uv lock` fails in the repository, and so it does here."""
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    write(repo, {"pyproject.toml": project("the-project", requires=""), ".venv": "x\n"})
+    assert subprocess.run(LOCK, cwd=repo, capture_output=True).returncode != 0
+    assert cli.main(["upgrade-safe"]) == 1
+    assert "uv did not resolve an upgrade" in capsys.readouterr().out
+    assert tools.calls("osv-scanner") == []
+
+
+def test_the_repositorys_environment_is_read_and_not_written(repo, tools, monkeypatch):
+    member_of(repo, monkeypatch)
+    venv(repo / ".venv", "3.13")
+    before = snapshot(repo)
+    at_the_scan: list = []
+    real = cli.guarddog_sweep
+
+    def sweep(*args):
+        at_the_scan.append(snapshot(repo))
+        return real(*args)
+
+    monkeypatch.setattr(cli, "guarddog_sweep", sweep)
+    assert cli.main(["upgrade-safe"]) == 0
+    assert at_the_scan == [before]
+
+
+# --- links inside the repository -------------------------------------------------
+
+def link(repo: Path, name: str, target: str) -> None:
+    (repo / name).parent.mkdir(parents=True, exist_ok=True)
+    (repo / name).symlink_to(target)
+
+
+@pytest.mark.parametrize("how", ["a-member", "a-member-by-an-absolute-link",
+                                 "the-folder-of-members", "a-member-and-dot-dot"])
+def test_a_member_reached_through_a_link_gives_the_same_candidate(repo, tools, monkeypatch,
+                                                                  how):
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    pattern = "p/l/../*" if how == "a-member-and-dot-dot" else "p/*"
+    write(repo, {"pyproject.toml": project("the-project", '[tool.uv.workspace]\n'
+                                                          f'members = ["{pattern}"]\n'),
+                 "real/a/pyproject.toml": project("a")})
+    if how == "the-folder-of-members":
+        link(repo, "p", "real")
+    elif how == "a-member-by-an-absolute-link":
+        link(repo, "p/l", str(repo / "real" / "a"))
+    else:
+        link(repo, "p/l", "../real/a")
+    expected = as_in_the_repository(repo)
+    assert f'"{"p/a" if how == "the-folder-of-members" else "p/l"}"' in expected
+    assert cli.main(["upgrade-safe"]) == 0
+    assert scanned(tools) == expected == (repo / "uv.lock").read_text()
+
+
+def refused_by_uv_file(repo: Path, tools, capsys) -> str:
+    before = (repo / "uv.lock").read_bytes()
+    assert cli.main(["upgrade-safe"]) == 2
+    assert (repo / "uv.lock").read_bytes() == before and tools.calls("osv-scanner") == []
+    return capsys.readouterr().out
+
+
+def test_a_link_uv_counts_as_nothing_is_refused(repo, tools, monkeypatch, capsys):
+    """uv takes a folder with only a link in it for empty; in the copy it is not."""
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    write(repo, {"pyproject.toml": project("the-project", '[tool.uv.workspace]\n'
+                                                          'members = ["m/**"]\n'),
+                 "real/a/pyproject.toml": project("a")})
+    link(repo, "m/x/l", "../../real/a")
+    assert '"m/x/l"' in as_in_the_repository(repo)
+    assert "would hold files in it" in refused_by_uv_file(repo, tools, capsys)
+
+
+# --- patterns as uv reads them ----------------------------------------------------
+
+def test_an_absolute_member_pattern_above_takes_the_repository(repo, tools, capsys):
+    write(repo, {"pyproject.toml": project("the-project", "[tool.uv]\n")})
+    write(repo.parent, {"pyproject.toml": f'[tool.uv.workspace]\nmembers = ["{repo}"]\n'})
+    said = subprocess.run([REAL_UV, "workspace", "dir"], cwd=repo, capture_output=True, text=True)
+    assert said.stdout.strip() == str(repo.parent)
+    assert "as the workspace root" in refused_by_uv_file(repo, tools, capsys)
+
+
+def test_an_absolute_exclude_is_one_uv_honors_only_here(repo, tools, monkeypatch, capsys):
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    write(repo, {"pyproject.toml": project("the-project", '[tool.uv.workspace]\n'
+                 f'members = ["m/*"]\nexclude = ["{repo}/m/b"]\n'),
+                 "m/a/pyproject.toml": project("a"), "m/b/pyproject.toml": project("b")})
+    expected = as_in_the_repository(repo)
+    assert '"m/a"' in expected and '"m/b"' not in expected
+    assert "an absolute path back into the repository" in refused_by_uv_file(repo, tools, capsys)
+
+
 # --- the sync -----------------------------------------------------------------------
 
 def test_a_lock_that_does_not_fit_is_not_rewritten_by_the_sync(repo, tools, monkeypatch,
@@ -306,11 +412,12 @@ def test_a_lock_that_does_not_fit_is_not_rewritten_by_the_sync(repo, tools, monk
     expected = member_of(repo, monkeypatch)
     real = cli.private_copy.adopt
 
-    def adopt_then_change(lock: Path, content: bytes) -> None:
-        real(lock, content)
+    def adopt_then_change(lock: Path, content: bytes, changed_since) -> list[str]:
+        changed = real(lock, content, changed_since)
         write(repo, {"pyproject.toml": project("the-project", 'dependencies = ["one"]\n'
                                                "[tool.uv.sources]\none = { workspace = true }\n"
                                                '[tool.uv.workspace]\nmembers = ["members/*"]\n')})
+        return changed
 
     monkeypatch.setattr(cli.private_copy, "adopt", adopt_then_change)
     assert cli.main(["upgrade-safe"]) == 1
