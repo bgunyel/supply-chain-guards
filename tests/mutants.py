@@ -73,6 +73,38 @@ MUTANTS = [
      "    if safe != key or len(safe) > _LONGEST_STEM:\n        # The",
      "    if False:\n        # The"),
 
+    # --- the waiver file ---
+    ("waiver-schema-not-checked", "guarddog_cached.py",
+     '    if data.get("schema") != ACCEPTED_SCHEMA:\n', "    if False:\n"),
+    ("waiver-file-without-schema-used", "guarddog_cached.py",
+     'data.get("schema") != ACCEPTED_SCHEMA',
+     'data.get("schema", ACCEPTED_SCHEMA) != ACCEPTED_SCHEMA'),
+    ("ignored-waiver-file-not-said", "guarddog_cached.py",
+     '    if accepted["ignored"]:\n', "    if False:\n"),
+    ("ignored-waiver-file-offered-for-more", "guarddog_cached.py",
+     '        if not accepted["ignored"]:\n', "        if True:\n"),
+    ("no-waiver-file-called-ignored", "guarddog_cached.py",
+     '        return {"accepted": {}, "ignored": None}\n    except OSError',
+     '        return _ignored("there is none")\n    except OSError'),
+    ("dangling-waiver-link-is-no-file", "guarddog_cached.py",
+     "        if path.is_symlink():\n", "        if False:\n"),
+    ("waiver-file-not-utf8-raises", "guarddog_cached.py",
+     '    except UnicodeDecodeError:\n        return _ignored("it is not UTF-8 text")\n'
+     "    except ValueError as exc:\n",
+     "    except json.JSONDecodeError as exc:\n"),
+    ("waiver-shape-checked-before-schema", "guarddog_cached.py",
+     '    # Before the shape: another schema may well have another one.\n',
+     '    if not isinstance(data.get("accepted"), dict):\n'
+     '        return _ignored(\'it has no "accepted" object\')\n'),
+    ("waiver-parse-error-not-given", "guarddog_cached.py",
+     'it is not JSON ({exc})', 'it is not JSON'),
+    ("waiver-file-read-in-the-locales-encoding", "guarddog_cached.py",
+     '        data = json.loads(path.read_text(encoding="utf-8"))\n',
+     "        data = json.loads(path.read_text())\n"),
+    ("deeply-nested-waiver-file-raises", "guarddog_cached.py",
+     '    except RecursionError:\n        return _ignored("it is nested too deeply to read")\n',
+     ""),
+
     # --- the sweep's exit codes ---
     ("unfinished-outranks-failure", "guarddog_cached.py",
      '    if problems:\n        print("\\nNot passed:")',
