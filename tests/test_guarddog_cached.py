@@ -665,10 +665,15 @@ def run(path, *flags):
     return gc.main(["guarddog-cached", *flags, str(path)])
 
 
-def waive(cache_dir, waivers: dict[str, list[str]]) -> None:
+def write_accepted(cache_dir, content: bytes) -> None:
     cache_dir.mkdir(parents=True, exist_ok=True)
-    (cache_dir / "accepted.json").write_text(json.dumps(
-        {"schema": 1, "accepted": {pin: {"rules": rules} for pin, rules in waivers.items()}}))
+    (cache_dir / "accepted.json").write_bytes(content)
+
+
+def waive(cache_dir, waivers: dict[str, list[str]]) -> None:
+    write_accepted(cache_dir, json.dumps(
+        {"schema": 1, "accepted": {pin: {"rules": rules} for pin, rules in waivers.items()}}
+    ).encode())
 
 
 def test_a_clean_sweep_passes_and_the_second_run_scans_nothing(guarddog, requirements, capsys):
@@ -935,15 +940,9 @@ WAIVER = {"bad==1.0": {"rules": ["threat-network-exfiltration"]}}
 def test_a_waiver_under_another_schema_or_none_clears_nothing(
         guarddog, requirements, isolated_cache, capsys, schema):
     guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
-    isolated_cache.mkdir(parents=True)
-    (isolated_cache / "accepted.json").write_text(json.dumps({**schema, "accepted": WAIVER}))
+    write_accepted(isolated_cache, json.dumps({**schema, "accepted": WAIVER}).encode())
     assert run(requirements("bad==1.0")) == 1
     assert "BLOCKED    bad==1.0" in capsys.readouterr().out
-
-
-def write_accepted(cache_dir, content: bytes) -> None:
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    (cache_dir / "accepted.json").write_bytes(content)
 
 
 def said_of_waivers(out: str) -> list[str]:
@@ -982,7 +981,7 @@ def test_an_ignored_waiver_file_is_named_once_with_the_reason(
     assert (isolated_cache / "accepted.json").read_bytes() == content
 
 
-def unreadable_directory(path):
+def directory_in_its_place(path):
     path.mkdir()
 
 
@@ -991,7 +990,7 @@ def dangling_link(path):
 
 
 @pytest.mark.parametrize("make, reason", [
-    (unreadable_directory, "it cannot be read (Is a directory)"),
+    (directory_in_its_place, "it cannot be read (Is a directory)"),
     (dangling_link, "it is a link to a file that is not there"),
 ])
 def test_a_waiver_file_that_cannot_be_opened_is_named(
