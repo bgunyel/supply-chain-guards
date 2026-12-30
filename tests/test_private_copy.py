@@ -185,6 +185,12 @@ def test_a_folder_uv_does_not_say_it_passes_over_is_refused(repo, tools, capsys,
     assert "m/half is matched by `members` and has no pyproject.toml" in out
 
 
+def test_a_hidden_folder_needs_no_word_from_uv(repo, tools):
+    """uv passes over it by its name."""
+    declare(repo, WORKSPACE, {"m/one/pyproject.toml": package("one"), "m/.hidden/x": "x\n"})
+    resolved(repo, tools)
+
+
 @pytest.mark.parametrize("empty", ["m/half", "m/half/a/b"])
 def test_a_folder_with_no_file_in_it_needs_no_word_from_uv(repo, tools, empty):
     declare(repo, WORKSPACE, {"m/one/pyproject.toml": package("one")})
@@ -904,7 +910,10 @@ def test_a_temporary_directory_inside_the_repository_is_refused(repo, tools, cap
     (repo / "tmp").mkdir()
     monkeypatch.delenv("TMPDIR")
     monkeypatch.setenv(name, value.replace("{repo}", str(repo)))
-    assert "inside the repository" in refused(repo, tools, capsys)
+    # Told from the variable: asking `tempfile` would write a probe in the repository.
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: pytest.fail("tempfile was asked"))
+    assert f"{name} puts the temporary directory inside the repository" in refused(
+        repo, tools, capsys)
 
 
 @pytest.mark.parametrize("name", ["TEMP", "TMP"])

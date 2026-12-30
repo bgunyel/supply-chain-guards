@@ -410,11 +410,12 @@ def real_uv(tmp_path, tools, monkeypatch) -> str:
     """The real `uv` on PATH ahead of the fake, reading nothing of this machine's.
 
     No settings, cache, index or download of the machine's: the interpreters it
-    has are the one thing left to find.
+    has are the one thing left to find, where CI installs them included.
     """
     assert REAL_UV, "this test needs uv on PATH"
     for variable in [name for name in os.environ if name.startswith("UV_")]:
-        monkeypatch.delenv(variable)
+        if variable != "UV_PYTHON_INSTALL_DIR":
+            monkeypatch.delenv(variable)
     monkeypatch.delenv("VIRTUAL_ENV", raising=False)
     # XDG_CONFIG_HOME, where a user's uv.toml is, is already the test's own.
     monkeypatch.setenv("UV_NO_SYSTEM_CONFIG", "1")
