@@ -36,10 +36,11 @@ def mutate(tmp_path, monkeypatch):
         "from supply_chain_guards.calc import add\n\n"
         "def test_add():\n    assert add(2, 3) == 5\n")
 
-    def run(*rows, addopts: str = "", python: str | Path = sys.executable):
+    def run(*rows, args: tuple[str, ...] = (), addopts: str = "",
+            python: str | Path = sys.executable):
         (root / "tests" / "mutants.py").write_text(f"MUTANTS = {list(rows)!r}\n")
         proc = subprocess.run(
-            [python, "scripts/mutate.py"], cwd=root,
+            [python, "scripts/mutate.py", *args], cwd=root,
             env=dict(os.environ, PYTEST_ADDOPTS=addopts), capture_output=True, text=True,
         )
         return proc.returncode, proc.stdout + proc.stderr
@@ -229,3 +230,106 @@ def test_a_row_can_plant_a_defect_in_a_workflow(mutate):
     code, out = mutate(("workflow", "../../.github/workflows/w.yml", "audit", "nothing"))
     assert (code, "1 of 1 mutants caught" in out) == (0, True), out
     assert workflow.read_text() == "run: audit\n"
+
+
+# --- one share of the rows ----------------------------------------------------
+
+#: Five rows, which neither 2, 3 nor 4 shares divide evenly.
+FIVE = [(f"row-{number}", "calc.py", "a + b", "a - b") for number in range(5)]
+
+
+def rows_caught(out: str) -> list[str]:
+    return [line.split()[1] for line in out.splitlines() if line.startswith("caught ")]
+
+
+@pytest.mark.parametrize("total, shares", [
+    (1, [["row-0", "row-1", "row-2", "row-3", "row-4"]]),
+    (3, [["row-0", "row-3"], ["row-1", "row-4"], ["row-2"]]),
+    (4, [["row-0", "row-4"], ["row-1"], ["row-2"], ["row-3"]]),
+])
+def test_the_shares_together_run_every_row_exactly_once(mutate, total, shares):
+    ran = []
+    for index in range(total):
+        code, out = mutate(*FIVE, args=("--share", f"{index}/{total}"))
+        assert code == 0, out
+        ran.append(rows_caught(out))
+    assert ran == shares
+
+
+@pytest.mark.parametrize("rows, share", [
+    pytest.param(2, "2/3", id="more-shares-than-rows"),
+    pytest.param(1, "1/2", id="the-first-share-past-the-rows"),
+    pytest.param(0, "0/1", id="no-rows-at-all"),
+])
+def test_a_share_with_no_rows_fails_the_check(mutate, rows, share):
+    code, out = mutate(*FIVE[:rows], args=("--share", share))
+    assert code == 1
+    assert f"share {share} has no rows" in out
+    assert "caught" not in out
+
+
+@pytest.mark.parametrize("args, why", [
+    pytest.param(("--share", "4/4"), "INDEX runs from 0 to 3", id="index-past-the-last"),
+    pytest.param(("--share", "-1/4"), "INDEX runs from 0 to 3", id="index-below-zero"),
+    pytest.param(("--share", "0/0"), "TOTAL must be at least 1", id="total-of-zero"),
+    pytest.param(("--share", "0/-1"), "TOTAL must be at least 1", id="total-below-zero"),
+    pytest.param(("--share", "one/4"), "not two numbers", id="index-not-a-number"),
+    pytest.param(("--share", "0/four"), "not two numbers", id="total-not-a-number"),
+    pytest.param(("--share", "/"), "not two numbers", id="both-left-out"),
+    pytest.param(("--share", "1"), "not two numbers", id="no-total"),
+    pytest.param(("--share", "0/4/2"), "not two numbers", id="three-parts"),
+    pytest.param(("--share",), "usage:", id="no-share-after-the-option"),
+    pytest.param(("--shard", "0/4"), "usage:", id="unknown-option"),
+    pytest.param(("0/4",), "usage:", id="share-without-the-option"),
+    pytest.param(("--share", "0/4", "extra"), "usage:", id="something-after-the-share"),
+])
+def test_an_invalid_share_fails_the_check(mutate, args, why):
+    """A mistyped one must not run every row, or none, and pass."""
+    code, out = mutate(*FIVE, args=args)
+    assert code == 1
+    assert why in out
+    assert "Traceback" not in out
+    assert "caught" not in out
+
+
+def test_a_share_says_which_rows_its_count_is_of(mutate):
+    """"2 of 2 mutants caught" alone would read as the whole check."""
+    code, out = mutate(*FIVE, args=("--share", "0/3"))
+    assert code == 0, out
+    assert out.splitlines()[0] == "share 0/3: 2 of the 5 rows"
+    assert out.splitlines()[-1] == "2 of 2 mutants caught in share 0/3, 2 of the 5 rows"
+
+
+def test_without_a_share_the_output_names_none(mutate):
+    code, out = mutate(CAUGHT)
+    assert (code, out) == (0, "caught   wrong-sum\n\n1 of 1 mutants caught\n")
+
+
+def test_a_missed_mutant_in_a_share_fails_that_share(mutate):
+    rows = (CAUGHT, ("no-change", "calc.py", "a + b", "a + b"),
+            ("wrong-product", "calc.py", "a + b", "a * b"))
+    code, out = mutate(*rows, args=("--share", "1/2"))
+    assert code == 1
+    assert "MISSED   no-change" in out.splitlines()
+    assert "0 of 1 mutants caught in share 1/2, 1 of the 3 rows" in out
+    code, out = mutate(*rows, args=("--share", "0/2"))
+    assert code == 0, out
+    assert "2 of 2 mutants caught in share 0/2, 2 of the 3 rows" in out
+
+
+def test_a_share_checks_the_unmodified_code_before_it_plants_anything(mutate):
+    tests = mutate.root / "tests" / "test_calc.py"
+    tests.write_text(tests.read_text() + "\ndef test_broken():\n    assert add(1, 1) == 3\n")
+    code, out = mutate(CAUGHT, CAUGHT, args=("--share", "1/2"))
+    assert_refused(code, out)
+
+
+def test_a_share_checks_the_unmodified_code_as_a_full_run_does(mutate):
+    """Also the test files that only another share's rows are first put to."""
+    (mutate.root / "src" / "supply_chain_guards" / "other.py").write_text("TWO = 2\n")
+    # It passes in the whole suite and fails by itself.
+    another(mutate, "import sys\n\ndef test_other():\n    assert 'test_calc' in sys.modules\n")
+    rows = (CAUGHT, ("others-row", "other.py", "2", "3"))
+    code, out = mutate(*rows, args=("--share", "0/2"))
+    assert_refused(code, out)
+    assert "test_other" in out

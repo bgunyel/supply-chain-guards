@@ -1,6 +1,10 @@
 # supply-chain-guards' own CI: its tests and its mutation check on every push
-# to a dev-NN branch and every pull request into one or into main, and the
-# gate run on its own lock through the reusable workflow it publishes, so that
+# to a dev-NN branch and every pull request into one or into main. The suite is
+# one job and the mutation check a matrix of jobs, each planting one share of
+# the known defects, because one job could not plant them all inside its time
+# limit. A last job, `tests`, passes only when the suite and every share did:
+# that is the check the ruleset for main requires. CI also runs the
+# gate on its own lock through the reusable workflow it publishes, so that
 # workflow is exercised before any caller pins it. On a pull request into main
 # it also runs the version check every repository runs: the merge must raise
 # the version, in plugin.json and pyproject.toml alike, by exactly one step
@@ -21,10 +25,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  tests:
-    name: tests
+  suite:
+    name: suite
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -35,8 +39,53 @@ jobs:
           enable-cache: false
       - name: tests
         run: uv run --frozen --group test pytest -q tests
-      - name: mutation check, every known defect caught
-        run: uv run --frozen --group test python scripts/mutate.py
+
+  mutation:
+    name: mutation check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      # One share's missed mutant must not cancel the others and hide theirs.
+      fail-fast: false
+      matrix:
+        # One job per entry. The share is taken from the job's index and the
+        # number of jobs, not from these values, so adding or removing an entry
+        # cannot leave rows out.
+        share: [ 0,  1,  2,  3,  4,  5,  6,  7,  8,  9,
+                10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+                20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+                30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.12.5"
+          enable-cache: false
+      - name: mutation check, every known defect of this share caught
+        run: >-
+          uv run --frozen --group test python scripts/mutate.py
+          --share ${{ strategy.job-index }}/${{ strategy.job-total }}
+
+  # The one check named `tests`. GitHub skips a job when one it needs has failed,
+  # and a skipped required check may not block a merge, so this one always runs
+  # and reads the results itself: only success passes, not failure, cancelled
+  # or skipped.
+  tests:
+    name: tests
+    needs: [suite, mutation]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: the suite and every share passed
+        env:
+          SUITE: ${{ needs.suite.result }}
+          MUTATION: ${{ needs.mutation.result }}
+        run: |
+          echo "suite: $SUITE, mutation check: $MUTATION"
+          [[ $SUITE == success && $MUTATION == success ]]
 
   supply-chain:
     uses: ./.github/workflows/supply-chain.yml
