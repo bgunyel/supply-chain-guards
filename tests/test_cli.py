@@ -7,6 +7,7 @@ one, an interrupt, a termination — leaves uv.lock exactly as it was.
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -238,6 +239,22 @@ OSV_COMMANDS = ["audit", "verify", "upgrade-safe"]
 #: What osv-scanner is given. Compared whole, so that nothing can come or go.
 OSV_ARGS = ["--lockfile=uv.lock", "--config=/dev/null"]
 
+#: upgrade-safe's lock is the candidate, in a private copy with a name of its own.
+CANDIDATE_LOCK = re.compile(r"^--lockfile=.*/supply-chain-guards-copy-[^/]+/project/uv\.lock$")
+
+
+def osv_args(command: str, tools) -> list[list[str]]:
+    """What osv-scanner was given each time, to compare with `OSV_ARGS`.
+
+    Under upgrade-safe the candidate's path stands as `uv.lock`, and nothing
+    else does: a run that was given another lock keeps what it was given.
+    """
+    said = [c["args"] for c in tools.calls("osv-scanner")]
+    if command != "upgrade-safe":
+        return said
+    assert not any(args[0] == OSV_ARGS[0] for args in said), "it scanned the repository's lock"
+    return [[CANDIDATE_LOCK.sub(OSV_ARGS[0], arg) for arg in args] for args in said]
+
 
 def clean_candidate(tools, guarddog) -> None:
     """A lock and a candidate that GuardDog passes, whichever command reads it."""
@@ -249,7 +266,7 @@ def clean_candidate(tools, guarddog) -> None:
 def test_osv_is_given_a_configuration_of_our_own(repo, tools, guarddog, command):
     clean_candidate(tools, guarddog)
     assert cli.main([command]) == 0
-    assert [c["args"] for c in tools.calls("osv-scanner")] == [OSV_ARGS]
+    assert osv_args(command, tools) == [OSV_ARGS]
 
 
 #: Said of a repository's own file. Whole: it quotes nothing from the file.
@@ -293,7 +310,7 @@ def test_a_repositorys_config_is_said_not_to_be_read_and_changes_no_verdict(
     tools.on("osv-scanner", "--lockfile", exit=exit)
     REPOSITORY_CONFIGS[config](repo / "osv-scanner.toml")
     assert cli.main([command]) == status
-    assert [c["args"] for c in tools.calls("osv-scanner")] == [OSV_ARGS]
+    assert osv_args(command, tools) == [OSV_ARGS]
     out = capsys.readouterr().out
     assert out.splitlines().count(NOT_READ) == 1
     assert "SECRET-7f3a" not in out

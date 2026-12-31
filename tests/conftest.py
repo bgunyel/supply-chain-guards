@@ -100,14 +100,14 @@ leave(item.get("exit", 0))
 # A generic stand-in for `uv` and `osv-scanner`: it logs its arguments, where it
 # ran, the uv.lock it works on, the file that --lockfile names and the variables
 # that say where uv works, then does what the plan says for the first plan key
-# that prefixes its arguments. `--directory` and `--project` are logged apart
-# from the arguments, and the lock is the project's, as with uv.
+# that prefixes its arguments. `--color` and `--project` are logged apart from
+# the arguments, and the lock is the project's, as with uv.
 FAKE_TOOL = LEAVE + """\
 import json, shutil, time
 tool = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
 where = {}
-while args[:1] in (["--directory"], ["--project"]):
+while args[:1] and args[0] in ("--color", "--directory", "--project"):
     where[args[0][2:]], args = args[1], args[2:]
 lock = os.path.join(where.get("project") or os.getcwd(), "uv.lock")
 named = next((a.split("=", 1)[1] for a in args if a.startswith("--lockfile=")), None)
@@ -128,7 +128,8 @@ for prefix, action in plan.items():
             os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
             open(out, "w").write(action["write_output"])
         if "stdout" in action:
-            sys.stdout.write(action["stdout"])
+            # "{project}" stands for the folder asked about: uv prints whole paths.
+            sys.stdout.write(action["stdout"].replace("{project}", os.path.dirname(lock)))
         if "stderr" in action:
             sys.stderr.write(action["stderr"])
         time.sleep(action.get("sleep", 0))

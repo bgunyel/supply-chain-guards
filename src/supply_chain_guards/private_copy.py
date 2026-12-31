@@ -11,10 +11,10 @@ in the repository. `private_copy` writes those bytes out, `candidate` reads the
 lock uv left there, `changes` says what has become different in the repository
 since, and `adopt` replaces uv.lock in one step, after a `last_look` at it.
 
-The lock is not resolved in the copy's folder: `uv lock` runs in the repository,
-where today's command runs, and is told with `--project` to lock the copy (see
-`from_the_repository`). Much that decides the candidate is read against the
-folder uv runs in.
+Nothing is run from the copy's folder. Every tool the run starts is started in
+the repository, where today's command starts them, and is told where the copy is
+(see `Copy`). Much is decided by the folder a process is started in: what uv
+reads against it, and what a version manager's shim on PATH picks from there up.
 
 What uv reads, and where, was measured on uv 0.12.5.
 """
@@ -28,7 +28,7 @@ import stat
 import subprocess
 import tempfile
 import tomllib
-from contextlib import chdir, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
@@ -191,21 +191,27 @@ def _as_uv_prints(path: str) -> str:
     return os.fsencode(path).decode("utf-8", "replace")
 
 
-def _uv_in(folder: str, *argv: str) -> str | None:
-    """What uv says about the project in `folder`, whatever it was sent to."""
-    env = {name: value for name, value in os.environ.items()
-           if name not in ("UV_PROJECT", "UV_WORKING_DIR")}
-    return _uv_says(*argv, env=env, cwd=folder)
+def _without_redirection() -> dict[str, str]:
+    """The environment, less what would send uv to another project or folder."""
+    return {name: value for name, value in os.environ.items()
+            if name not in ("UV_PROJECT", "UV_WORKING_DIR")}
 
 
-def _workspace_members(folder: str) -> frozenset[str] | None:
-    """The members `uv workspace list` finds from `folder`, relative to it.
+def _uv_in(root: str, folder: str, *argv: str,
+           env: dict[str, str] | None = None) -> str | None:
+    """What uv says about the project in `folder`, asked from the repository."""
+    return _uv_says("--project", folder, *argv, env=env or _without_redirection(), cwd=root)
+
+
+def _workspace_members(root: str, folder: str,
+                       env: dict[str, str] | None = None) -> frozenset[str] | None:
+    """The members `uv workspace list` finds for `folder`, relative to it.
 
     Each is spelled as uv spells it: a member reached through a link keeps the
     link's name, which is the name the copy has a folder at. None when it fails:
     uv cannot read the workspace, or is too old to say.
     """
-    said = _uv_in(folder, "workspace", "list", "--paths")
+    said = _uv_in(root, folder, "workspace", "list", "--paths", env=env)
     if said is None:
         return None
     real = _as_uv_prints(os.path.realpath(folder))
@@ -236,6 +242,8 @@ class _Walk:
         #: Each folder read, and whether more than its project file was.
         self.done: dict[str, bool] = {}
         self.metadata: list[dict] = []
+        #: Whether what decides uv's cache has been seen: these come before any file.
+        self.cache_settled = bool(os.environ.get("UV_CACHE_DIR")) or _is_set("UV_NO_CACHE")
 
     # --- refusing ------------------------------------------------------------------
 
@@ -333,11 +341,14 @@ class _Walk:
         """Refuse a cache that uv would write in the repository.
 
         uv reads a relative `cache-dir` against the folder it runs in, `~` and
-        all, and `UV_CACHE_DIR` comes before it.
+        all. Each source of settings is given here in uv's order: the first that
+        names a folder, or turns the cache off, is the one uv goes by.
         """
         folder = table.get("cache-dir")
-        if (isinstance(folder, str) and not os.path.isabs(folder)
-                and not os.environ.get("UV_CACHE_DIR")):
+        if self.cache_settled or not (isinstance(folder, str) or table.get("no-cache") is True):
+            return
+        self.cache_settled = True
+        if table.get("no-cache") is not True and not os.path.isabs(folder):
             self.refuse(f"{where} sets cache-dir to the relative path {folder}, so uv would "
                         f"write its cache in the repository. Make it absolute, or set "
                         f"UV_CACHE_DIR.")
@@ -362,10 +373,10 @@ class _Walk:
         if rooted:
             # uv expands PROJECT_ROOT to what the variable says, and without one
             # to the folder it runs in, whichever file the reference stands in.
-            # Both mean the root of the repository here, or the run refuses.
+            # Both mean the root of the repository here, or the run refuses. uv
+            # keeps the spelling, so a link to the root is another place to it.
             said = os.environ.get("PROJECT_ROOT")
-            if said is not None and not (os.path.isabs(said)
-                                         and os.path.realpath(said) == self.root):
+            if said is not None and os.path.normpath(said) != self.root:
                 self.refuse(f"{where} declares {url}, and PROJECT_ROOT is set to {said!r}, "
                             f"not the repository's root, so uv would expand it to that. "
                             f"Unset it.")
@@ -447,7 +458,7 @@ class _Walk:
         that it passes over each.
         """
         for base in sorted(set(self.found.passed_over.values())):
-            if _workspace_members(os.path.join(self.root, base)) is None:
+            if _workspace_members(self.root, os.path.join(self.root, base)) is None:
                 name = next(name for name, held in self.found.passed_over.items()
                             if held == base)
                 self.refuse(f"{name} is matched by `members` and has no {PROJECT_FILE}. The "
@@ -455,9 +466,9 @@ class _Walk:
                             f"does not say that uv passes over it: it fails, or this uv is "
                             f"too old to have it. Add it to `exclude`, or remove it.")
         if isinstance(_table(_table(root_document, "tool"), "uv").get("workspace"), dict):
-            self.found.members = _workspace_members(self.root)
+            self.found.members = _workspace_members(self.root, self.root)
         if root_document is not None:
-            root = _uv_in(self.root, "workspace", "dir")
+            root = _uv_in(self.root, self.root, "workspace", "dir")
             if root is not None and root != _as_uv_prints(self.root):
                 self.refuse(f"uv takes {root} as the workspace root, not this folder, and "
                             f"would lock there.")
@@ -782,8 +793,9 @@ def last_look(before: Survey) -> list[str]:
 def _uv_says(*argv: str, env: dict[str, str] | None = None,
              cwd: str | None = None) -> str | None:
     """What one uv query prints, or None when it fails, as an older uv does."""
-    done = subprocess.run(["uv", *argv], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          env=env, cwd=cwd)
+    # --color: FORCE_COLOR and CLICOLOR_FORCE colour what uv prints into a pipe too.
+    done = subprocess.run(["uv", "--color", "never", *argv], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=env, cwd=cwd)
     # Only the newline that ends it: a folder's name may end in a space.
     said = done.stdout.decode(errors="replace").removesuffix("\n")
     return said if done.returncode == 0 and said else None
@@ -791,35 +803,44 @@ def _uv_says(*argv: str, env: dict[str, str] | None = None,
 
 # --- the copy ----------------------------------------------------------------------
 
-@contextmanager
-def _environment_of_the_copy(root: str, project: Path) -> Iterator[None]:
-    """The environment uv runs under for the copy, put back afterwards.
+@dataclass(frozen=True)
+class Copy:
+    """The private copy, for tools that are started in the repository."""
+
+    #: The repository's root.
+    root: str
+    #: The copy's.
+    project: Path
+    #: The environment of uv, and of uv alone, when it works on the copy.
+    env: dict[str, str]
+
+    @property
+    def lock(self) -> Path:
+        return self.project / LOCK_NAME
+
+    def uv(self, *argv: str) -> list[str]:
+        """A uv command on the copy. Without `--project` it would be on the repository."""
+        return ["uv", "--project", str(self.project), *argv]
+
+
+def _environment_for(root: str, project: Path) -> dict[str, str]:
+    """The environment of a uv that works on the copy from the repository.
 
     The Python decides the candidate when there is no `requires-python`, and uv
     looks first in the project's environment, which the copy does not have. So
     it is pointed at the repository's. `uv lock` reads that environment and never
-    writes to it. `${PROJECT_ROOT}` in a reference has to mean the copy, though
-    uv runs in the repository.
+    writes to it. `${PROJECT_ROOT}` in a reference has to mean the copy.
     """
-    saved = dict(os.environ)
-    try:
-        # A relative entry means the repository's, from wherever it is read.
-        os.environ["PATH"] = os.pathsep.join(
-            map(os.path.abspath, os.environ.get("PATH", os.defpath).split(os.pathsep)))
-        for name in ("UV_PROJECT", "UV_WORKING_DIR"):
-            os.environ.pop(name, None)
-        os.environ["UV_PROJECT_ENVIRONMENT"] = os.path.join(
-            root, os.environ.get("UV_PROJECT_ENVIRONMENT") or ".venv")
-        os.environ["PROJECT_ROOT"] = str(project)
-        yield
-    finally:
-        os.environ.clear()
-        os.environ.update(saved)
+    env = _without_redirection()
+    env["UV_PROJECT_ENVIRONMENT"] = os.path.join(
+        root, os.environ.get("UV_PROJECT_ENVIRONMENT") or ".venv")
+    env["PROJECT_ROOT"] = str(project)
+    return env
 
 
 @contextmanager
-def private_copy(found: Survey) -> Iterator[Path]:
-    """Work inside a private copy of what `found` holds, removed afterwards.
+def private_copy(found: Survey) -> Iterator[Copy]:
+    """A private copy of what `found` holds, removed afterwards.
 
     The folder is this user's alone and new to each run. Above the copy stand
     an empty `uv.toml` and `pyproject.toml`, which stop uv from reading the
@@ -835,22 +856,7 @@ def private_copy(found: Survey) -> Iterator[Path]:
         except OSError as exc:
             raise Unsound(f"The private copy could not be written ({exc.strerror or exc}), "
                           f"so nothing was resolved.") from None
-        with _environment_of_the_copy(found.root, project), chdir(project):
-            yield project
-
-
-def from_the_repository(root: str, project: Path) -> tuple[str, ...]:
-    """The flags for a `uv lock` of the copy that runs in the repository.
-
-    uv reads a relative path against the folder it runs in: one in
-    `.python-version` or in the user's, the `home` of an environment's
-    pyvenv.cfg, and whatever a version manager's shim on PATH looks for from
-    there up. So it runs in the repository, and `--project` says what it locks.
-    Measured on uv 0.5.9, 0.8.0, 0.12.5 and 0.14.0: with these uv writes nothing
-    in the repository, whatever has become of the copy. They go together: one
-    without the other would lock the repository.
-    """
-    return ("--directory", root, "--project", str(project))
+        yield Copy(found.root, project, _environment_for(found.root, project))
 
 
 def _local_paths(node: object) -> Iterator[str]:
@@ -871,14 +877,14 @@ def _local_paths(node: object) -> Iterator[str]:
         yield node
 
 
-def candidate(project: Path, members: frozenset[str] | None) -> bytes:
+def candidate(copy: Copy, members: frozenset[str] | None) -> bytes:
     """The bytes of the lock uv has just left in the copy, or Unsound.
 
     uv does not rewrite a lock that comes out unchanged, so what shows that the
     copy's lock is the candidate is that uv took the copy as the workspace
     root: no lock above it, and, where uv can say, no other root.
     """
-    lock = project / LOCK_NAME
+    project, lock = copy.project, copy.lock
     if lock.is_symlink() or not lock.is_file():
         raise Unsound(f"The private copy has no {LOCK_NAME} of its own.")
     if os.path.lexists(project.parent / LOCK_NAME):
@@ -888,11 +894,11 @@ def candidate(project: Path, members: frozenset[str] | None) -> bytes:
     # the check before this one, and no path could lead into a project.
     has_project = (project / PROJECT_FILE).is_file()
     if has_project:
-        root = _uv_says("workspace", "dir")
+        root = _uv_in(copy.root, str(project), "workspace", "dir", env=copy.env)
         if root is not None and root != _as_uv_prints(os.path.realpath(project)):
             raise Unsound(f"uv took {root} as the workspace root, not the private copy, so "
                           f"the {LOCK_NAME} in it is not the candidate.")
-    if members is not None and _workspace_members(str(project)) != members:
+    if members is not None and _workspace_members(copy.root, str(project), copy.env) != members:
         raise Unsound("uv finds other workspace members in the private copy than in the "
                       "repository.")
     content = lock.read_bytes()

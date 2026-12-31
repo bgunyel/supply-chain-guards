@@ -382,9 +382,9 @@ def test_the_repositorys_environment_is_read_and_not_written(repo, tools, monkey
     at_the_scan: list = []
     real = cli.guarddog_sweep
 
-    def sweep(*args):
+    def sweep(*args, **kwargs):
         at_the_scan.append(snapshot(repo))
-        return real(*args)
+        return real(*args, **kwargs)
 
     monkeypatch.setattr(cli, "guarddog_sweep", sweep)
     assert cli.main(["upgrade-safe"]) == 0
@@ -525,8 +525,8 @@ def test_uv_run_in_the_repository_writes_nothing_there(repo, tmp_path, monkeypat
         shutil.rmtree(copy)
         copy.write_text("x")
     before = snapshot(repo)
-    done = subprocess.run(["uv", *private_copy.from_the_repository(str(repo), copy), *LOCK[1:]],
-                          cwd=tmp_path, capture_output=True)
+    command = private_copy.Copy(str(repo), copy, {}).uv(*LOCK[1:])
+    done = subprocess.run(command, cwd=repo, capture_output=True)
     assert snapshot(repo) == before
     assert done.returncode == 0 or state != "whole"
 
@@ -573,3 +573,33 @@ def test_a_temporary_directory_that_is_hard_to_compare(repo, tools, monkeypatch,
     monkeypatch.setattr(tempfile, "tempdir", None)
     assert cli.main(["upgrade-safe"]) == 0
     assert scanned(tools) == expected
+
+
+@pytest.mark.parametrize("name", ["FORCE_COLOR", "CLICOLOR_FORCE"])
+def test_uv_told_to_colour_a_pipe_is_still_understood(repo, tools, monkeypatch, name):
+    expected = member_of(repo, monkeypatch)
+    monkeypatch.setenv(name, "1")
+    coloured = subprocess.run([REAL_UV, "workspace", "dir"], capture_output=True).stdout
+    assert b"\x1b" in coloured, "uv no longer colours a pipe: this case tests nothing"
+    assert cli.main(["upgrade-safe"]) == 0
+    assert scanned(tools) == expected
+
+
+@pytest.mark.parametrize("case", ["the-projects-absolute-comes-first", "UV_NO_CACHE",
+                                  "no-cache"])
+def test_a_relative_cache_that_uv_does_not_go_by_is_not_refused(repo, tools, monkeypatch,
+                                                               tmp_path, case):
+    """And uv does write nothing for it in the repository."""
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.delenv("UV_CACHE_DIR")  # the default is under the test's XDG_CACHE_HOME
+    relative = 'cache-dir = "a-cache"\n'
+    if case == "the-projects-absolute-comes-first":
+        write(Path(os.environ["XDG_CONFIG_HOME"]), {"uv/uv.toml": relative})
+        write(repo, {"uv.toml": f'cache-dir = "{tmp_path / "absolute"}"\n'})
+    elif case == "UV_NO_CACHE":
+        monkeypatch.setenv("UV_NO_CACHE", "1")
+        write(repo, {"uv.toml": relative})
+    else:
+        write(repo, {"uv.toml": "no-cache = true\n" + relative})
+    assert cli.main(["upgrade-safe"]) == 0
+    assert not (repo / "a-cache").exists()

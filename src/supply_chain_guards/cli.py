@@ -111,9 +111,9 @@ def need_lock() -> None:
         raise Stop(2)
 
 
-def run(*argv: str, quiet: bool = False) -> int:
+def run(*argv: str, quiet: bool = False, env: dict[str, str] | None = None) -> int:
     out = subprocess.DEVNULL if quiet else None
-    return subprocess.run(argv, stdout=out).returncode
+    return subprocess.run(argv, stdout=out, env=env).returncode
 
 
 def today() -> date:
@@ -154,12 +154,13 @@ def accepted_at(ref: str) -> list[advisories.Entry] | None:
         return None
 
 
-def osv_passes(base_ref: str | None = None, repository: Path = Path()) -> bool:
+def osv_passes(base_ref: str | None = None, repository: Path = Path(),
+               lock: Path = LOCK) -> bool:
     """Whether osv-scanner passed the lock. Its own code is not passed on.
 
-    The lock is the one in the working directory. The accepted advisories and a
-    configuration of osv-scanner's are looked for in `repository`, which is
-    another directory when the lock is a candidate in a private copy.
+    `lock` is uv.lock in the working directory, or a candidate in a private copy.
+    The accepted advisories and a configuration of osv-scanner's are looked for
+    in `repository`.
 
     0 is no findings and 1 is findings. After anything else there is no
     verdict to read, and the output says so without guessing at a cause.
@@ -176,7 +177,7 @@ def osv_passes(base_ref: str | None = None, repository: Path = Path()) -> bool:
     entries = accepted_advisories(repository)
     if os.path.lexists(repository / REPOSITORY_OSV_CONFIG):
         say(f"⚠ {REPOSITORY_OSV_CONFIG} is there and is not read.")
-    command = ("osv-scanner", f"--lockfile={LOCK}", "--config=/dev/null")
+    command = ("osv-scanner", f"--lockfile={lock}", "--config=/dev/null")
     if entries is None:
         code = run(*command)
     else:
@@ -245,7 +246,7 @@ def locked_at(ref: str) -> sources.Baseline | None:
         raise Stop(2)
 
 
-def all_exported(requirements: Path) -> bool:
+def all_exported(requirements: Path, lock: Path = LOCK) -> bool:
     """Whether every registry package in uv.lock is in the export of it.
 
     One the export leaves out is never scanned, so each is named and the gate
@@ -253,7 +254,7 @@ def all_exported(requirements: Path) -> bool:
     """
     found = guarddog_cached.parse_requirements(requirements)
     try:
-        missing = sources.not_exported(LOCK, found)
+        missing = sources.not_exported(lock, found)
     except (OSError, ValueError, RecursionError) as exc:
         say(f"✗ {LOCK} cannot be read ({exc}), so what uv export left out is unknown.")
         return False
@@ -289,7 +290,8 @@ def keep_changed(found: list[sources.Source], ref: str) -> list[sources.Source]:
 
 
 def guarddog_sweep(budget: float | None, scan_timeout: float | None,
-                   changed_since: str | None = None) -> int:
+                   changed_since: str | None = None,
+                   copy: private_copy.Copy | None = None) -> int:
     """Flatten uv.lock and scan every package it locks, through the cache.
 
     Every dependency group, extra and workspace member is exported, and the
@@ -304,17 +306,23 @@ def guarddog_sweep(budget: float | None, scan_timeout: float | None,
     something the gate accepts, is scanned, and whatever cannot be told apart from it: what a pull request
     adds. That is what makes the
     scan affordable in CI, which starts with no cache.
+
+    With `copy`, the lock is the candidate there, and nothing in the working
+    directory is changed.
     """
     with tempfile.TemporaryDirectory(prefix="supply-chain-guards-") as workdir:
         requirements = Path(workdir) / "requirements.txt"
-        if run("uv", "export", "--frozen", "--no-hashes", "--all-groups", "--all-extras",
-               "--all-packages", "-o", str(requirements), quiet=True) != 0:
+        export = ("export", "--frozen", "--no-hashes", "--all-groups", "--all-extras",
+                  "--all-packages", "-o", str(requirements))
+        command, env = (["uv", *export], None) if copy is None else (copy.uv(*export), copy.env)
+        lock = LOCK if copy is None else copy.lock
+        if run(*command, quiet=True, env=env) != 0:
             say("✗ uv export failed, so there is nothing to scan.")
             return 1
-        if not all_exported(requirements):
+        if not all_exported(requirements, lock):
             return 1
         # Read here, with the lock: it says whose release each pin is.
-        found = guarddog_cached.parse_requirements(requirements, LOCK)
+        found = guarddog_cached.parse_requirements(requirements, lock)
         if changed_since is not None:
             found = keep_changed(found, changed_since)
             if not found:
@@ -325,7 +333,7 @@ def guarddog_sweep(budget: float | None, scan_timeout: float | None,
             argv += ["--time-budget", f"{budget:g}"]
         if scan_timeout is not None:
             argv += ["--scan-timeout", f"{scan_timeout:g}"]
-        with guarddog_cached.told(found):
+        with guarddog_cached.told(found, keep_legacy_cache=copy is not None):
             return guarddog_cached.main(argv)
 
 
@@ -419,8 +427,8 @@ def _upgrade_candidate(args: argparse.Namespace, repository: Path) -> int:
             f"  {sources.scrub(str(refused))}")
         return 2
     try:
-        with private_copy.private_copy(copied) as project:
-            status, candidate = _resolve_and_scan(args, repository, project, copied.members)
+        with private_copy.private_copy(copied) as copy:
+            status, candidate = _resolve_and_scan(args, repository, copy, copied.members)
     except private_copy.Unsound as problem:
         say("", f"✗ {sources.scrub(str(problem))}")
         return 1
@@ -443,9 +451,9 @@ def _upgrade_candidate(args: argparse.Namespace, repository: Path) -> int:
     return 0
 
 
-def _resolve_and_scan(args: argparse.Namespace, repository: Path, project: Path,
+def _resolve_and_scan(args: argparse.Namespace, repository: Path, copy: private_copy.Copy,
                       members: frozenset[str] | None) -> tuple[int, bytes]:
-    """Run in the private copy: (exit code, the candidate that was scanned)."""
+    """Work on the private copy: (exit code, the candidate that was scanned)."""
     say("→ Resolving candidate upgrade...")
     # --no-build: uv builds a package that has no wheel and no static metadata,
     # which runs the package's code before either scan has read it. Some local
@@ -454,18 +462,17 @@ def _resolve_and_scan(args: argparse.Namespace, repository: Path, project: Path,
     # --binary: it is not in uv's help, and without it `no-binary-package` in
     # [tool.uv] or UV_NO_BINARY_PACKAGE turns that package's build back on,
     # --no-build notwithstanding, with no warning.
-    if run("uv", *private_copy.from_the_repository(str(repository), project),
-           "lock", "--upgrade", "--no-build", "--binary") != 0:
+    if run(*copy.uv("lock", "--upgrade", "--no-build", "--binary"), env=copy.env) != 0:
         # Much besides a refused build fails this, and uv's messages are not
         # parsed to tell which, so the note only says what one of them means.
         say("", "✗ uv did not resolve an upgrade. If it says that a package has no usable",
             "  wheels, or that building is disabled, that is on purpose:",
             "  a build runs the package's code before either scan has read it.")
         return 1, b""
-    candidate = private_copy.candidate(project, members)
+    candidate = private_copy.candidate(copy, members)
 
     say("→ Tier 1 — OSV/GHSA known-advisory scan...")
-    if not osv_passes(None, repository):
+    if not osv_passes(None, repository, copy.lock):
         say("", "✗ Candidate fails OSV/GHSA scan.",
             "  Skip an affected package: uv lock --upgrade-package <other> ...",
             "  Or pin a safe version in pyproject.toml and run upgrade-safe again.",
@@ -473,7 +480,7 @@ def _resolve_and_scan(args: argparse.Namespace, repository: Path, project: Path,
         return 1, b""
 
     say("→ Tier 2 — GuardDog static analysis on candidate deps (cached)...")
-    status = guarddog_sweep(args.time_budget, args.scan_timeout)
+    status = guarddog_sweep(args.time_budget, args.scan_timeout, copy=copy)
     if status == 130:
         say("", "⚠ Interrupted — nothing adopted.")
         return 130, b""
@@ -485,7 +492,7 @@ def _resolve_and_scan(args: argparse.Namespace, repository: Path, project: Path,
     if status != 0:
         say("", "✗ Candidate fails GuardDog static analysis.")
         return 1, b""
-    if LOCK.read_bytes() != candidate:
+    if copy.lock.read_bytes() != candidate:
         raise private_copy.Unsound(f"The candidate {LOCK} changed while it was scanned.")
     return 0, candidate
 

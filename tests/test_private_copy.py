@@ -8,6 +8,7 @@ the fakes here; test_private_copy_uv.py holds what depends on the real one.
 from __future__ import annotations
 
 import os
+import subprocess
 import tempfile
 import tomllib
 from pathlib import Path
@@ -84,14 +85,15 @@ def copy_of(monkeypatch) -> dict[str, str]:
     seen: dict[str, str] = {}
     real = private_copy.candidate
 
-    def look(project: Path, members) -> bytes:
+    def look(copy: private_copy.Copy, members) -> bytes:
+        project = copy.project
         for path in sorted(project.rglob("*")):
             name = path.relative_to(project).as_posix()
             seen[name] = "folder" if path.is_dir() else path.read_text(errors="replace")
         seen[".."] = " ".join(sorted(p.name for p in project.parent.iterdir()))
         seen["mode"] = oct(project.parent.stat().st_mode & 0o777)
         seen["root"] = str(project)
-        return real(project, members)
+        return real(copy, members)
 
     monkeypatch.setattr(private_copy, "candidate", look)
     return seen
@@ -148,7 +150,7 @@ WORKSPACE = '[tool.uv.workspace]\nmembers = ["m/*"]\nexclude = ["m/gone*"]\n'
 
 def uv_lists_the_members(tools) -> None:
     """A `uv workspace list` that lists each workspace's own folder, wherever asked."""
-    tools.on("uv", "workspace list", stdout=".\n")
+    tools.on("uv", "workspace list", stdout="{project}\n")
 
 
 def test_a_folder_that_members_match_and_is_no_package_is_not_copied(repo, tools, monkeypatch):
@@ -205,9 +207,10 @@ def test_uv_is_asked_in_the_folder_whose_members_they_are(repo, tools):
         "libs/x/s/half/x": "x\n"})
     uv_lists_the_members(tools)
     resolved(repo, tools)
-    asked = [c["cwd"] for c in tools.calls("uv") if c["args"][:2] == ["workspace", "list"]]
+    asked = [(c["cwd"], c["project"]) for c in tools.calls("uv")
+             if c["args"][:2] == ["workspace", "list"]]
     # Once when the repository is read, and again when it is compared.
-    assert asked == [str(repo / "libs" / "x")] * 2
+    assert asked == [(str(repo), str(repo / "libs" / "x"))] * 2
 
 
 def test_other_members_in_the_copy_than_in_the_repository_stop_the_run(
@@ -299,35 +302,31 @@ def test_a_folder_missing_from_the_copy_stops_the_run(repo, tools, capsys, monke
                          ids=["unset", "empty", "relative", "absolute"])
 def test_uv_is_run_in_the_copy_without_what_would_send_it_elsewhere(repo, tools, monkeypatch,
                                                                     tmp_path, chosen):
-    """And pointed at the repository's environment, as `uv lock` there would use."""
+    """Pointed at the copy, and at the repository's environment."""
     monkeypatch.setenv("UV_PROJECT", str(repo))
     monkeypatch.setenv("UV_WORKING_DIR", str(repo))
     monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "elsewhere"))
     if chosen is not None:
         monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", chosen)
-    path = os.environ["PATH"]
+    before = dict(os.environ)
     resolved(repo, tools)
     calls = {c["args"][0]: c for c in tools.calls("uv")}
+    copy = calls["export"]["project"]
+    assert copy != str(repo)
     for step in ("lock", "export"):
-        assert calls[step]["cwd"] != str(repo)
+        assert calls[step]["project"] == copy
         assert [calls[step]["env"][name] for name in
                 ("UV_PROJECT", "UV_WORKING_DIR", "UV_PYTHON")] == [None] * 3
         assert calls[step]["env"]["VIRTUAL_ENV"] == str(tmp_path / "elsewhere")
         assert calls[step]["env"]["UV_PROJECT_ENVIRONMENT"] == os.path.join(
             str(repo), chosen or ".venv")
-        assert calls[step]["env"]["PROJECT_ROOT"] == calls["export"]["cwd"]
-    # The lock is made from the repository, of the copy, and nothing else is.
-    assert calls["lock"]["directory"] == str(repo)
-    assert calls["lock"]["project"] == calls["export"]["cwd"]
-    assert not any("directory" in c or "project" in c
-                   for c in tools.calls("uv") if c["args"][0] != "lock")
-    # The sync runs here, with the environment as it was.
-    assert calls["sync"]["cwd"] == str(repo)
+        assert calls[step]["env"]["PROJECT_ROOT"] == copy
+    # The sync works on the repository, with the environment as it was.
+    assert "project" not in calls["sync"]
     assert calls["sync"]["env"]["UV_PROJECT"] == str(repo)
-    assert calls["sync"]["env"]["PROJECT_ROOT"] is None
     assert calls["sync"]["env"]["UV_PROJECT_ENVIRONMENT"] == chosen
-    assert os.environ["PATH"] == path and os.environ["UV_PROJECT"] == str(repo)
-    assert Path.cwd() == repo
+    assert calls["sync"]["env"]["PROJECT_ROOT"] is None
+    assert dict(os.environ) == before
 
 
 def test_a_relative_path_entry_still_means_the_repositorys(repo, tools, monkeypatch, guarddog):
@@ -336,13 +335,34 @@ def test_a_relative_path_entry_still_means_the_repositorys(repo, tools, monkeypa
     resolved(repo, tools)
 
 
-@pytest.mark.parametrize("interrupted", [False, True])
-def test_the_working_directory_is_put_back(repo, tools, monkeypatch, interrupted):
-    def stop(*args):
-        raise KeyboardInterrupt
-    if interrupted:
-        monkeypatch.setattr(cli, "osv_passes", stop)
-    assert cli.main(["upgrade-safe"]) == (130 if interrupted else 0)
+def started(monkeypatch) -> list[tuple[str, str]]:
+    """Every process started from here on: its program, and the folder it starts in."""
+    seen: list[tuple[str, str]] = []
+    real = subprocess.Popen.__init__
+
+    def init(process, args, *rest, **kwargs):
+        seen.append((os.path.basename(str(args[0])),
+                     os.path.realpath(kwargs.get("cwd") or os.getcwd())))
+        real(process, args, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", init)
+    return seen
+
+
+@pytest.mark.parametrize("accepted", [False, True], ids=["no-accepted", "accepted"])
+def test_every_process_is_started_in_the_repository(repo, tools, monkeypatch, accepted):
+    """As today's command starts them: a version manager's shim picks by that folder."""
+    uv_lists_the_members(tools)
+    declare(repo, "[tool.uv.workspace]\nmembers = []\n")
+    if accepted:
+        write(repo, {"supply-chain/accepted-advisories.toml": "schema = 1\n"})
+    seen = started(monkeypatch)
+    resolved(repo, tools)
+    assert {"uv", "osv-scanner", "guarddog"} <= {program for program, _ in seen}
+    assert {folder for _, folder in seen} == {str(repo)}
+    # Only the sync works on the repository: every other uv is told what to work on.
+    assert [c["args"][0] for c in tools.calls("uv") if "project" not in c] == ["sync"]
+    assert {c.get("color") for c in tools.calls("uv") if c["args"][0] == "workspace"} == {"never"}
     assert Path.cwd() == repo
 
 
@@ -372,9 +392,9 @@ def test_a_lock_written_above_the_copy_stops_it(repo, tools, guarddog, capsys, m
     tools.on("uv", "lock --upgrade")
     real = private_copy.candidate
 
-    def above(project: Path, members) -> bytes:
-        (project.parent / "uv.lock").write_text(NEW_LOCK)
-        return real(project, members)
+    def above(copy: private_copy.Copy, members) -> bytes:
+        (copy.project.parent / "uv.lock").write_text(NEW_LOCK)
+        return real(copy, members)
 
     monkeypatch.setattr(private_copy, "candidate", above)
     assert "above the private copy" in stopped(repo, tools, guarddog, capsys)
@@ -384,9 +404,9 @@ def test_another_workspace_root_stops_it(repo, tools, guarddog, capsys, tmp_path
     """Said of the copy: what uv says of the repository is another test."""
     real = private_copy.candidate
 
-    def elsewhere(project: Path, members) -> bytes:
+    def elsewhere(copy: private_copy.Copy, members) -> bytes:
         tools.on("uv", "workspace dir", stdout=f"{tmp_path}\n")
-        return real(project, members)
+        return real(copy, members)
 
     monkeypatch.setattr(private_copy, "candidate", elsewhere)
     assert "as the workspace root" in stopped(repo, tools, guarddog, capsys)
@@ -404,11 +424,11 @@ def test_a_copy_with_no_lock_of_its_own_stops_it(repo, tools, guarddog, capsys, 
                                                  remove):
     real = private_copy.candidate
 
-    def spoil(project: Path, members) -> bytes:
-        (project / "uv.lock").unlink()
+    def spoil(copy: private_copy.Copy, members) -> bytes:
+        copy.lock.unlink()
         if not remove:
-            (project / "uv.lock").symlink_to(repo / "uv.lock")
-        return real(project, members)
+            copy.lock.symlink_to(repo / "uv.lock")
+        return real(copy, members)
 
     monkeypatch.setattr(private_copy, "candidate", spoil)
     assert "no uv.lock of its own" in stopped(repo, tools, guarddog, capsys)
@@ -457,9 +477,9 @@ def test_a_candidate_that_changes_while_it_is_scanned_is_not_adopted(repo, tools
                                                                      monkeypatch):
     real = cli.guarddog_sweep
 
-    def rewrite(*args):
-        status = real(*args)
-        Path("uv.lock").write_text(NEW_LOCK + "\n# rewritten\n")
+    def rewrite(*args, **kwargs):
+        status = real(*args, **kwargs)
+        kwargs["copy"].lock.write_text(NEW_LOCK + "\n# rewritten\n")
         return status
 
     monkeypatch.setattr(cli, "guarddog_sweep", rewrite)
@@ -1269,6 +1289,7 @@ def test_the_root_uv_names_for_the_repository_is_believed(repo, tools, capsys, t
     assert f"uv takes {tmp_path} as the workspace root" in capsys.readouterr().out
     [asked] = tools.calls("uv")
     assert asked["args"] == ["workspace", "dir"] and asked["cwd"] == str(repo)
+    assert asked["project"] == str(repo)
 
 
 @pytest.mark.parametrize("name", ["UV_PROJECT", "UV_WORKING_DIR"])
@@ -1277,7 +1298,8 @@ def test_uv_is_asked_about_the_folder_and_not_where_it_was_sent(repo, tools, mon
     declare(repo, "[tool.uv.workspace]\nmembers = []\n")
     monkeypatch.setenv(name, str(repo))
     assert cli.main(["upgrade-safe"]) == 0
-    asked = [c for c in tools.calls("uv") if c["args"][0] == "workspace" and c["cwd"] == str(repo)]
+    asked = [c for c in tools.calls("uv")
+             if c["args"][0] == "workspace" and c["project"] == str(repo)]
     assert {c["args"][1] for c in asked} == {"list", "dir"}
     assert {c["env"][name] for c in asked} == {None}
 
@@ -1479,4 +1501,42 @@ def test_project_root_set_to_somewhere_else_is_refused(repo, tools, capsys, monk
 
 def test_project_root_is_no_matter_where_nothing_refers_to_it(repo, tools, monkeypatch):
     monkeypatch.setenv("PROJECT_ROOT", "/elsewhere")
+    resolved(repo, tools)
+
+
+@pytest.mark.parametrize("first, then, refuses", [
+    ('cache-dir = "/absolute"\n', 'cache-dir = "cache"\n', False),
+    ("no-cache = true\n", 'cache-dir = "cache"\n', False),
+    ('no-cache = false\n', 'cache-dir = "cache"\n', True),
+    ('offline = false\n', 'cache-dir = "cache"\n', True),
+    ('cache-dir = "cache"\n', 'cache-dir = "/absolute"\n', True),
+], ids=["absolute-first", "off-first", "not-off", "silent-first", "relative-first"])
+def test_the_first_settings_that_decide_the_cache_are_the_ones_judged(repo, tools, capsys, first,
+                                                                     then, refuses):
+    write(repo, {"uv.toml": first})
+    write(Path(os.environ["XDG_CONFIG_HOME"]), {"uv/uv.toml": then})
+    if refuses:
+        assert "sets cache-dir to the relative path cache" in refused(repo, tools, capsys)
+    else:
+        resolved(repo, tools)
+
+
+def test_a_cache_turned_off_by_the_variable_is_not_judged(repo, tools, monkeypatch):
+    write(repo, {"uv.toml": 'cache-dir = "cache"\n'})
+    monkeypatch.setenv("UV_NO_CACHE", "1")
+    resolved(repo, tools)
+
+
+def test_project_root_through_a_link_is_another_place_to_uv(repo, tools, capsys, monkeypatch,
+                                                            tmp_path):
+    """uv keeps the spelling, and would lock the path by way of the link."""
+    declare(repo, ROOTED, {"libs/x/pyproject.toml": package("x")})
+    (tmp_path / "link").symlink_to(repo)
+    monkeypatch.setenv("PROJECT_ROOT", str(tmp_path / "link"))
+    assert f"PROJECT_ROOT is set to '{tmp_path / 'link'}'" in refused(repo, tools, capsys)
+
+
+def test_project_root_with_a_slash_at_its_end_is_the_root(repo, tools, monkeypatch):
+    declare(repo, ROOTED, {"libs/x/pyproject.toml": package("x")})
+    monkeypatch.setenv("PROJECT_ROOT", f"{repo}/")
     resolved(repo, tools)

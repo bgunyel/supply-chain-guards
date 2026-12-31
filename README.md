@@ -80,18 +80,21 @@ upgrade-safe: ; supply-chain-guards upgrade-safe
    `.python-version` and `.python-versions`, what uv reads of each workspace
    member and each path dependency inside the repository, and the wheels and
    archives given by a relative path.
-2. It locks the copy with `uv --directory <repository> --project <copy> lock
-   --upgrade --no-build --binary`, and runs both scans on the result. The
-   repository's `uv.lock` stays the old one for as long as this takes. uv runs
-   in the repository, as `uv lock` there would, so what it reads against that
-   folder means what it did: a relative path in `.python-version` or in your
-   own, the `home` of an environment, a version manager's shim on `PATH`. It
-   locks the copy, and writes nothing in the repository.
-   `UV_PROJECT_ENVIRONMENT` names the repository's environment (`.venv`, or the
-   one you set it to), which the copy does not have, and `PROJECT_ROOT` names
-   the copy. `UV_PROJECT` and `UV_WORKING_DIR` are not passed on. An empty
+2. It locks the copy with `uv --project <copy> lock --upgrade --no-build
+   --binary`, and runs both scans on the result. The repository's `uv.lock` stays
+   the old one for as long as this takes. Every tool is started in the
+   repository, as `uv lock` there would be, and is told where the copy is: uv by
+   `--project`, the scanners by the path of its lock. So what is decided by that
+   folder means what it did: a version manager's shim on `PATH` picks the same
+   uv, osv-scanner, GuardDog and Python, and uv reads a relative path in
+   `.python-version` or in your own, or the `home` of an environment, as before.
+   uv writes nothing in the repository. `UV_PROJECT_ENVIRONMENT` names the
+   repository's environment (`.venv`, or the one you set it to), which the copy
+   does not have, and `PROJECT_ROOT` names the copy, for uv only.
+   `UV_PROJECT` and `UV_WORKING_DIR` are not passed on to it. An empty
    `uv.toml` and `pyproject.toml` above the copy keep uv from reading anything
-   planted higher up.
+   planted higher up. A `.guarddog-cache.json` in the repository, which `scan`
+   and `verify` remove, is left there.
 3. When both scans have passed, it compares the repository with what it copied.
    If `uv.lock` or another copied file has changed, is gone or has become a
    link, or a `uv.toml`, a `.python-version` or a workspace member has appeared,
@@ -129,8 +132,8 @@ with earlier versions:
 | an absolute path back into the repository, a workspace's `members` or `exclude` pattern included | write it relative; in a `[project]` requirement, as `name @ file:///${PROJECT_ROOT}/path` |
 | a local package folder (`find-links`) or a local index (a folder or a `file://` URL), inside the repository too, set in the project, in your or the system's `uv.toml`, in `UV_CONFIG_FILE` or in `UV_FIND_LINKS`, `UV_INDEX`, `UV_DEFAULT_INDEX`, `UV_INDEX_URL` or `UV_EXTRA_INDEX_URL` | serve it over http or https, or depend on each wheel by path. A package locked from a local folder has no hash, so an upgrade that took one never passed |
 | a relative path in an environment variable uv reads: `UV_CACHE_DIR`, `UV_CONFIG_FILE`, `UV_PYTHON` (a version or a name is no path), `UV_PYTHON_INSTALL_DIR`, `UV_PYTHON_CACHE_DIR`, `UV_PYTHON_BIN_DIR`, `UV_PYTHON_SEARCH_PATH`, `UV_PYTHON_DOWNLOADS_JSON_URL`, `UV_CREDENTIALS_DIR`, `NETRC`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SSL_CLIENT_CERT`, `HOME`, `CONDA_PREFIX`, `XDG_CONFIG_DIRS` | make it absolute, or unset it |
-| `cache-dir` is a relative path (`~` and `$HOME` are relative to uv), in the project's settings or in yours, and `UV_CACHE_DIR` is not set: uv would write its cache in the repository | make it absolute, or set `UV_CACHE_DIR` |
-| a `${PROJECT_ROOT}` reference while `PROJECT_ROOT` is set to anything but the repository's root: uv would expand it to that | unset it |
+| the `cache-dir` uv goes by is a relative path (`~` and `$HOME` are relative to uv), and neither `UV_CACHE_DIR` nor `UV_NO_CACHE` is set: uv would write its cache in the repository | make it absolute, or set `UV_CACHE_DIR` |
+| a `${PROJECT_ROOT}` reference while `PROJECT_ROOT` is set to anything but the repository's root, a link to it included: uv would expand it to that, as written | unset it |
 | `UV_FROZEN` is on: `uv lock --upgrade` then resolves nothing and reports success, so earlier versions said that they had updated a lock they had not | unset it |
 | a `uv.toml`, or a `pyproject.toml` with `[tool.uv]`, above the repository, that uv would read | give the project a `[tool.uv]` table, even an empty one |
 | uv would take a folder above the repository as the workspace root, by what its `pyproject.toml` says or by what `uv workspace dir` says | exclude the repository from that workspace, or give it a `[tool.uv.workspace]` of its own |

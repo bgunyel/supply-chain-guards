@@ -243,8 +243,8 @@ def during_the_sweep(monkeypatch, change) -> None:
     """Make `change` to the repository while GuardDog scans the candidate."""
     real = cli.guarddog_sweep
 
-    def sweep(*args):
-        status = real(*args)
+    def sweep(*args, **kwargs):
+        status = real(*args, **kwargs)
         change()
         return status
 
@@ -320,9 +320,9 @@ def after_the_sweep(monkeypatch, when: str, change) -> None:
     if when == "during-the-comparison":
         real_uv_in = private_copy._uv_in
 
-        def asked(folder, *argv):
+        def asked(*argv, **kwargs):
             now()
-            return real_uv_in(folder, *argv)
+            return real_uv_in(*argv, **kwargs)
 
         monkeypatch.setattr(private_copy, "_uv_in", asked)
     else:
@@ -648,3 +648,12 @@ def test_the_copy_is_gone_before_the_sync(repo, tools, temporary):
     finally:
         end(proc)
         proc.wait(timeout=30)
+
+
+def test_an_old_cache_file_in_the_repository_is_left_there(repo, capsys):
+    """The sweep removes it from its working folder, for `scan` and `verify` only."""
+    write(repo, {".guarddog-cache.json": "{}\n"})
+    assert cli.main(["upgrade-safe"]) == 0
+    assert (repo / ".guarddog-cache.json").read_text() == "{}\n"
+    assert cli.main(["scan"]) == 0
+    assert not (repo / ".guarddog-cache.json").exists()
