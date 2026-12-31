@@ -123,6 +123,14 @@ def end(proc: subprocess.Popen) -> None:
         pass
 
 
+def test_a_log_that_is_being_written_is_read_to_its_last_whole_line(tools, guarddog):
+    """The tests below poll these logs while a fake writes to them."""
+    tools.log_path.write_text('{"tool": "uv", "args": []}\n{"tool": "uv", "ar')
+    guarddog.log_path.write_text('["pypi", "scan", "a", "--version", "1"]\n["pypi", "sc')
+    assert tools.calls() == [{"tool": "uv", "args": []}]
+    assert guarddog.scans() == ["a==1"]
+
+
 def scanning(phase: str, tools, guarddog):
     """Make one scan take long, and return how to tell that it is running."""
     if phase == "osv":

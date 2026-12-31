@@ -208,6 +208,17 @@ def temporary(tmp_path, monkeypatch) -> Path:
     return folder
 
 
+def logged(log: Path) -> list:
+    """What a fake has logged, one entry to a line.
+
+    Tests read while a fake is writing, so a line that has not ended yet is left
+    out: it is there at the next look.
+    """
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text().split("\n")[:-1]]
+
+
 class FakeGuardDog:
     """A `guarddog` on PATH that answers from a plan and logs its calls."""
 
@@ -259,16 +270,13 @@ class FakeGuardDog:
 
     def scans(self) -> list[str]:
         """`name==version` for every scan run so far, in order."""
-        if not self.log_path.exists():
-            return []
-        calls = [json.loads(line) for line in self.log_path.read_text().splitlines()]
+        calls = logged(self.log_path)
         return [f"{c[2]}=={c[4]}" for c in calls
                 if c[:2] == ["pypi", "scan"] and c[3] == "--version"]
 
     def trees(self) -> list[dict]:
         """Every directory scanned: its arguments, top folder and files."""
-        log = Path(f"{self.log_path}.trees")
-        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return logged(Path(f"{self.log_path}.trees"))
 
 
 FAKE_SSH = """\
@@ -359,8 +367,7 @@ class GitServer:
         git_in(self.work / name, "push", "-q", "--force", "--tags", str(bare), "HEAD:main")
 
     def fetches(self) -> list[dict]:
-        log = self.bin / "log.jsonl"
-        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return logged(self.bin / "log.jsonl")
 
 
 @pytest.fixture
@@ -394,10 +401,7 @@ class FakeTools:
         self._save()
 
     def calls(self, tool: str | None = None) -> list[dict]:
-        if not self.log_path.exists():
-            return []
-        calls = [json.loads(line) for line in self.log_path.read_text().splitlines()]
-        return [c for c in calls if tool is None or c["tool"] == tool]
+        return [c for c in logged(self.log_path) if tool is None or c["tool"] == tool]
 
 
 @pytest.fixture
