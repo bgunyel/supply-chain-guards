@@ -7,6 +7,7 @@ one, an interrupt, a termination — leaves uv.lock exactly as it was.
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -238,6 +239,22 @@ OSV_COMMANDS = ["audit", "verify", "upgrade-safe"]
 #: What osv-scanner is given. Compared whole, so that nothing can come or go.
 OSV_ARGS = ["--lockfile=uv.lock", "--config=/dev/null"]
 
+#: upgrade-safe's lock is the candidate, in a private copy with a name of its own.
+CANDIDATE_LOCK = re.compile(r"^--lockfile=.*/supply-chain-guards-copy-[^/]+/project/uv\.lock$")
+
+
+def osv_args(command: str, tools) -> list[list[str]]:
+    """What osv-scanner was given each time, to compare with `OSV_ARGS`.
+
+    Under upgrade-safe the candidate's path stands as `uv.lock`, and nothing
+    else does: a run that was given another lock keeps what it was given.
+    """
+    said = [c["args"] for c in tools.calls("osv-scanner")]
+    if command != "upgrade-safe":
+        return said
+    assert not any(args[0] == OSV_ARGS[0] for args in said), "it scanned the repository's lock"
+    return [[CANDIDATE_LOCK.sub(OSV_ARGS[0], arg) for arg in args] for args in said]
+
 
 def clean_candidate(tools, guarddog) -> None:
     """A lock and a candidate that GuardDog passes, whichever command reads it."""
@@ -249,7 +266,7 @@ def clean_candidate(tools, guarddog) -> None:
 def test_osv_is_given_a_configuration_of_our_own(repo, tools, guarddog, command):
     clean_candidate(tools, guarddog)
     assert cli.main([command]) == 0
-    assert [c["args"] for c in tools.calls("osv-scanner")] == [OSV_ARGS]
+    assert osv_args(command, tools) == [OSV_ARGS]
 
 
 #: Said of a repository's own file. Whole: it quotes nothing from the file.
@@ -293,7 +310,7 @@ def test_a_repositorys_config_is_said_not_to_be_read_and_changes_no_verdict(
     tools.on("osv-scanner", "--lockfile", exit=exit)
     REPOSITORY_CONFIGS[config](repo / "osv-scanner.toml")
     assert cli.main([command]) == status
-    assert [c["args"] for c in tools.calls("osv-scanner")] == [OSV_ARGS]
+    assert osv_args(command, tools) == [OSV_ARGS]
     out = capsys.readouterr().out
     assert out.splitlines().count(NOT_READ) == 1
     assert "SECRET-7f3a" not in out
@@ -318,7 +335,7 @@ def test_a_clean_candidate_is_adopted_and_synced(repo, tools, guarddog, capsys):
     assert lock(repo) == NEW_LOCK
     assert not (repo / "uv.lock.preupgrade").exists()
     assert commands(tools)[0] == "uv lock --upgrade --no-build --binary"
-    assert commands(tools)[-1] == "uv sync --all-groups"
+    assert commands(tools)[-1] == "uv sync --all-groups --locked"
     # Both scanners read the candidate, not the lock from before: osv-scanner
     # the file it is pointed at, GuardDog what uv exports from the directory.
     assert [c["lockfile"] for c in tools.calls("osv-scanner")] == [NEW_LOCK]
@@ -336,7 +353,7 @@ def test_a_candidate_osv_does_not_pass_is_not_adopted(repo, tools, guarddog, cap
     assert lock(repo) == OLD_LOCK and not (repo / "uv.lock.preupgrade").exists()
     assert guarddog.scans() == []
     out = capsys.readouterr().out
-    assert "Candidate fails OSV/GHSA scan" in out and "restored" in out
+    assert "Candidate fails OSV/GHSA scan" in out and "uv.lock was not changed." in out
     assert NO_BUILD_NOTE not in out
 
 
@@ -345,7 +362,7 @@ def test_a_candidate_guarddog_blocks_is_not_adopted(repo, tools, guarddog, capsy
     guarddog.answer("bad", "1.0.1", clean_report("bad", risks=[risk("high")]))
     assert cli.main(["upgrade-safe"]) == 1
     assert lock(repo) == OLD_LOCK
-    assert "uv sync --all-groups" not in commands(tools)
+    assert not any(command.startswith("uv sync") for command in commands(tools))
     assert NO_BUILD_NOTE not in capsys.readouterr().out
 
 
@@ -365,7 +382,7 @@ def test_an_unfinished_candidate_is_not_adopted(repo, tools, guarddog, capsys):
 
 
 @pytest.mark.parametrize("exit", TOOL_FAILURES)
-def test_a_failed_resolution_restores_the_lock(repo, tools, guarddog, capfd, exit):
+def test_a_failed_resolution_leaves_the_lock(repo, tools, guarddog, capfd, exit):
     tools.on("uv", "lock --upgrade", write_lock="half-written\n", stdout="uv says why\n",
              exit=exit)
     assert cli.main(["upgrade-safe"]) == 1
@@ -376,7 +393,7 @@ def test_a_failed_resolution_restores_the_lock(repo, tools, guarddog, capfd, exi
     assert out.index("uv says why") < out.index(NO_BUILD_NOTE)
 
 
-def test_a_failed_export_restores_the_lock(repo, tools, guarddog, capsys):
+def test_a_failed_export_leaves_the_lock(repo, tools, guarddog, capsys):
     tools.on("uv", "lock --upgrade", write_lock=NEW_LOCK)
     tools.on("uv", "export", exit=2)
     assert cli.main(["upgrade-safe"]) == 1
@@ -384,7 +401,7 @@ def test_a_failed_export_restores_the_lock(repo, tools, guarddog, capsys):
     assert NO_BUILD_NOTE not in capsys.readouterr().out
 
 
-def test_an_interrupt_restores_the_lock(repo, tools, guarddog, monkeypatch, capsys):
+def test_an_interrupt_leaves_the_lock(repo, tools, guarddog, monkeypatch, capsys):
     candidate(tools, "a==1.0.1")
 
     def interrupted(*args):
@@ -397,7 +414,7 @@ def test_an_interrupt_restores_the_lock(repo, tools, guarddog, monkeypatch, caps
 
 
 @pytest.mark.parametrize("status, exit", [(1, 1), (2, 1), (75, 75), (130, 130)])
-def test_however_a_guarddog_sweep_fails_the_lock_is_restored(repo, tools, guarddog, monkeypatch,
+def test_however_a_guarddog_sweep_fails_the_lock_is_left(repo, tools, guarddog, monkeypatch,
                                                              status, exit, capsys):
     candidate(tools, "a==1.0.1")
     monkeypatch.setattr(cli.guarddog_cached, "main", lambda argv: status)
@@ -406,8 +423,8 @@ def test_however_a_guarddog_sweep_fails_the_lock_is_restored(repo, tools, guardd
     assert NO_BUILD_NOTE not in capsys.readouterr().out
 
 
-def test_a_terminated_upgrade_restores_the_lock(repo, tools, guarddog):
-    """SIGTERM to a real process: the lock comes back and the exit is 143."""
+def test_a_terminated_upgrade_leaves_the_lock(repo, tools, guarddog):
+    """SIGTERM to a real process: the lock is as it was and the exit is 143."""
     candidate(tools, "slow==1.0.1")
     guarddog.answer("slow", "1.0.1", clean_report("slow"), sleep=30)
     proc = subprocess.Popen([sys.executable, "-m", "supply_chain_guards.cli", "upgrade-safe"],

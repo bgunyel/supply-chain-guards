@@ -1008,6 +1008,8 @@ def render(label: str, entry: dict, verdict: str, rules: list[str]) -> str:
 
 #: What `told` holds for the sweep run inside it.
 _TOLD: ContextVar[list[sources.Source] | None] = ContextVar("told", default=None)
+#: Whether the working directory's old cache file is left where it is.
+_KEEP_LEGACY_CACHE: ContextVar[bool] = ContextVar("keep_legacy_cache", default=False)
 
 #: Said when nothing told this run which index and files the pins come from.
 NOT_CHECKED = ("Without --lock, which index and files each pin comes from was not "
@@ -1015,16 +1017,19 @@ NOT_CHECKED = ("Without --lock, which index and files each pin comes from was no
 
 
 @contextmanager
-def told(found: list[sources.Source]) -> Iterator[None]:
+def told(found: list[sources.Source], *, keep_legacy_cache: bool = False) -> Iterator[None]:
     """Have `main`, run inside, judge these entries rather than read its file.
 
     For a caller that has read the file and its lock already, and may have cut
-    the entries down, which no requirements file can say.
+    the entries down, which no requirements file can say. `keep_legacy_cache` is
+    for a caller that may change nothing in the working directory.
     """
     token = _TOLD.set(found)
+    kept = _KEEP_LEGACY_CACHE.set(keep_legacy_cache)
     try:
         yield
     finally:
+        _KEEP_LEGACY_CACHE.reset(kept)
         _TOLD.reset(token)
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1108,7 +1113,7 @@ def _sweep(argv: list[str]) -> int:
               f"{accepted['ignored']}.", flush=True)
     entries = cache["entries"]
 
-    if discard_legacy_cache():
+    if not _KEEP_LEGACY_CACHE.get() and discard_legacy_cache():
         print(f"Removed stale ./{LEGACY_CACHE_NAME} (predates structured results; "
               f"its packages will be re-scanned)", flush=True)
 

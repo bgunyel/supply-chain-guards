@@ -216,10 +216,10 @@ def test_a_release_that_was_a_git_source_at_the_base_is_new(pull_request, guardd
     assert guarddog.scans() == ["idna==1.0"]
 
 
-def test_a_termination_between_the_scans_restores_the_lock(repo, tools, guarddog):
+def test_a_termination_between_the_scans_leaves_the_lock(repo, tools, guarddog):
     """The sweep handles its own; outside it only the command's handler does."""
-    (repo / "uv.lock").write_text("old\n")
-    tools.on("uv", "lock --upgrade", write_lock="new\n")
+    (repo / "uv.lock").write_text("# old\n")
+    tools.on("uv", "lock --upgrade", write_lock="# new\n")
     tools.on("osv-scanner", "--lockfile", sleep=20)
     proc = subprocess.Popen([sys.executable, "-m", "supply_chain_guards.cli", "upgrade-safe"],
                             cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -231,7 +231,7 @@ def test_a_termination_between_the_scans_restores_the_lock(repo, tools, guarddog
     proc.send_signal(signal.SIGTERM)
     out = proc.communicate(timeout=15)[0]
     assert proc.returncode == 143, out
-    assert (repo / "uv.lock").read_text() == "old\n"
+    assert (repo / "uv.lock").read_text() == "# old\n"
     assert not (repo / "uv.lock.preupgrade").exists()
 
 
