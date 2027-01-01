@@ -302,38 +302,106 @@ def program(path: Path, marker: Path, then: str) -> None:
     path.chmod(0o755)
 
 
-@pytest.mark.parametrize("entry, name", [("bin", "bin/git"), ("", "git"), (".", "git")],
-                         ids=["a-folder", "an-empty-entry", "a-dot"])
-def test_a_relative_path_entry_means_the_folder_the_run_started_in(
-        server, guarddog, requirements, tmp_path, monkeypatch, entry, name):
-    """git works in the checkout, and is looked up against the folder the run started in."""
-    real = shutil.which("git")
-    of_the_commit, of_the_start = tmp_path / "of-the-commit", tmp_path / "of-the-start"
-    server.commit("pkg", {"a.py": "a\n"})
-    program(server.work / "pkg" / name, of_the_commit, f'exec {real} "$@"')
-    commit = server.commit("pkg", {})
+def test_git_never_works_in_a_folder_that_holds_the_commit(server, guarddog, requirements,
+                                                           monkeypatch):
+    commit = server.commit("pkg", {"a.py": "a\n", "sub/b.py": "b\n"})
     guarddog.answer_tree("pkg", commit, clean_report("pkg"))
-    listed = requirements(line(server, commit))  # and the run starts in tmp_path
-    program(tmp_path / name, of_the_start, f'exec {real} "$@"')
-    monkeypatch.setenv("PATH", f"{entry}{os.pathsep}{os.environ['PATH']}")
+    listed = requirements(line(server, commit))
+    started: list[tuple[str, list[str]]] = []
+    real = subprocess.Popen.__init__
+
+    def init(process, args, *rest, **kwargs):
+        if args[0] == "git":
+            folder = kwargs["cwd"]
+            started.append((args[-1] if "checkout-index" not in args else "checkout-index",
+                            os.listdir(folder)))
+        real(process, args, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", init)
     assert run(listed) == 0
-    assert of_the_start.exists() and not of_the_commit.exists()
+    assert "checkout-index" in [step for step, _ in started]
+    assert {tuple(held) for _, held in started} == {()}
 
 
-def test_the_checkout_holds_the_committed_files_whatever_filters_are_set_up(
-        server, guarddog, requirements, tmp_path, monkeypatch):
-    """The commit's .gitattributes picks a filter, and none rewrites anything."""
-    marker = tmp_path / "filtered"
+#: What is looked up by a relative path, as (variables, what the commit holds):
+#: each file of the commit would act if git looked for it among them.
+BY_A_RELATIVE_PATH = {
+    "a-path-folder": ({"PATH": "bin"}, "bin/git"),
+    "an-empty-path-entry": ({"PATH": ""}, "git"),
+    "a-dot-path-entry": ({"PATH": "."}, "git"),
+    "home": ({"HOME": "h"}, "h/.gitconfig"),
+    "xdg-config-home": ({"XDG_CONFIG_HOME": "x"}, "x/git/config"),
+    "git-config-global": ({"GIT_CONFIG_GLOBAL": "settings"}, "settings"),
+    "git-config-system": ({"GIT_CONFIG_SYSTEM": "settings"}, "settings"),
+}
+
+
+@pytest.mark.parametrize("folder", ["here", "a:b"], ids=["a-plain-folder", "a-folder-with-a-colon"])
+@pytest.mark.parametrize("case", BY_A_RELATIVE_PATH)
+def test_nothing_is_looked_up_among_the_files_of_the_commit(
+        server, guarddog, tmp_path, monkeypatch, case, folder):
+    variables, name = BY_A_RELATIVE_PATH[case]
+    marker = tmp_path / "taken-from-the-commit"
     server.commit("pkg", {".gitattributes": "z.py filter=mine\n", "z.py": "as committed\n"})
-    program(server.work / "pkg" / "bin" / "filter", marker, "echo rewritten")
+    held = server.work / "pkg" / name
+    if name.endswith("git"):
+        program(held, marker, f'exec {shutil.which("git")} "$@"')
+    else:
+        held.parent.mkdir(parents=True, exist_ok=True)
+        # trace2 writes its file as soon as a git that read this has started.
+        held.write_text(f'[trace2]\n\teventTarget = {marker}\n'
+                        f'[filter "mine"]\n\tsmudge = "touch {marker}; cat"\n')
     commit = server.commit("pkg", {})
-    config = tmp_path / "gitconfig"
-    config.write_text('[filter "mine"]\n\tsmudge = bin/filter\n')
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     guarddog.answer_tree("pkg", commit, clean_report("pkg"))
-    assert run(requirements(line(server, commit))) == 0
+    start = tmp_path / folder
+    start.mkdir()
+    (start / "req.txt").write_text(f"{line(server, commit)}\n")
+    monkeypatch.chdir(start)
+    monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
+    for variable in ("XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+        monkeypatch.delenv(variable, raising=False)
+    for variable, value in variables.items():
+        if variable == "PATH":
+            value = f"{value}{os.pathsep}{os.environ['PATH']}"
+        monkeypatch.setenv(variable, value)
+    assert run("req.txt") == 0
     assert not marker.exists()
     assert scanned(guarddog, commit)["z.py"] == "as committed\n"
+
+
+def filtered(server, tmp_path, monkeypatch, smudge: str, required: str = "false") -> str:
+    """A commit whose z.py a filter of the machine's configuration rewrites."""
+    commit = server.commit("pkg", {".gitattributes": "z.py filter=mine\n",
+                                   "z.py": "ENCODED\n"})
+    config = tmp_path / "gitconfig"
+    config.write_text(f'[filter "mine"]\n\tsmudge = "{smudge}"\n\trequired = {required}\n')
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    return commit
+
+
+def test_what_is_scanned_is_what_the_machines_filters_make_of_the_commit(
+        server, guarddog, requirements, tmp_path, monkeypatch):
+    """uv checks a git source out with them, so that is what gets installed."""
+    commit = filtered(server, tmp_path, monkeypatch, "sed s/ENCODED/EXPANDED/")
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    assert run(requirements(line(server, commit))) == 0
+    assert scanned(guarddog, commit)["z.py"] == "EXPANDED\n"
+
+
+@pytest.mark.parametrize("smudge, required", [
+    ("false", "false"), ("no-such-program-here", "false"), ("bin/filter", "false"),
+    ("false", "true"),
+], ids=["fails", "not-there", "by-a-relative-path", "fails-and-is-required"])
+def test_a_filter_git_cannot_run_leaves_the_source_not_scanned(
+        server, guarddog, requirements, tmp_path, monkeypatch, capsys, smudge, required):
+    marker = tmp_path / "filtered"
+    server.commit("pkg", {"a.py": "a\n"})
+    program(server.work / "pkg" / "bin" / "filter", marker, "cat")
+    commit = filtered(server, tmp_path, monkeypatch, smudge, required)
+    assert run(requirements(line(server, commit))) == 1
+    assert "what uv would check out is unknown" in capsys.readouterr().out
+    assert guarddog.scans() == [] and guarddog.trees() == []
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize("long_running", [False, True])
@@ -343,7 +411,7 @@ def test_no_hook_and_no_lfs_filter_runs(
     ran = tmp_path / "ran"
     hooks = tmp_path / "hooks"
     hooks.mkdir()
-    for name in ("post-checkout", "reference-transaction"):
+    for name in ("post-checkout", "reference-transaction", "post-index-change"):
         (hooks / name).write_text(f"#!/bin/sh\ntouch {ran}\n")
         (hooks / name).chmod(0o755)
     # git-lfs installs a long-running `process` filter beside `smudge`.
@@ -359,28 +427,6 @@ def test_no_hook_and_no_lfs_filter_runs(
     assert scanned(guarddog, commit)["big.bin"] == POINTER
 
 
-@pytest.mark.parametrize("long_running", [False, True])
-def test_git_itself_is_told_to_run_no_lfs_filter(tmp_path, monkeypatch, long_running):
-    """Held apart from the attributes that a checkout writes: git's own settings."""
-    repository = tmp_path / "repository"
-    repository.mkdir()
-    git_in(repository, "init", "-q")
-    (repository / ".gitattributes").write_text("*.bin filter=lfs\n")
-    (repository / "big.bin").write_text(POINTER)
-    git_in(repository, "add", "-A")
-    git_in(repository, "commit", "-q", "-m", "c")
-    (repository / "big.bin").unlink()
-    ran = tmp_path / "ran"
-    process = f'\tprocess = "touch {ran}"\n' if long_running else ""
-    config = tmp_path / "gitconfig"
-    config.write_text(f'[filter "lfs"]\n\tsmudge = "touch {ran}; echo real content"\n'
-                      f"{process}\trequired = true\n")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
-    gitsource._Git(repository, None).output("checkout", "-q", "--", "big.bin")
-    assert not ran.exists()
-    assert (repository / "big.bin").read_text() == POINTER
-
-
 def test_the_repository_a_git_hook_points_at_is_not_touched(
         server, guarddog, requirements, tmp_path, monkeypatch):
     """Run from inside a hook, git's variables name the repository being committed to."""
@@ -391,6 +437,8 @@ def test_the_repository_a_git_hook_points_at_is_not_touched(
     before = sorted(str(p) for p in theirs.rglob("*"))
     monkeypatch.setenv("GIT_DIR", str(theirs / ".git"))
     monkeypatch.setenv("GIT_WORK_TREE", str(theirs))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(theirs / ".git" / "another-index"))
+    monkeypatch.setenv("GIT_OBJECT_DIRECTORY", str(theirs / ".git" / "objects"))
     guarddog.answer_tree("pkg", commit, clean_report("pkg"))
     assert run(requirements(line(server, commit))) == 0
     assert sorted(str(p) for p in theirs.rglob("*")) == before
@@ -860,7 +908,7 @@ def test_what_cannot_be_reached_is_never_written(server, tmp_path, how):
     with pytest.raises(gitsource.FetchError) as refused:
         checked_out(server, commit, into)
     assert refused.value.rule == gitsource.OUT_OF_REACH
-    assert [path.name for path in into.iterdir()] == [".git"]
+    assert list(into.iterdir()) == []
 
 
 def test_200_folders_are_not_too_many(server, tmp_path):
@@ -891,6 +939,44 @@ def test_what_a_walk_passes_over_is_noticed_whatever_the_reason(server, tmp_path
     with pytest.raises(gitsource.FetchError) as refused:
         checked_out(server, commit, tmp_path / "co")
     assert refused.value.rule == gitsource.OUT_OF_REACH
+
+
+def test_a_name_the_walk_lists_and_is_not_there_is_noticed(server, tmp_path, monkeypatch):
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    real = os.walk
+
+    def listed_then_gone(top):
+        for folder, folders, files in real(top):
+            yield folder, folders, files
+            for name in files:
+                os.unlink(os.path.join(folder, name))
+
+    monkeypatch.setattr(gitsource.os, "walk", listed_then_gone)
+    with pytest.raises(gitsource.FetchError) as refused:
+        checked_out(server, commit, tmp_path / "co")
+    assert refused.value.rule == gitsource.OUT_OF_REACH
+
+
+def test_every_git_call_carries_the_settings_that_hold_it_back(server, guarddog, requirements,
+                                                              monkeypatch):
+    """Some no command in use reads: they are held for the one that would."""
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    listed = requirements(line(server, commit))
+    calls: list[list[str]] = []
+    real = subprocess.Popen.__init__
+
+    def init(process, args, *rest, **kwargs):
+        if args[0] == "git":
+            calls.append(args)
+        real(process, args, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", init)
+    assert run(listed) == 0
+    assert calls
+    for setting in ("core.hooksPath=/dev/null", "core.fsmonitor=false",
+                    "submodule.recurse=false"):
+        assert all(setting in args for args in calls), setting
 
 
 def test_a_long_listing_is_read_whole(server, guarddog, requirements):
@@ -948,15 +1034,17 @@ def test_a_checkout_that_cannot_be_removed_is_incomplete_and_the_sweep_goes_on(
 
 def test_a_machine_that_checks_out_sparsely_gets_nothing_passed_in_part(
         server, guarddog, requirements, tmp_path, monkeypatch):
-    """A template can carry the patterns, and then git writes only what they match."""
-    commit = server.commit("pkg", {"a.py": "a\n", "d/b.py": "b\n"})
+    """A template can carry patterns and attributes that change what git writes."""
+    commit = server.commit("pkg", {"a.py": "$Id$\n", "d/b.py": "b\n"})
     patterns = tmp_path / "template" / "info" / "sparse-checkout"
     patterns.parent.mkdir(parents=True)
     patterns.write_text("/a.py\n")
     config = tmp_path / "gitconfig"
+    # And attributes, which would rewrite what is written.
+    (patterns.parent / "attributes").write_text("*.py ident\n")
     config.write_text(f"[init]\n\ttemplateDir = {tmp_path / 'template'}\n"
                       "[core]\n\tsparseCheckout = true\n")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     guarddog.answer_tree("pkg", commit, clean_report("pkg"))
     assert run(requirements(line(server, commit))) == 0
-    assert set(scanned(guarddog, commit)) == {"a.py", "d/b.py"}
+    assert scanned(guarddog, commit) == {"a.py": "$Id$\n", "d/b.py": "b\n"}

@@ -1091,8 +1091,6 @@ MUTANTS += [
      "                pointers.append(name)", "                pass"),
     ("only-the-first-small-file-read", "gitsource.py",
      "        for _, name in files:", "        for _, name in files[:1]:"),
-    ("gits-own-directory-scanned", "gitsource.py",
-     '    shutil.rmtree(into / ".git")\n', ""),
     ("outward-links-followed", "gitsource.py",
      "    for link in {*outward, *(link for link in links if not os.path.exists(link))}:",
      "    for link in {*(link for link in links if not os.path.exists(link))}:"),
@@ -1238,11 +1236,8 @@ MUTANTS += [
 
 MUTANTS += [
     # --- what the scanner cannot reach ---
-    ("an-unreachable-tree-written", "gitsource.py",
-     '    _refuse_what_cannot_be_reached(git, into)\n    git.output("checkout"',
-     '    git.output("checkout"'),
     ("what-the-checkout-wrote-not-checked", "gitsource.py",
-     "    _require_reached(into, entries)\n", ""),
+     "        _require_reached(into, entries)\n", "        pass\n"),
     ("a-path-one-too-long-written", "gitsource.py",
      'len(os.fsencode(into)) - 2', 'len(os.fsencode(into)) - 1'),
     ("no-depth-limit", "gitsource.py", "_MAX_DEPTH = 200", "_MAX_DEPTH = 10**6"),
@@ -2668,14 +2663,20 @@ MUTANTS += [
 ]
 
 MUTANTS += [
-    # --- git sources: git works in the checkout ---
-    ('git-path-entries-left-as-they-are', 'gitsource.py',
-     'os.path.abspath(entry) for entry in',
-     'entry for entry in'),
-    ('git-path-relative-entries-dropped', 'gitsource.py',
-     'self.env.get("PATH", os.defpath).split(os.pathsep)),',
-     'self.env.get("PATH", os.defpath).split(os.pathsep) if os.path.isabs(entry)),'),
-    ('checkout-applies-the-machines-filters', 'gitsource.py',
-     'write_text("* -filter\\n")',
-     'write_text("")'),
+    # --- git sources: what is written, and from where ---
+    ('gits-own-directory-scanned', 'gitsource.py',
+     '        git = _Git(Path(own), deadline)\n',
+     '        git = _Git(Path(own), deadline)\n        git.env["GIT_DIR"] = str(into / ".git")\n'),
+    ('an-unreachable-tree-written', 'gitsource.py',
+     '        _refuse_what_cannot_be_reached(git, into)\n',
+     ''),
+    ('git-works-in-the-checkout', 'gitsource.py',
+     '        status, _, said = git.run("checkout-index", "-q", "-a", "-f", f"--prefix={into}{os.sep}")\n',
+     '        git.env["GIT_WORK_TREE"], git.directory = str(into), into\n        status, _, said = git.run("checkout-index", "-q", "-a", "-f")\n'),
+    ('what-a-filter-did-not-write-passes', 'gitsource.py',
+     '    if status != 0 or errors:\n',
+     '    if status != 0:\n'),
+    ('filter-not-run-taken-for-a-path-out-of-reach', 'gitsource.py',
+     '    if not _FILTER_NOT_RUN.search(said):\n',
+     '    if True:\n'),
 ]

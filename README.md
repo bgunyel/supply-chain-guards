@@ -422,10 +422,12 @@ export left out is not noticed.
 **A git source** is fetched over https or ssh only, at exactly the locked
 commit: no branch or tag is resolved. Nothing in it is built, installed or
 imported, nothing can prompt, and GuardDog runs on it inside its sandbox. Your
-git and ssh configuration serves the fetch as it serves uv, except that hooks,
-LFS and content filters are off: the files scanned are the committed ones. git
-works in the checkout, so a relative entry on `PATH` is taken from the folder the
-run started in. PyPI's metadata rules (`typosquatting`, `metadata_mismatch`
+git and ssh configuration serves the fetch as it serves uv, except that hooks
+and LFS are off. A content filter of your git configuration rewrites a file as it
+does where uv checks it out, so what is scanned is what gets installed; if git
+cannot run one, the source is not scanned. git never works in a folder that holds
+the commit, so nothing it looks up by a relative path is looked up there. PyPI's
+metadata rules (`typosquatting`, `metadata_mismatch`
 and others) need a PyPI release, so they do not run, and every run says so: a
 git scan is not a full scan.
 
@@ -482,7 +484,7 @@ it as `accepted unscanned`, not as clean.
 | `git-access-refused` | access refused, or the repository is private or does not exist | yes |
 | `git-submodule`, `git-lfs`, `git-outward-link` | content the checkout does not hold | yes |
 | `git-fetch-failed` | timeout, network, a commit the server does not have, anything else | no: run it again |
-| `git-scan-incomplete` | GuardDog ran out of time on the checkout, or failed, or the checkout could not be removed | no: run it again, with a longer `--scan-timeout` if need be |
+| `git-scan-incomplete` | GuardDog ran out of time on the checkout, or failed, or the checkout could not be removed, or git could not write a file as your configuration has it (a content filter it could not run) | no: run it again, with a longer `--scan-timeout` if need be, or repair the filter |
 | `git-path-unreachable` | a path too long or too deep for the scanner | no |
 | `git-source-refused` | not https or ssh, or not a full commit hash | no |
 | `source-unidentified` | no hash in `uv.lock` for an archive or another index's file, no lock to say what a path is, a path the export cannot carry, or a registry entry that is neither PyPI's release nor another index's | no |
