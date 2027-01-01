@@ -673,7 +673,7 @@ class _Walk:
             # up to an empty entry, and then in /etc.
             searched = (*takewhile(bool, system), "/etc")
             taken = next((path for path in (Path(folder) / "uv" / SETTINGS_FILE
-                                            for folder in searched) if path.is_file()), None)
+                                            for folder in searched) if os.path.isfile(path)), None)
         # What names a place is looked for in every file, and one uv passes over
         # is refused all the same: the smaller error. What decides the cache is
         # taken only from the files uv reads.

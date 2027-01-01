@@ -1237,7 +1237,7 @@ MUTANTS += [
 MUTANTS += [
     # --- what the scanner cannot reach ---
     ("what-the-checkout-wrote-not-checked", "gitsource.py",
-     "        _require_reached(into, entries)\n", "        pass\n"),
+     "    _require_reached(into, entries)\n", ""),
     ("a-path-one-too-long-written", "gitsource.py",
      'len(os.fsencode(into)) - 2', 'len(os.fsencode(into)) - 1'),
     ("no-depth-limit", "gitsource.py", "_MAX_DEPTH = 200", "_MAX_DEPTH = 10**6"),
@@ -2671,14 +2671,17 @@ MUTANTS += [
      '        _refuse_what_cannot_be_reached(git, into)\n',
      ''),
     ('git-works-in-the-checkout', 'gitsource.py',
-     '        status, _, said = git.run("checkout-index", "-q", "-a", "-f", f"--prefix={into}{os.sep}")\n',
-     '        git.env["GIT_WORK_TREE"], git.directory = str(into), into\n        status, _, said = git.run("checkout-index", "-q", "-a", "-f")\n'),
-    ('what-a-filter-did-not-write-passes', 'gitsource.py',
-     '    if status != 0 or errors:\n',
-     '    if status != 0:\n'),
-    ('filter-not-run-taken-for-a-path-out-of-reach', 'gitsource.py',
-     '    if not _FILTER_NOT_RUN.search(said):\n',
-     '    if True:\n'),
+     '        git.output("checkout-index", "-q", "-a", "-f", f"--prefix={into}{os.sep}")\n',
+     '        git.env["GIT_WORK_TREE"], git.directory = str(into), into\n        git.output("checkout-index", "-q", "-a", "-f")\n'),
+    ('end-of-writing-the-checkout-ignored', 'gitsource.py',
+     'git.output("checkout-index",',
+     'git.run("checkout-index",'),
+    ('end-of-reading-the-tree-ignored', 'gitsource.py',
+     'git.output("read-tree", head)',
+     'git.run("read-tree", head)'),
+    ('git-given-relative-path-entries', 'gitsource.py',
+     'filter(os.path.isabs,\n',
+     'filter(None,\n'),
 ]
 
 MUTANTS += [
@@ -2693,6 +2696,9 @@ MUTANTS += [
      'takewhile(bool, system)',
      'filter(None, system)'),
     ('system-file-that-is-not-there-taken', PRIVATE,
-     'for folder in searched) if path.is_file()), None)',
+     'for folder in searched) if os.path.isfile(path)), None)',
      'for folder in searched)), None)'),
+    ('system-folder-that-may-not-be-searched-stops-the-run', PRIVATE,
+     'if os.path.isfile(path)), None)',
+     'if path.is_file()), None)'),
 ]

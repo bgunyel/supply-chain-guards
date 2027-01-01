@@ -13,12 +13,13 @@ run, and uv is not asked to do any of that either.
 * No hooks, and every git call has a timeout that kills the whole group.
 * git never works in a folder that holds the commit. Its repository and the
   folder it runs in stand apart from the checkout, into which it writes by
-  path, so nothing it looks up by a relative path is looked up there.
+  path, so nothing it looks up by a relative path is looked up there. It is
+  given the absolute entries of PATH.
 * The machine's git configuration is otherwise left in place, so that a
-  credential helper or an ssh key that serves uv serves this too, and a content
-  filter rewrites a file here as it does where uv checks it out. A filter that
-  git could not run leaves what uv would check out unknown, and the source is
-  then reported as not scanned.
+  credential helper or an ssh key that serves uv serves this too. Its content
+  filters are applied, with git running outside the checkout: one that depends
+  on other files, or that fails, can give another result than where uv checks
+  the source out.
 
 What a checkout does not hold
 -----------------------------
@@ -86,11 +87,6 @@ ACCESS_REFUSED_MESSAGES = tuple(re.compile(message) for message in (
     r"you don't have permission to view it",
     r"The requested URL returned error: 403",
 ))
-
-#: What git says when it could not run a content filter. It ends with 0 where the
-#: filter is not required, and has then written the file as committed.
-_FILTER_NOT_RUN = re.compile(
-    r"^(?:error|fatal):.*(?:external filter|cannot run|cannot fork|cannot exec)", re.MULTILINE)
 
 #: What says that the server does not have, or will not give, the commit.
 MISSING_COMMIT_MESSAGES = ("not our ref", "unadvertised object")
@@ -168,6 +164,9 @@ class _Git:
             # Git's messages are read to tell a refusal from a failure.
             LC_ALL="C",
             LANGUAGE="C",
+            # A relative entry would be read from the folder git runs in.
+            PATH=os.pathsep.join(filter(os.path.isabs,
+                                        self.env.get("PATH", os.defpath).split(os.pathsep))),
         )
 
     def run(self, *args: str, stdin: bytes | None = None,
@@ -355,23 +354,6 @@ def _remove_links(checkout: Path) -> list[str]:
     return [os.path.relpath(link, checkout) for link in outward]
 
 
-def _require_written(status: int, said: str, into: Path,
-                     entries: list[tuple[bytes, bytes, bytes]]) -> None:
-    """Everything listed is there, as this machine's git writes it.
-
-    A filter that did not run is told of first, and what is missing for want of
-    a place that can be reached before whatever else git said.
-    """
-    errors = [line for line in said.splitlines() if line.startswith(("error:", "fatal:"))]
-    if not _FILTER_NOT_RUN.search(said):
-        _require_reached(into, entries)
-    if status != 0 or errors:
-        raise FetchError(SCAN_INCOMPLETE, (
-            "not scanned: git could not write every file as this machine's git "
-            "configuration has it, so what uv would check out is unknown: "
-            f"{scrub((errors or [said.strip()])[0])[:300]}"))
-
-
 def checkout(source: GitRef, into: Path, deadline: float | None) -> dict[str, str]:
     """Put the locked commit's files in `into`, and say what is not among them.
 
@@ -395,10 +377,10 @@ def checkout(source: GitRef, into: Path, deadline: float | None) -> dict[str, st
                              f"what was fetched is {head[:40]}, not the locked commit")
         # Written from outside: git reads the index, and `into` only by name.
         git.output("read-tree", head)
-        status, _, said = git.run("checkout-index", "-q", "-a", "-f", f"--prefix={into}{os.sep}")
+        git.output("checkout-index", "-q", "-a", "-f", f"--prefix={into}{os.sep}")
         entries = list(_entries(git, head))
         submodules, pointers = _tree(git, entries)
-    _require_written(status, said, into, entries)
+    _require_reached(into, entries)
     outward = _remove_links(into)
 
     not_scanned = {}

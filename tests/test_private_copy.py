@@ -1574,3 +1574,17 @@ def test_only_the_system_file_uv_reads_decides_the_cache(repo, tools, capsys, mo
         assert "sets cache-dir to the relative path cache" in refused(repo, tools, capsys)
     else:
         resolved(repo, tools)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches any folder")
+def test_a_system_folder_that_may_not_be_searched_holds_no_file(repo, tools, monkeypatch,
+                                                                tmp_path):
+    monkeypatch.delenv("UV_NO_SYSTEM_CONFIG")
+    closed = tmp_path / "closed"
+    closed.mkdir()
+    monkeypatch.setenv("XDG_CONFIG_DIRS", str(closed))
+    closed.chmod(0)
+    try:
+        resolved(repo, tools)
+    finally:
+        closed.chmod(0o755)

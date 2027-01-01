@@ -369,38 +369,65 @@ def test_nothing_is_looked_up_among_the_files_of_the_commit(
     assert scanned(guarddog, commit)["z.py"] == "as committed\n"
 
 
-def filtered(server, tmp_path, monkeypatch, smudge: str, required: str = "false") -> str:
+def filtered(server, tmp_path, monkeypatch, smudge: str) -> str:
     """A commit whose z.py a filter of the machine's configuration rewrites."""
     commit = server.commit("pkg", {".gitattributes": "z.py filter=mine\n",
                                    "z.py": "ENCODED\n"})
     config = tmp_path / "gitconfig"
-    config.write_text(f'[filter "mine"]\n\tsmudge = "{smudge}"\n\trequired = {required}\n')
+    config.write_text(f'[filter "mine"]\n\tsmudge = "{smudge}"\n')
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     return commit
 
 
-def test_what_is_scanned_is_what_the_machines_filters_make_of_the_commit(
+def test_the_machines_filters_are_applied_to_what_is_written(
         server, guarddog, requirements, tmp_path, monkeypatch):
-    """uv checks a git source out with them, so that is what gets installed."""
+    """As they are where uv checks a git source out."""
     commit = filtered(server, tmp_path, monkeypatch, "sed s/ENCODED/EXPANDED/")
     guarddog.answer_tree("pkg", commit, clean_report("pkg"))
     assert run(requirements(line(server, commit))) == 0
     assert scanned(guarddog, commit)["z.py"] == "EXPANDED\n"
 
 
-@pytest.mark.parametrize("smudge, required", [
-    ("false", "false"), ("no-such-program-here", "false"), ("bin/filter", "false"),
-    ("false", "true"),
-], ids=["fails", "not-there", "by-a-relative-path", "fails-and-is-required"])
-def test_a_filter_git_cannot_run_leaves_the_source_not_scanned(
-        server, guarddog, requirements, tmp_path, monkeypatch, capsys, smudge, required):
-    marker = tmp_path / "filtered"
-    server.commit("pkg", {"a.py": "a\n"})
-    program(server.work / "pkg" / "bin" / "filter", marker, "cat")
-    commit = filtered(server, tmp_path, monkeypatch, smudge, required)
+@pytest.mark.parametrize("smudge", ["false", "no-such-program-here"], ids=["fails", "not-there"])
+def test_a_filter_that_is_not_required_and_cannot_run_changes_nothing(
+        server, guarddog, requirements, tmp_path, monkeypatch, capsys, smudge):
+    """git writes the file as committed and ends well, and nothing else is read of it."""
+    commit = filtered(server, tmp_path, monkeypatch, smudge)
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    assert run(requirements(line(server, commit))) == 0
+    assert scanned(guarddog, commit)["z.py"] == "ENCODED\n"
+    assert smudge not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("step", ["read-tree", "checkout-index"])
+def test_a_git_that_ends_without_a_word_while_writing_is_a_failed_fetch(
+        server, guarddog, requirements, tmp_path, monkeypatch, capsys, step):
+    """As when it is killed: there is no line of error to go by."""
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    shim = tmp_path / "shim" / "git"
+    shim.parent.mkdir()
+    shim.write_text(f'#!/bin/sh\ncase " $* " in *" {step} "*) kill -9 $$ ;; esac\n'
+                    f'exec {shutil.which("git")} "$@"\n')
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim.parent}{os.pathsep}{os.environ['PATH']}")
     assert run(requirements(line(server, commit))) == 1
-    assert "what uv would check out is unknown" in capsys.readouterr().out
-    assert guarddog.scans() == [] and guarddog.trees() == []
+    assert f"git-fetch-failed: git {step} failed" in capsys.readouterr().out
+    assert guarddog.trees() == []
+
+
+def test_a_relative_path_entry_is_not_given_to_git(server, guarddog, requirements, tmp_path,
+                                                   monkeypatch):
+    """From the folder git runs in, ../.. is the temporary directory, which others share."""
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    monkeypatch.setenv("TMPDIR", str(temporary))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    marker = tmp_path / "taken-from-there"
+    program(temporary / "git", marker, f'exec {shutil.which("git")} "$@"')
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    monkeypatch.setenv("PATH", f"../..{os.pathsep}{os.environ['PATH']}")
+    assert run(requirements(line(server, commit))) == 0
     assert not marker.exists()
 
 
@@ -916,9 +943,9 @@ def test_200_folders_are_not_too_many(server, tmp_path):
 
 
 @pytest.mark.parametrize("what", ["a folder's path", "a name's end", "a link"])
-def test_what_was_written_out_of_reach_is_noticed_after_the_checkout(
+def test_what_git_cannot_write_is_a_failed_fetch(
         server, tmp_path, monkeypatch, what):
-    """Without the check before it, so that this one stands by itself."""
+    """Without the check before it, which would have named the path first."""
     monkeypatch.setattr(gitsource, "_refuse_what_cannot_be_reached", lambda git, into: None)
     into = tmp_path / "co"
     folders, leaf = parts_of(room_in(into) + 20)
@@ -928,7 +955,7 @@ def test_what_was_written_out_of_reach_is_noticed_after_the_checkout(
         folders, leaf = [*folders, "e" * 40], "f" * 200
     with pytest.raises(gitsource.FetchError) as refused:
         checked_out(server, commit_of(server, folders, leaf, mode), into)
-    assert refused.value.rule == gitsource.OUT_OF_REACH
+    assert refused.value.rule == gitsource.FETCH_FAILED
 
 
 def test_what_a_walk_passes_over_is_noticed_whatever_the_reason(server, tmp_path, monkeypatch):
