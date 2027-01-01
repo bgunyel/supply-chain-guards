@@ -52,8 +52,8 @@ does not understand blocks rather than passes**: an unrecognised severity
 is treated as blocking, and a report whose `risks` is missing, is not a
 list or holds anything but objects is INCOMPLETE rather than clean. A gate
 that stops understanding its input has to say so. Whichever field a report is
-refused for, the risks in it that can be read are kept and shown, and they
-block once the refusal is waived.
+refused for, the risks in it that can be read are kept and shown, so that
+waiving the refusal, where it can be waived, does not clear one that blocks.
 
 The verdict is computed when an entry is read, not when it is written, so
 changing `BLOCKING_SEVERITY` or accepting a finding re-decides every
@@ -600,7 +600,8 @@ def _download_failed(report: dict) -> bool:
 def _report_problem(report: dict) -> str | None:
     """Why a report is refused, if it is: the field that cannot be read.
 
-    A failed download is the one report allowed to lack `results` and `risks`.
+    A failed download is the one report allowed to lack `results` and `risks`:
+    its `errors` say why, and a shape problem beside them would only obscure it.
     """
     if not isinstance(report.get(ERRORS_KEY), dict):
         return f"{ERRORS_KEY!r} is missing or not an object"
@@ -702,11 +703,8 @@ def _scan_once(name: str, version: str | None,
         return {"issues": 0, "errors": {"guarddog-cached": "output was not an object"},
                 "risks": []}, None
 
-    # A failing scan reports no `results` and no `risks`: the keys are just
-    # ('package', 'issues', 'errors'). That is coherent, not corrupt, and the
-    # `errors` map already says what went wrong; reporting a shape problem
-    # there would replace GuardDog's real message with our own. Their absence
-    # is only suspicious when nothing explains it.
+    # GuardDog's own errors are kept wherever they can be read. A report whose
+    # `errors` cannot be is refused below, and only the wrapper's error is left.
     errors = report.get(ERRORS_KEY)
     errors = dict(errors) if isinstance(errors, dict) else {}
 

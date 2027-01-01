@@ -629,7 +629,7 @@ MUTANTS += [
 ]
 
 MUTANTS += [
-    # --- a report whose risks cannot be judged ---
+    # --- a refused report, and the risks it holds ---
     ("odd-risk-dropped-from-a-report", "guarddog_cached.py",
      "    problem = _report_problem(report)\n    if problem:\n",
      "    problem = _report_problem(report)\n"
