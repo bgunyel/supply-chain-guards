@@ -880,6 +880,7 @@ def test_guarddogs_headline_score_is_shown_and_decides_nothing(
 ODD_TACTICS = [
     (5, "5"), (0, "0"), (False, "False"), ([1], "[1]"), (["a", 1], "['a', 1]"),
     ("abc", "'abc'"), ({"a": "b"}, "{'a': 'b'}"),
+    (True, "True"), (1.5, "1.5"), ([None], "[None]"),
 ]
 
 
@@ -902,8 +903,8 @@ def test_odd_tactics_are_shown_and_decide_nothing_when_scanned_and_when_cached(
 
 @pytest.mark.parametrize("tactics, ending", [
     (["a", "b"], " · a, b"), ([], ""), (None, ""), ({}, ""), ("", ""),
-    # Not a character a terminal can be sent.
-    (["a\ud800"], " · a\\ud800"),
+    # Not characters a terminal can be sent: each half of a surrogate pair.
+    (["a\ud800"], " · a\\ud800"), (["a\udfff"], " · a\\udfff"),
 ])
 def test_tactics_are_listed_and_empty_ones_are_not(tactics, ending):
     entry = {"errors": {}, "risks": [{**risk("low"), "mitre_tactics": tactics}]}
@@ -915,8 +916,10 @@ def test_tactics_are_listed_and_empty_ones_are_not(tactics, ending):
 @pytest.mark.parametrize("severity, code", [("high", 1), ("low", 0)])
 @pytest.mark.parametrize("score, shown", [
     (["a", "b"], "['a', 'b']"), ("9/10", "'9/10'"), (7.2, "7.2"), (0, "0"),
+    (True, "True"), (False, "False"),
     # An object that names no label says nothing in the usual form.
     ({"score": 9}, "{'score': 9}"), ({"label": ""}, "{'label': ''}"),
+    ({"label": None}, "{'label': None}"), ({"label": 0}, "{'label': 0}"),
 ])
 def test_an_odd_cached_score_is_shown_and_decides_nothing(
         guarddog, requirements, capsys, score, shown, severity, code):

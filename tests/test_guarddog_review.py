@@ -108,7 +108,13 @@ def test_what_can_be_read_beside_an_odd_element_is_still_shown(odd):
     assert described(report) == [AT + " matched 'eval('" + UNREAD]
 
 
-@pytest.mark.parametrize("results", [[], ["eval("], "eval(", 5, True])
+#: Values of `results` itself that are not an object. The empty ones count too.
+ODD_RESULTS = [
+    [], ["eval("], ["exec("], "", "eval(", "exec(", 0, 1, 1.5, 5, True, False,
+]
+
+
+@pytest.mark.parametrize("results", ODD_RESULTS)
 def test_results_that_are_not_an_object_are_said_to_be_unreadable(results):
     report = finding_report("p", risk("high"), risk("low", rule="z", location=""))
     report["results"] = results
@@ -121,6 +127,7 @@ def test_results_that_are_not_an_object_are_said_to_be_unreadable(results):
     ([{"match": "eval("}, "junk"], [{"match": "eval("}, "other"]),
     ([{"match": "eval("}, "junk"], [{"match": "eval("}]),
     ([{"code": "a"}], [{"code": "b"}]),
+    (1.5, 1),
 ])
 def test_each_change_of_an_odd_value_changes_the_digest(before, after):
     assert digest(with_recorded(before)) != digest(with_recorded(after))
@@ -128,11 +135,11 @@ def test_each_change_of_an_odd_value_changes_the_digest(before, after):
 
 def test_each_change_of_results_that_are_not_an_object_changes_the_digest():
     report = finding_report("p", risk("high"))
-    digests = set()
-    for results in (["eval("], ["exec("], 5):
+    digests = {digest(report)}  # nothing recorded
+    for results in ODD_RESULTS:
         report["results"] = results
         digests.add(digest(report))
-    assert len(digests) == 3
+    assert len(digests) == len(ODD_RESULTS) + 1
 
 
 @pytest.mark.parametrize("flags", [(), ("--all",)])
@@ -196,6 +203,21 @@ def test_a_plain_string_is_shown_once_and_gets_no_notice(finding, recorded, line
     assert described(finding_report("p", finding, results={RULE: recorded})) == [line]
 
 
+#: Strings close to the description, "sends data out", and not equal to it.
+NEARLY_THE_DESCRIPTION = [
+    "sends data", "data out", "sends data out, and more", "Sends data out",
+    "sends  data out", "sends data out\n", " sends data out",
+]
+
+
+@pytest.mark.parametrize("recorded", NEARLY_THE_DESCRIPTION)
+def test_a_string_close_to_the_description_is_another_string(recorded):
+    assert described(with_recorded(recorded)) == [f"{AT} recorded {recorded!r}"]
+
+
+#: Matches that are empty, false or no string. Each is read as text, as before.
+UNUSUAL_MATCHES = ["", 0, False, 1.5, ["a"], {"a": "b"}]
+
 #: Reports whose recorded reviews must stand: a well-formed list, a string equal
 #: to the description and nothing recorded, each with the digest the code gave it
 #: before odd values and other strings counted.
@@ -205,6 +227,8 @@ REVIEWED_BEFORE = [
     (finding_report("p", BARE, results={"risk.bundled_binary": "ships   a\nbinary"}),
      "4e8843f6c4a03752"),
     (finding_report("p", risk("high")), "da07d9a655b774e6"),
+    (with_recorded([{"match": ""}]), "e8739fd9f1e809b4"),
+    (with_recorded([{"match": match} for match in UNUSUAL_MATCHES]), "48bdd450a0fce29e"),
 ]
 
 
@@ -214,9 +238,8 @@ def test_a_review_already_recorded_is_not_reopened(report, before):
 
 
 def test_a_string_other_than_the_description_counts_towards_the_digest():
-    digests = {digest(with_recorded(value))
-               for value in ("sends data out", "eval(", "exec(")}
-    assert len(digests) == 3
+    values = ["sends data out", "eval(", "exec(", *NEARLY_THE_DESCRIPTION]
+    assert len({digest(with_recorded(value)) for value in values}) == len(values)
 
 
 CUT = " (cut, see the report)"
