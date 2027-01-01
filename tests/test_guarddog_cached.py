@@ -1431,9 +1431,25 @@ def test_a_waiver_for_the_download_covers_a_retry_that_fails_the_same_way(
     ("no p 1.0", "no p 2", "no p 1.0; retried as 1: no p 2"),
     ("no p 1", "no p 1.0", "no p 1; retried as 1: no p 1.0"),
     ("no p 1.0", "no p 1.0.", "no p 1.0; retried as 1: no p 1.0."),
+    # Exactly: neither message may be a part of the other, at either end.
+    ("gone: killed", "gone", "gone: killed; retried as 1: gone"),
+    ("gone", "gone.", "gone; retried as 1: gone."),
+    ("tar: gone", "gone", "tar: gone; retried as 1: gone"),
+    ("gone", "tar: gone", "gone; retried as 1: tar: gone"),
+    # Nor is case or spacing set aside.
+    ("Gone", "gone", "Gone; retried as 1: gone"),
+    (" gone", "gone", " gone; retried as 1: gone"),
+    ("gone ", "gone", "gone ; retried as 1: gone"),
+    ("not found", "not  found", "not found; retried as 1: not  found"),
+    # Nor is any part of a long message or of one with several lines.
+    ("gone\nin a", "gone\nin b", "gone\nin a; retried as 1: gone\nin b"),
+    ("a\ngone", "b\ngone", "a\ngone; retried as 1: b\ngone"),
+    ("x" * 1000 + "a" + "x" * 1000, "x" * 1000 + "b" + "x" * 1000,
+     "x" * 1000 + "a" + "x" * 1000 + "; retried as 1: " + "x" * 1000 + "b" + "x" * 1000),
     # Not strings.
     (503, 503, "503"),
     (503, 504, "503; retried as 1: 504"),
+    (503, "503", "503; retried as 1: 503"),
     (None, "gone", "None; retried as 1: gone"),
     (["1.0"], ["1"], "['1.0']; retried as 1: ['1']"),
     ({"v": "1.0"}, "gone", "{'v': '1.0'}; retried as 1: gone"),
@@ -1457,6 +1473,15 @@ def test_a_nonzero_exit_of_both_attempts_is_shown_once_only_when_it_is_the_same(
     guarddog.answer("p", "1", neither_key("gone"), exit=second)
     assert run(requirements("p==1.0")) == 1
     assert f"      guarddog-cached: {shown}\n" in capsys.readouterr().out
+
+
+def test_an_empty_risk_of_a_failed_retry_blocks(guarddog, requirements, isolated_cache, capsys):
+    """Waiving both attempts' errors does not clear it."""
+    guarddog.answer("p", "1.0", neither_key("gone"))
+    guarddog.answer("p", "1", clean_report("p", errors={"rule-a": "boom"}, risks=[{}]))
+    waive(isolated_cache, {"p==1.0": ["download-package", "rule-a"]})
+    assert run(requirements("p==1.0")) == 1
+    assert "BLOCKED    p==1.0  (unnamed-risk)" in capsys.readouterr().out
 
 
 def test_an_empty_risk_blocks(guarddog, requirements, capsys):
