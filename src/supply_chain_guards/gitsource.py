@@ -11,8 +11,15 @@ run, and uv is not asked to do any of that either.
 * Nothing can prompt: git has no terminal or askpass, ssh runs in batch mode,
   and each git call is in a session of its own, with no terminal to open.
 * No hooks, and every git call has a timeout that kills the whole group.
+* git never works in a folder that holds the commit. Its repository and the
+  folder it runs in stand apart from the checkout, into which it writes by
+  path, so nothing it looks up by a relative path is looked up there. It is
+  given the absolute entries of PATH.
 * The machine's git configuration is otherwise left in place, so that a
-  credential helper or an ssh key that serves uv serves this too.
+  credential helper or an ssh key that serves uv serves this too. Its content
+  filters are applied, with git running outside the checkout: one that depends
+  on other files, or that fails, can give another result than where uv checks
+  the source out.
 
 What a checkout does not hold
 -----------------------------
@@ -23,9 +30,9 @@ GuardDog follows a link to a file and would read this machine's files.
 
 What the scanner cannot reach
 -----------------------------
-git writes a checkout by relative path; GuardDog walks it by absolute path,
-and passes over in silence what it cannot open. So a path too long for that is
-code on the disk that is never read. A commit that lists one, or one too deep
+GuardDog walks a checkout by absolute path, and passes over in silence what it
+cannot open or what was never written. So a path too long for that is code that
+is never read. A commit that lists one, or one too deep
 to walk and remove, is refused before anything is written, and after the
 checkout everything listed must be there to be walked.
 """
@@ -34,7 +41,6 @@ from __future__ import annotations
 import os
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import tempfile
@@ -136,14 +142,18 @@ def _kill(proc: subprocess.Popen) -> None:
 
 
 class _Git:
-    """git in one directory, with nothing able to prompt and every call limited."""
+    """git with a repository of its own, nothing able to prompt, every call limited."""
 
-    def __init__(self, directory: Path, deadline: float | None):
-        self.directory = directory
+    def __init__(self, own: Path, deadline: float | None):
+        #: Where git runs, and its work tree: nothing is ever written there.
+        self.directory = own / "work"
+        self.directory.mkdir()
         self.deadline = deadline
         self.env = {key: value for key, value in os.environ.items()
                     if key not in _REPOSITORY_VARIABLES}
         self.env.update(
+            GIT_DIR=str(own / "repository"),
+            GIT_WORK_TREE=str(self.directory),
             GIT_ALLOW_PROTOCOL=":".join(GIT_SCHEMES),
             GIT_TERMINAL_PROMPT="0",
             GIT_ASKPASS="",
@@ -154,6 +164,9 @@ class _Git:
             # Git's messages are read to tell a refusal from a failure.
             LC_ALL="C",
             LANGUAGE="C",
+            # A relative entry would be read from the folder git runs in.
+            PATH=os.pathsep.join(filter(os.path.isabs,
+                                        self.env.get("PATH", os.defpath).split(os.pathsep))),
         )
 
     def run(self, *args: str, stdin: bytes | None = None,
@@ -348,25 +361,25 @@ def checkout(source: GitRef, into: Path, deadline: float | None) -> dict[str, st
     FetchError when there is nothing to scan.
     """
     into.mkdir(parents=True)
-    git = _Git(into, deadline)
-    # An empty template: none of the machine's hooks are copied in.
-    git.output("init", "-q", "--template=")
-    git.use_batch_mode_ssh()
-    status, _, err = git.run("fetch", "-q", "--depth", "1", "--no-tags",
-                             "--", source.url, source.commit)
-    if status != 0:
-        raise _fetch_error(err, source.secrets)
-    _refuse_what_cannot_be_reached(git, into)
-    git.output("checkout", "-q", "--detach", "FETCH_HEAD")
-    head = git.output("rev-parse", "--verify", "HEAD").decode().strip()
-    if head != source.commit:
-        raise FetchError(FETCH_FAILED,
-                         f"what was fetched is {head[:40]}, not the locked commit")
-
-    entries = list(_entries(git, "HEAD"))
-    submodules, pointers = _tree(git, entries)
-    # GuardDog reads hidden directories too, and this one is git's own.
-    shutil.rmtree(into / ".git")
+    with tempfile.TemporaryDirectory(prefix="guarddog-cached-git-own-") as own:
+        git = _Git(Path(own), deadline)
+        # An empty template: none of the machine's hooks are copied in.
+        git.output("init", "-q", "--template=")
+        git.use_batch_mode_ssh()
+        status, _, err = git.run("fetch", "-q", "--depth", "1", "--no-tags",
+                                 "--", source.url, source.commit)
+        if status != 0:
+            raise _fetch_error(err, source.secrets)
+        _refuse_what_cannot_be_reached(git, into)
+        head = git.output("rev-parse", "--verify", "FETCH_HEAD^{commit}").decode().strip()
+        if head != source.commit:
+            raise FetchError(FETCH_FAILED,
+                             f"what was fetched is {head[:40]}, not the locked commit")
+        # Written from outside: git reads the index, and `into` only by name.
+        git.output("read-tree", head)
+        git.output("checkout-index", "-q", "-a", "-f", f"--prefix={into}{os.sep}")
+        entries = list(_entries(git, head))
+        submodules, pointers = _tree(git, entries)
     _require_reached(into, entries)
     outward = _remove_links(into)
 

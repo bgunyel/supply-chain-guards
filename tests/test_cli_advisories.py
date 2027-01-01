@@ -21,7 +21,7 @@ import pytest
 
 from conftest import clean_report, risk, within
 from supply_chain_guards import cli
-from test_cli import OSV_ARGS, candidate, git, repo, toml_lock  # noqa: F401  (repo is a fixture)
+from test_cli import OSV_ARGS, candidate, git, osv_args, repo, toml_lock  # noqa: F401  (repo is a fixture)
 
 TODAY = datetime.now(timezone.utc).date()
 DAY = timedelta(days=1)
@@ -238,7 +238,7 @@ def test_with_the_file_osv_runs_once_for_a_report(repo, tools, guarddog, command
     finds(tools, pillow())
     accept(repo, entry())
     assert cli.main([command]) == 0
-    assert [c["args"] for c in tools.calls("osv-scanner")] == [[*OSV_ARGS, "--format=json"]]
+    assert osv_args(command, tools) == [[*OSV_ARGS, "--format=json"]]
 
 
 @pytest.mark.parametrize("command", OSV_COMMANDS)
@@ -804,7 +804,7 @@ def test_with_no_file_osv_reports_for_itself(repo, tools, guarddog, capsys, comm
     clean_candidate(tools, guarddog)
     (repo / "supply-chain").write_text("not a folder\n")
     assert cli.main([command]) == 0
-    assert [c["args"] for c in tools.calls("osv-scanner")] == [OSV_ARGS]
+    assert osv_args(command, tools) == [OSV_ARGS]
     assert not any("accept" in line.lower() for line in output(capsys))
 
 

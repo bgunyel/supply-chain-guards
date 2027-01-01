@@ -665,10 +665,15 @@ def run(path, *flags):
     return gc.main(["guarddog-cached", *flags, str(path)])
 
 
-def waive(cache_dir, waivers: dict[str, list[str]]) -> None:
+def write_accepted(cache_dir, content: bytes) -> None:
     cache_dir.mkdir(parents=True, exist_ok=True)
-    (cache_dir / "accepted.json").write_text(json.dumps(
-        {"schema": 1, "accepted": {pin: {"rules": rules} for pin, rules in waivers.items()}}))
+    (cache_dir / "accepted.json").write_bytes(content)
+
+
+def waive(cache_dir, waivers: dict[str, list[str]]) -> None:
+    write_accepted(cache_dir, json.dumps(
+        {"schema": 1, "accepted": {pin: {"rules": rules} for pin, rules in waivers.items()}}
+    ).encode())
 
 
 def test_a_clean_sweep_passes_and_the_second_run_scans_nothing(guarddog, requirements, capsys):
@@ -924,6 +929,129 @@ def test_a_withdrawn_waiver_blocks_again_without_rescanning(
     (isolated_cache / "accepted.json").unlink()
     assert run(path) == 1
     assert guarddog.scans() == ["bad==1.0"]
+
+
+#: A waiver that clears `bad==1.0`, wherever the rest of the file lets it.
+WAIVER = {"bad==1.0": {"rules": ["threat-network-exfiltration"]}}
+
+
+@pytest.mark.parametrize("schema", [
+    {"schema": 99}, {"schema": 0}, {"schema": "1"}, {"schema": None}, {}])
+def test_a_waiver_under_another_schema_or_none_clears_nothing(
+        guarddog, requirements, isolated_cache, capsys, schema):
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    write_accepted(isolated_cache, json.dumps({**schema, "accepted": WAIVER}).encode())
+    assert run(requirements("bad==1.0")) == 1
+    assert "BLOCKED    bad==1.0" in capsys.readouterr().out
+
+
+def said_of_waivers(out: str) -> list[str]:
+    return [line for line in out.splitlines() if "Waivers are not applied" in line]
+
+
+#: A waiver file that cannot be used, and what the run says is wrong with it.
+UNUSABLE = {
+    "another schema": (b'{"schema": 99, "accepted": {}}', 'its "schema" is 99, and 1 is expected'),
+    "schema as text": (b'{"schema": "1", "accepted": {}}',
+                       'its "schema" is "1", and 1 is expected'),
+    "null schema": (b'{"schema": null, "accepted": {}}',
+                    'its "schema" is null, and 1 is expected'),
+    "no schema": (b'{"accepted": {}}', 'it has no "schema", and 1 is expected'),
+    "another schema and shape": (b'{"schema": 99, "accepted": []}',
+                                 'its "schema" is 99, and 1 is expected'),
+    "not JSON": (b"nope", "it is not JSON (Expecting value: line 1 column 1"),
+    "empty": (b"", "it is not JSON (Expecting value: line 1 column 1"),
+    "not an object": (b"[]", "it is not a JSON object"),
+    "accepted a list": (b'{"schema": 1, "accepted": []}', 'it has no "accepted" object'),
+    "no accepted": (b'{"schema": 1}', 'it has no "accepted" object'),
+    "not UTF-8": (b'{"schema": 1, "accepted": {"a==1.0": {"note": "\xff"}}}',
+                  "it is not UTF-8 text"),
+    "nested too deeply": (b"[" * 100_000, "it is nested too deeply to read"),
+}
+
+
+@pytest.mark.parametrize("content, reason", UNUSABLE.values(), ids=UNUSABLE)
+def test_an_ignored_waiver_file_is_named_once_with_the_reason(
+        guarddog, requirements, isolated_cache, capsys, content, reason):
+    """Also when every package is clean, and the exit stays 0."""
+    guarddog.answer("a", "1.0", clean_report("a"))
+    guarddog.answer("b", "2.0", clean_report("b"))
+    write_accepted(isolated_cache, content)
+    assert run(requirements("a==1.0", "b==2.0")) == 0
+    [said] = said_of_waivers(capsys.readouterr().out)
+    assert f"{isolated_cache / 'accepted.json'} is ignored: {reason}" in said
+    assert (isolated_cache / "accepted.json").read_bytes() == content
+
+
+def test_the_waiver_file_is_read_as_utf8_under_any_locale(
+        guarddog, requirements, isolated_cache):
+    """A note need not be ASCII, and `read_text()` defaults to the locale's encoding."""
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    noted = {pin: {**record, "note": "read — harmless"} for pin, record in WAIVER.items()}
+    write_accepted(isolated_cache, json.dumps(
+        {"schema": 1, "accepted": noted}, ensure_ascii=False).encode())
+    ascii_locale = {"LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0",
+                    # What the sweep prints is not ASCII either.
+                    "PYTHONIOENCODING": "utf-8"}
+    proc = subprocess.run([sys.executable, "-m", "supply_chain_guards.guarddog_cached",
+                           str(requirements("bad==1.0"))], capture_output=True,
+                          encoding="utf-8", env={**os.environ, **ascii_locale})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def directory_in_its_place(path):
+    path.mkdir()
+
+
+def dangling_link(path):
+    path.symlink_to(path.parent / "gone.json")
+
+
+@pytest.mark.parametrize("make, reason", [
+    (directory_in_its_place, "it cannot be read (Is a directory)"),
+    (dangling_link, "it is a link to a file that is not there"),
+])
+def test_a_waiver_file_that_cannot_be_opened_is_named(
+        guarddog, requirements, isolated_cache, capsys, make, reason):
+    guarddog.answer("a", "1.0", clean_report("a"))
+    isolated_cache.mkdir(parents=True)
+    make(isolated_cache / "accepted.json")
+    assert run(requirements("a==1.0")) == 0
+    [said] = said_of_waivers(capsys.readouterr().out)
+    assert f"{isolated_cache / 'accepted.json'} is ignored: {reason}" in said
+
+
+def test_an_ignored_waiver_file_is_not_offered_for_a_new_waiver(
+        guarddog, requirements, isolated_cache, capsys):
+    """Adding to it would change nothing, and invites editing its `schema` unread."""
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    write_accepted(isolated_cache, json.dumps({"schema": 99, "accepted": WAIVER}).encode())
+    assert run(requirements("bad==1.0")) == 1
+    out = capsys.readouterr().out
+    assert len(said_of_waivers(out)) == 1
+    assert "adding it to" not in out
+    assert "Read the matched code before accepting one" in out
+
+
+def test_with_no_waiver_file_nothing_is_said_of_one_and_it_is_named_for_a_waiver(
+        guarddog, requirements, isolated_cache, capsys):
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    assert run(requirements("bad==1.0")) == 1
+    out = capsys.readouterr().out
+    assert said_of_waivers(out) == []
+    assert (f"Accept a reviewed finding by adding it to {isolated_cache / 'accepted.json'}"
+            in out)
+
+
+@pytest.mark.parametrize("pin, status", [("bad==1.0", 0), ("other==1.0", 1)])
+def test_a_waiver_file_that_is_used_is_not_said_to_be_ignored(
+        guarddog, requirements, isolated_cache, capsys, pin, status):
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    waive(isolated_cache, {pin: ["threat-network-exfiltration"]})
+    assert run(requirements("bad==1.0")) == status
+    out = capsys.readouterr().out
+    assert said_of_waivers(out) == []
+    assert ("adding it to" in out) == bool(status)
 
 
 #: What a repository could commit to pass a package with a high-severity risk.

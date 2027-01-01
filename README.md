@@ -4,7 +4,8 @@ A supply-chain gate for Python repositories that lock their dependencies with
 uv. Before a dependency upgrade is adopted, every package in the candidate
 `uv.lock` is checked against known advisories ([OSV](https://osv.dev)) and
 read by [GuardDog](https://github.com/DataDog/guarddog)'s static analysis;
-the upgrade is kept only if both pass, and `uv.lock` is restored otherwise.
+both read it in a private copy of the project, and `uv.lock` is replaced only
+if both pass.
 
 GuardDog results are cached machine-wide, keyed on what was scanned (a
 package version, or a git commit) and the GuardDog version, so what was scanned
@@ -24,7 +25,7 @@ It comes in three parts:
 Once per machine, with GuardDog and osv-scanner beside it:
 
 ```bash
-uv tool install git+https://github.com/bgunyel/supply-chain-guards@supply-chain-guards--v0.2.0
+uv tool install git+https://github.com/bgunyel/supply-chain-guards@supply-chain-guards--v0.3.0
 uv tool install guarddog
 brew install osv-scanner   # or a release binary from github.com/google/osv-scanner
 ```
@@ -41,7 +42,7 @@ In the root of a repository with a `uv.lock`:
 | `supply-chain-guards audit` | OSV/GHSA advisories against the committed `uv.lock`, less those [accepted](#accepting-an-advisory) |
 | `supply-chain-guards scan` | GuardDog on every package in `uv.lock`, through the cache |
 | `supply-chain-guards verify` | `audit`, then `scan` |
-| `supply-chain-guards upgrade-safe` | Resolve an upgrade with builds turned off, run both scans on the candidate, adopt it only if both pass |
+| `supply-chain-guards upgrade-safe` | [Resolve and scan an upgrade in a private copy](#how-upgrade-safe-works), with builds turned off, and replace `uv.lock` only if both scans pass |
 | `supply-chain-guards upgrade` | Upgrade to releases older than 7 days, with no scan |
 
 `scan`, `verify` and `upgrade-safe` take `--time-budget SECONDS`, which stops
@@ -58,12 +59,10 @@ Exit codes: 0 passed; 1 the gate failed or a step it needs failed; 2 the
 command cannot run here; 75 unfinished; 130 interrupted; 143 terminated. The
 exit codes of osv-scanner and uv are not passed on: a finding and a tool that
 failed are both 1. When osv-scanner ends with neither 0 nor 1, the output says
-that the scan did not finish cleanly. Every ending of `upgrade-safe`
-except a pass leaves `uv.lock` as it was, with two exceptions. If `uv sync`
-fails, or is interrupted or terminated, after the new lock is adopted, the new
-lock stays. A run that is killed outright, or whose terminal closes, restores
-nothing: `uv.lock` may then hold the unscanned candidate, with the lock from
-before it in `uv.lock.preupgrade`.
+that the scan did not finish cleanly. Every ending of `upgrade-safe` before
+the new lock is adopted leaves `uv.lock` as it was, a kill and a closed
+terminal included: until then nothing writes it. If `uv sync` fails, or is
+interrupted or terminated, after the adoption, the new lock stays.
 
 A repository's Makefile can keep its targets as thin wrappers:
 
@@ -73,6 +72,80 @@ scan:         ; supply-chain-guards scan
 verify:       ; supply-chain-guards verify
 upgrade-safe: ; supply-chain-guards upgrade-safe
 ```
+
+### How `upgrade-safe` works
+
+1. It copies what uv needs to resolve into a new folder in the temporary
+   directory, that only you can open: `pyproject.toml`, `uv.lock`, `uv.toml`,
+   `.python-version` and `.python-versions`, what uv reads of each workspace
+   member and each path dependency inside the repository, and the wheels and
+   archives given by a relative path.
+2. It locks the copy with `uv --project <copy> lock --upgrade --no-build
+   --binary`, and runs both scans on the result. The repository's `uv.lock` stays
+   the old one for as long as this takes. Every tool is started in the
+   repository, as `uv lock` there would be, and is told where the copy is: uv by
+   `--project`, the scanners by the path of its lock. So what is decided by that
+   folder means what it did: a version manager's shim on `PATH` picks the same
+   uv, osv-scanner, GuardDog and Python, and uv reads a relative path in
+   `.python-version` or in your own, or the `home` of an environment, as before.
+   uv writes nothing in the repository. `UV_PROJECT_ENVIRONMENT` names the
+   repository's environment (`.venv`, or the one you set it to), which the copy
+   does not have, and `PROJECT_ROOT` names the copy, for uv only.
+   `UV_PROJECT` and `UV_WORKING_DIR` are not passed on to it. An empty
+   `uv.toml` and `pyproject.toml` above the copy keep uv from reading anything
+   planted higher up. A `.guarddog-cache.json` in the repository, which `scan`
+   and `verify` remove, is left there.
+3. When both scans have passed, it compares the repository with what it copied.
+   If `uv.lock` or another copied file has changed, is gone or has become a
+   link, or a `uv.toml`, a `.python-version` or a workspace member has appeared,
+   it adopts nothing, names it and exits 1. Completed scans are cached, so
+   another run is short. Settings outside the repository are not compared.
+4. It writes the scanned candidate to a new file beside `uv.lock`, reads the
+   files once more, `uv.lock` last and without starting uv, and renames the new
+   file over `uv.lock`, which keeps its permissions: a reader sees the old file
+   or the new one. This needs the repository's folder to be writable. What is
+   left open is that last reading and the rename: an edit made to a file after
+   it was read there is not seen.
+5. It runs `uv sync --all-groups --locked` in the repository. A plain `uv sync`
+   would rewrite a lock that does not fit the project, with versions no scan
+   has read. If the sync fails, the new lock stays and the run exits 1: fix
+   what uv reports and run the same command again, or, if the lock does not
+   fit, run `upgrade-safe` again. Do not run `uv lock`, even where uv advises it.
+
+The copy is removed however the run ends, except when it is killed or its
+terminal closes: it may then stay in the temporary directory, never in the
+repository. A run killed while it replaces `uv.lock` can leave a file named
+`uv.lock.upgrade-safe-` and 16 hex digits beside the old lock. The next run
+says so, never reads it and does not delete it: you can.
+
+### What `upgrade-safe` refuses
+
+The copy has to resolve to what the repository itself would. Where that is not
+certain, `upgrade-safe` exits 2 before anything is resolved, names what stands
+in the way, and changes nothing. Each of these, but for the first, could work
+with earlier versions:
+
+| Refused | The way out |
+|---|---|
+| `uv.lock` is a link | make it a file |
+| a path that leads outside the repository, by `..` or through a link: a path dependency, a workspace member, an absolute `exclude` pattern, a `file://` or bare-path reference | bring the package into the repository, or depend on it from an index, git or a URL |
+| an absolute path back into the repository, a workspace's `members` or `exclude` pattern included | write it relative; in a `[project]` requirement, as `name @ file:///${PROJECT_ROOT}/path` |
+| a local package folder (`find-links`) or a local index (a folder or a `file://` URL), inside the repository too, set in the project, in your or the system's `uv.toml`, in `UV_CONFIG_FILE` or in `UV_FIND_LINKS`, `UV_INDEX`, `UV_DEFAULT_INDEX`, `UV_INDEX_URL` or `UV_EXTRA_INDEX_URL` | serve it over http or https, or depend on each wheel by path. A package locked from a local folder has no hash, so an upgrade that took one never passed |
+| a relative path in an environment variable uv reads: `UV_CACHE_DIR`, `UV_CONFIG_FILE`, `UV_PYTHON` (a version or a name is no path), `UV_PYTHON_INSTALL_DIR`, `UV_PYTHON_CACHE_DIR`, `UV_PYTHON_BIN_DIR`, `UV_PYTHON_SEARCH_PATH`, `UV_PYTHON_DOWNLOADS_JSON_URL`, `UV_CREDENTIALS_DIR`, `NETRC`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SSL_CLIENT_CERT`, `HOME`, `CONDA_PREFIX`, `XDG_CONFIG_DIRS` | make it absolute, or unset it |
+| the `cache-dir` uv goes by is a relative path (`~` and `$HOME` are relative to uv), and neither `UV_CACHE_DIR` nor `UV_NO_CACHE` is set: uv would write its cache in the repository | make it absolute, or set `UV_CACHE_DIR` |
+| a `${PROJECT_ROOT}` reference while `PROJECT_ROOT` is set to anything but the repository's root, a link to it included: uv would expand it to that, as written | unset it |
+| `UV_FROZEN` is on: `uv lock --upgrade` then resolves nothing and reports success, so earlier versions said that they had updated a lock they had not | unset it |
+| a `uv.toml`, or a `pyproject.toml` with `[tool.uv]`, above the repository, that uv would read | give the project a `[tool.uv]` table, even an empty one |
+| uv would take a folder above the repository as the workspace root, by what its `pyproject.toml` says or by what `uv workspace dir` says | exclude the repository from that workspace, or give it a `[tool.uv.workspace]` of its own |
+| `UV_PROJECT` or `UV_WORKING_DIR` leads to another folder than the repository's root | unset it |
+| the temporary directory lies inside the repository | set `TMPDIR` to a folder outside it |
+| the project, a member or a path dependency [needs a build](#what-upgrade-safe-will-not-build) for its metadata | state the metadata in `[[tool.uv.dependency-metadata]]`, or make it static |
+| a folder that `members` match, with no `pyproject.toml` and a file somewhere in it, that `uv workspace list` does not say uv passes over (or a uv too old to have that command) | add it to `exclude`, or remove it |
+| such a folder that the copy would hold files in: it holds a link to a member, which uv does not count as a file and the copy makes a real folder | add it to `exclude` |
+| a file uv needs cannot be copied: unreadable, not a file, or a `pyproject.toml` that is not TOML; a variable in a path or `file://` reference other than `${PROJECT_ROOT}` | repair it |
+
+Anything named `uv.lock.preupgrade` also stops it, as before: versions before
+this one left that file when a run did not finish.
 
 ### Accepting an advisory
 
@@ -168,7 +241,7 @@ To read the metadata of a package that has no wheel and no static metadata, uv
 builds it, and a build runs the package's own code. So `upgrade-safe` resolves
 with `uv lock --upgrade --no-build --binary`, which builds no dependency from an
 index, a git repository or a source archive. One that would need it is refused,
-before either scan and with `uv.lock` restored:
+before either scan and with `uv.lock` untouched:
 
 - a release from an index that has no wheel, only a source archive, even where
   its metadata is static or stated in `[[tool.uv.dependency-metadata]]`;
@@ -180,10 +253,28 @@ before either scan and with `uv.lock` restored:
 uv's message names the package. No setting lets `upgrade-safe` build a
 dependency from an index or git.
 
-**Local directories depend on uv's version.** A path dependency that is not
-editable is refused like those above. For the rest, where the version or
-dependencies are `dynamic` and, for your project and its workspace members,
-there is a `[build-system]`:
+**Your own folders are refused by `upgrade-safe` itself**, with exit 2, before
+uv runs. A build can read any file, so no copy is known to hold what it needs.
+That is your project, its workspace members and path dependencies that are
+folders, where:
+
+- `dynamic` names `version`, `dependencies`, `optional-dependencies` or
+  `requires-python`, with or without a `[build-system]`, as a version read from
+  a source file or from git tags is;
+- a requirement in `dependencies` or `optional-dependencies` is one uv cannot
+  read, such as `name @ ./folder`, or the dependencies are only in
+  `[tool.poetry]`;
+- a path dependency has no static metadata at all, such as one with only a
+  `setup.py`.
+
+Other `dynamic` fields, such as `readme`, are fine. So is a package whose
+metadata `[[tool.uv.dependency-metadata]]` states, with its `name` and a
+`version` (its own version where that is static, and the only entry for the
+name where it is not): uv then builds nothing.
+
+This holds on every uv version. uv's own choice varies, so it is not relied on.
+`uv lock --no-build` with a `dynamic` version or dependencies and, for your
+project and its workspace members, a `[build-system]`:
 
 | uv | your project and workspace members | editable path dependency |
 |---|---|---|
@@ -191,11 +282,8 @@ there is a `[build-system]`:
 | 0.11.14 to 0.12.19 | refused | refused |
 | 0.12.20 and later (measured to 0.12.24) | built | refused |
 
-Neither scan reads any of this code, on any version: your project and its
-members are left out, and a path dependency that is not a member is INCOMPLETE.
-Such a build also installs its build requirements and runs them, and they are
-not in `uv.lock`, so neither scan reads those either. `upgrade-safe` does not
-check uv's version.
+On 0.12.24 such a build in a copy that lacks a file it reads can lock without
+the dependency and say nothing.
 
 **When a newer release is source-only and an older one has a wheel, uv takes
 the older one and does not say that it passed over the newer.** An upgrade can
@@ -335,7 +423,11 @@ export left out is not noticed.
 commit: no branch or tag is resolved. Nothing in it is built, installed or
 imported, nothing can prompt, and GuardDog runs on it inside its sandbox. Your
 git and ssh configuration serves the fetch as it serves uv, except that hooks
-and LFS are off. PyPI's metadata rules (`typosquatting`, `metadata_mismatch`
+and LFS are off. The content filters of your git configuration are applied, with
+git running outside the checkout: one that depends on other files, or that fails,
+can give another result than where uv checks the source out. git never works in a
+folder that holds the commit, so nothing it looks up by a relative path is looked
+up there, and it is given the absolute entries of `PATH`. PyPI's metadata rules (`typosquatting`, `metadata_mismatch`
 and others) need a PyPI release, so they do not run, and every run says so: a
 git scan is not a full scan.
 
@@ -410,7 +502,7 @@ dependency is `git-access-refused` there.
 ```yaml
 jobs:
   supply-chain:
-    uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.2.0
+    uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.3.0
 ```
 
 OSV reads the whole lock on every run. GuardDog reads, on a pull request,
@@ -447,7 +539,7 @@ on:
 
 jobs:
   supply-chain:
-    uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.2.0
+    uses: bgunyel/supply-chain-guards/.github/workflows/supply-chain.yml@supply-chain-guards--v0.3.0
 ```
 
 The run finds; fixing is `supply-chain-guards upgrade-safe` on the next
@@ -524,15 +616,21 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-1622 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+2363 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
-network and no access to the real cache. The two that depend on what uv does
-when told to build nothing run the real `uv`, offline and with a cache and
-settings of their own. A mutation check plants 740
+network beyond the machine and no access to the real cache. The 70 that depend
+on what uv does, when told to build nothing and when run in the private copy,
+run the real `uv`, with a cache and settings of their own. Those that tell which
+Python uv takes need two minor versions of Python on the machine, and are
+skipped, saying so, where there is one. A mutation check plants 926
 known defects in the code and the workflow, one at a time, and requires the
 tests to catch each one: to run, and to fail. Both run on every push to a
 `dev-NN` branch and every pull request into one or into main, and the gate
-itself runs on this repository's own lock.
+itself runs on this repository's own lock. In CI the suite is one job and the
+mutation check a matrix of jobs that run side by side, each planting its own
+share of the defects (`scripts/mutate.py --share INDEX/TOTAL`; without a share
+it plants them all). A last job, `tests`, passes only when the suite and every
+share did.
 
 ## Requirements
 

@@ -7,25 +7,31 @@ ask for fails, whether or not the machine has one, and the first three are
 replaced on PATH by small scripts that do what a test's plan tells them to and
 log every call, so a test can assert what was run as well as what came out.
 `git` is the real one: a git server is a directory of bare repositories behind
-a fake `ssh`. In test_cli_build.py `uv` is the real one too, put ahead of the
-fake by the test that asks for it.
+a fake `ssh`. In test_cli_build.py and test_private_copy_uv.py `uv` is the real
+one too, put ahead of the fake by the test that asks for it.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
+import threading
+import zipfile
 from contextlib import contextmanager
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from packaging.utils import canonicalize_name
 
-from supply_chain_guards import gitsource
+from supply_chain_guards import cli, gitsource
 
 #: Exits that all mean "failed": what a tool returns for a finding, for a wrong
 #: call or an error of its own, and -9, which is `subprocess`'s way of saying
@@ -91,17 +97,27 @@ else:
 leave(item.get("exit", 0))
 """
 
-# A generic stand-in for `uv` and `osv-scanner`: it logs its arguments, the
-# working directory's uv.lock and the file that --lockfile names, then does what
-# the plan says for the first plan key that prefixes its arguments.
+# A generic stand-in for `uv` and `osv-scanner`: it logs its arguments, where it
+# ran, the uv.lock it works on, the file that --lockfile names and the variables
+# that say where uv works, then does what the plan says for the first plan key
+# that prefixes its arguments. `--color` and `--project` are logged apart from
+# the arguments, and the lock is the project's, as with uv.
 FAKE_TOOL = LEAVE + """\
 import json, shutil, time
 tool = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
-lock = os.path.join(os.getcwd(), "uv.lock")
-named = next((a.split("=", 1)[1] for a in args if a.startswith("--lockfile=")), None)
+where = {}
+while args[:1] and args[0] in ("--color", "--directory", "--project"):
+    where[args[0][2:]], args = args[1], args[2:]
+lock = os.path.join(where.get("project") or os.getcwd(), "uv.lock")
+# As osv-scanner reads it: nothing before a first colon means the rest is the path.
+named = next((a.split("=", 1)[1].removeprefix(":") for a in args
+              if a.startswith("--lockfile=")), None)
 with open(os.environ["FAKE_TOOL_LOG"], "a") as log:
-    log.write(json.dumps({"tool": tool, "args": args,
+    env = {name: os.environ.get(name) for name in
+           ("UV_PROJECT", "UV_WORKING_DIR", "UV_PYTHON", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT",
+            "PROJECT_ROOT")}
+    log.write(json.dumps({"tool": tool, "args": args, "cwd": os.getcwd(), "env": env, **where,
                           "lock": open(lock, errors="replace").read() if os.path.exists(lock) else None,
                           "lockfile": open(named).read() if named else None}) + "\\n")
 plan = json.load(open(os.environ["FAKE_TOOL_PLAN"])).get(tool, {})
@@ -114,10 +130,17 @@ for prefix, action in plan.items():
             os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
             open(out, "w").write(action["write_output"])
         if "stdout" in action:
-            sys.stdout.write(action["stdout"])
+            # "{project}" stands for the folder asked about: uv prints whole paths.
+            sys.stdout.write(action["stdout"].replace("{project}", os.path.dirname(lock)))
         if "stderr" in action:
             sys.stderr.write(action["stderr"])
         time.sleep(action.get("sleep", 0))
+        if "write_late" in action:  # as a uv that goes on after its caller has gone
+            marker, content = action["write_late"]
+            try:
+                open(lock, "w").write(content)
+            finally:
+                open(marker, "w").write("done")
         leave(action.get("exit", 0))
 sys.exit(0)
 """
@@ -178,6 +201,27 @@ def isolated_cache(tmp_path, monkeypatch):
     return cache_home / "guarddog-cached"
 
 
+@pytest.fixture
+def temporary(tmp_path, monkeypatch) -> Path:
+    """The temporary directory of the run, to see what is left in it."""
+    folder = tmp_path / "temporary"
+    folder.mkdir()
+    monkeypatch.setenv("TMPDIR", str(folder))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    return folder
+
+
+def logged(log: Path) -> list:
+    """What a fake has logged, one entry to a line.
+
+    Tests read while a fake is writing, so a line that has not ended yet is left
+    out: it is there at the next look.
+    """
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text().split("\n")[:-1]]
+
+
 class FakeGuardDog:
     """A `guarddog` on PATH that answers from a plan and logs its calls."""
 
@@ -229,16 +273,13 @@ class FakeGuardDog:
 
     def scans(self) -> list[str]:
         """`name==version` for every scan run so far, in order."""
-        if not self.log_path.exists():
-            return []
-        calls = [json.loads(line) for line in self.log_path.read_text().splitlines()]
+        calls = logged(self.log_path)
         return [f"{c[2]}=={c[4]}" for c in calls
                 if c[:2] == ["pypi", "scan"] and c[3] == "--version"]
 
     def trees(self) -> list[dict]:
         """Every directory scanned: its arguments, top folder and files."""
-        log = Path(f"{self.log_path}.trees")
-        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return logged(Path(f"{self.log_path}.trees"))
 
 
 FAKE_SSH = """\
@@ -329,8 +370,7 @@ class GitServer:
         git_in(self.work / name, "push", "-q", "--force", "--tags", str(bare), "HEAD:main")
 
     def fetches(self) -> list[dict]:
-        log = self.bin / "log.jsonl"
-        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return logged(self.bin / "log.jsonl")
 
 
 @pytest.fixture
@@ -364,15 +404,129 @@ class FakeTools:
         self._save()
 
     def calls(self, tool: str | None = None) -> list[dict]:
-        if not self.log_path.exists():
-            return []
-        calls = [json.loads(line) for line in self.log_path.read_text().splitlines()]
-        return [c for c in calls if tool is None or c["tool"] == tool]
+        return [c for c in logged(self.log_path) if tool is None or c["tool"] == tool]
 
 
 @pytest.fixture
 def tools(tmp_path, guarddog, monkeypatch):
     return FakeTools(tmp_path, guarddog.bin, monkeypatch)
+
+
+#: Found while the module is imported: each test puts a stand-in for `uv` ahead
+#: of it on PATH.
+REAL_UV = shutil.which("uv")
+
+
+@pytest.fixture
+def real_uv(tmp_path, tools, monkeypatch) -> str:
+    """The real `uv` on PATH ahead of the fake, reading nothing of this machine's.
+
+    No settings, cache, index or download of the machine's: the interpreters it
+    has are the one thing left to find, where CI installs them included. They are
+    never to be written to, which a sync could: see `own_environment_only`.
+    """
+    assert REAL_UV, "this test needs uv on PATH"
+    for variable in [name for name in os.environ if name.startswith("UV_")]:
+        if variable != "UV_PYTHON_INSTALL_DIR":
+            monkeypatch.delenv(variable)
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    # XDG_CONFIG_HOME, where a user's uv.toml is, is already the test's own.
+    monkeypatch.setenv("UV_NO_SYSTEM_CONFIG", "1")
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "uv-cache"))
+    monkeypatch.setenv("UV_PYTHON_DOWNLOADS", "never")
+    uv_bin = tmp_path / "real-uv"
+    uv_bin.mkdir()
+    (uv_bin / "uv").symlink_to(REAL_UV)
+    monkeypatch.setenv("PATH", f"{uv_bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(cli, "run", own_environment_only(cli.run, tmp_path))
+    return REAL_UV
+
+
+def own_environment_only(run, root: Path):
+    """`run`, but no `uv sync` except into a virtual environment under `root`.
+
+    A sync takes a folder with an interpreter and no pyvenv.cfg for that
+    interpreter's own installation, and uninstalls from it what the lock does
+    not name: from the machine's Python, when a test makes such a folder.
+    """
+    def guarded(*argv: str, **kwargs):
+        if argv[:2] == ("uv", "sync"):
+            chosen = Path(os.environ.get("UV_PROJECT_ENVIRONMENT") or ".venv").resolve()
+            assert chosen.is_relative_to(root.resolve()) and (
+                not chosen.exists() or (chosen / "pyvenv.cfg").is_file()), (
+                f"this test would let uv sync into {chosen}, which may not be its own")
+        return run(*argv, **kwargs)
+
+    return guarded
+
+
+def wheel(folder: Path, name: str, version: str) -> Path:
+    """A wheel of one empty module, with no dependencies."""
+    module = name.replace("-", "_")
+    info = f"{module}-{version}.dist-info"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{module}-{version}-py3-none-any.whl"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(f"{module}.py", "")
+        archive.writestr(f"{info}/METADATA",
+                         f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+        archive.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\n"
+                                          "Tag: py3-none-any\n")
+        archive.writestr(f"{info}/RECORD", "")
+    return path
+
+
+@pytest.fixture
+def local_index(tmp_path):
+    """A package index on 127.0.0.1; call it with names and versions to add."""
+    root = tmp_path / "index"
+    root.mkdir()
+
+    class Quiet(SimpleHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Quiet, directory=str(root)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def publish(name: str, version: str) -> str:
+        wheel(root / "files", name, version)
+        links = "".join(
+            f'<a href="../../files/{path.name}#sha256='
+            f'{hashlib.sha256(path.read_bytes()).hexdigest()}">{path.name}</a>\n'
+            for path in sorted((root / "files").glob(f"{name.replace('-', '_')}-*")))
+        (root / "simple" / name).mkdir(parents=True, exist_ok=True)
+        (root / "simple" / name / "index.html").write_text(links)
+        return f"http://127.0.0.1:{server.server_port}/simple"
+
+    yield publish
+    server.shutdown()
+    server.server_close()
+
+
+def snapshot(root: Path) -> dict[str, tuple]:
+    """Every entry under `root`: what it is, its bytes or target, and its mode."""
+    found = {}
+    for folder, folders, names in os.walk(root):
+        for name in [*folders, *names]:
+            path = Path(folder, name)
+            mode = stat.S_IMODE(os.lstat(path).st_mode)
+            if path.is_symlink():
+                content = ("link", os.readlink(path))
+            elif path.is_dir():
+                content = ("folder",)
+            else:
+                content = ("file", path.read_bytes() if mode & 0o400 else b"")
+            found[path.relative_to(root).as_posix()] = (*content, mode)
+    return found
+
+
+def write(root: Path, content: dict[str, str]) -> None:
+    """Write these files under `root`, making their folders."""
+    for name, text in content.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
 
 
 def pypi_wheels(name: str, version: str) -> str:

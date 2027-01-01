@@ -132,6 +132,11 @@ there is no exact thing to accept, or fetching it is unsafe, or running again
 may read it (a failed fetch, a git scan that did not finish), or the scanner
 cannot reach what was written, the rule cannot be waived at all
 (`NOT_WAIVABLE`).
+
+A file is used only if its `schema` is `ACCEPTED_SCHEMA`: one with another, or
+with none, waives nothing, since its records may not mean what they would here.
+The run says so of that file and of any other it cannot use, and what it finds
+wrong. That fails no sweep by itself, and the file is left as it is.
 """
 from __future__ import annotations
 
@@ -490,17 +495,42 @@ def save_report(name: str, version: str | None, guarddog_version: str, report: d
 
 # --- accepted findings ---------------------------------------------------
 
+def _ignored(reason: str) -> dict:
+    """A waiver file that is there and waives nothing, and why."""
+    return {"accepted": {}, "ignored": reason}
+
+
 def load_accepted() -> dict:
+    """The waivers in `accepted.json`, under `accepted`.
+
+    `ignored` is None, unless there is a file and nothing in it can be used:
+    then it says why, so that the run can tell that from having no file.
+    """
     path = accepted_path()
-    if not path.exists():
-        return {"schema": ACCEPTED_SCHEMA, "accepted": {}}
     try:
-        data = json.loads(path.read_text())
-    except (json.JSONDecodeError, OSError):
-        return {"schema": ACCEPTED_SCHEMA, "accepted": {}}
-    if not isinstance(data, dict) or not isinstance(data.get("accepted"), dict):
-        return {"schema": ACCEPTED_SCHEMA, "accepted": {}}
-    return data
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if path.is_symlink():
+            return _ignored("it is a link to a file that is not there")
+        return {"accepted": {}, "ignored": None}
+    except OSError as exc:
+        return _ignored(f"it cannot be read ({exc.strerror})")
+    except UnicodeDecodeError:
+        return _ignored("it is not UTF-8 text")
+    except ValueError as exc:
+        return _ignored(f"it is not JSON ({exc})")
+    except RecursionError:
+        return _ignored("it is nested too deeply to read")
+    if not isinstance(data, dict):
+        return _ignored("it is not a JSON object")
+    # Before the shape: another schema may well have another one.
+    if data.get("schema") != ACCEPTED_SCHEMA:
+        found = (f'its "schema" is {json.dumps(data["schema"])}' if "schema" in data
+                 else 'it has no "schema"')
+        return _ignored(f"{found}, and {ACCEPTED_SCHEMA} is expected")
+    if not isinstance(data.get("accepted"), dict):
+        return _ignored('it has no "accepted" object')
+    return {"accepted": data["accepted"], "ignored": None}
 
 
 def waived_rules(accepted: dict, name: str, version: str | None = None) -> set[str]:
@@ -978,6 +1008,8 @@ def render(label: str, entry: dict, verdict: str, rules: list[str]) -> str:
 
 #: What `told` holds for the sweep run inside it.
 _TOLD: ContextVar[list[sources.Source] | None] = ContextVar("told", default=None)
+#: Whether the working directory's old cache file is left where it is.
+_KEEP_LEGACY_CACHE: ContextVar[bool] = ContextVar("keep_legacy_cache", default=False)
 
 #: Said when nothing told this run which index and files the pins come from.
 NOT_CHECKED = ("Without --lock, which index and files each pin comes from was not "
@@ -985,16 +1017,19 @@ NOT_CHECKED = ("Without --lock, which index and files each pin comes from was no
 
 
 @contextmanager
-def told(found: list[sources.Source]) -> Iterator[None]:
+def told(found: list[sources.Source], *, keep_legacy_cache: bool = False) -> Iterator[None]:
     """Have `main`, run inside, judge these entries rather than read its file.
 
     For a caller that has read the file and its lock already, and may have cut
-    the entries down, which no requirements file can say.
+    the entries down, which no requirements file can say. `keep_legacy_cache` is
+    for a caller that may change nothing in the working directory.
     """
     token = _TOLD.set(found)
+    kept = _KEEP_LEGACY_CACHE.set(keep_legacy_cache)
     try:
         yield
     finally:
+        _KEEP_LEGACY_CACHE.reset(kept)
         _TOLD.reset(token)
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1073,9 +1108,12 @@ def _sweep(argv: list[str]) -> int:
     guarddog_version = get_guarddog_version()
     cache = load_cache()
     accepted = load_accepted()
+    if accepted["ignored"]:
+        print(f"⚠ Waivers are not applied: {accepted_path()} is ignored: "
+              f"{accepted['ignored']}.", flush=True)
     entries = cache["entries"]
 
-    if discard_legacy_cache():
+    if not _KEEP_LEGACY_CACHE.get() and discard_legacy_cache():
         print(f"Removed stale ./{LEGACY_CACHE_NAME} (predates structured results; "
               f"its packages will be re-scanned)", flush=True)
 
@@ -1174,7 +1212,10 @@ def _sweep(argv: list[str]) -> int:
             # path that is not there.
             if report.exists():
                 print(f"  {'':10s} matched code: {report}")
-        print(f"\nAccept a reviewed finding by adding it to {accepted_path()}")
+        print()
+        # An ignored file waives nothing, whatever is added to it.
+        if not accepted["ignored"]:
+            print(f"Accept a reviewed finding by adding it to {accepted_path()}")
         print("Read the matched code before accepting one: the cache stores "
               "where a rule fired, not what it fired on.")
         # A definite failure outranks an unfinished run: something here is

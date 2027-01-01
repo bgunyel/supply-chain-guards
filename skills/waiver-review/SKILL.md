@@ -99,7 +99,7 @@ may be uv's own doing, from a marker that rules out every wheel.
 A waiver for any rule in the table above names that rule under the source's
 key, and every later run still says the source was accepted without being
 scanned. There is no ledger entry for it: `accepted.json` holds the decision,
-so put the reason in its `note`.
+so put the reason in its `note`, and write it as step 7 says.
 
 ### 2. Read the stored report
 
@@ -203,6 +203,13 @@ name — and the extra fields are for the next human to read:
 }
 ```
 
+A file that is already there is used only if it is UTF-8 JSON with `"schema": 1`
+and an `accepted` object. Otherwise it waives nothing, and a scan says
+`Waivers are not applied` and why. Do not add to such a file, replace it or set
+its `schema` to 1 on your own: it holds somebody's decisions, and under another
+schema they may not mean what they would here. Show the user the reason and the
+file, and ask.
+
 Then record the review:
 
 ```bash
@@ -224,12 +231,16 @@ supply-chain-guards scan
 
 The waived finding must still be **reported** and must no longer **block**.
 If it vanishes from the output entirely, something is hiding findings rather
-than waiving them — stop and investigate. If it still blocks, the waiver key or the
-rule name is wrong: the key is the one the scan prints, with no GuardDog version, and
-the name must be either the `threat_rule` or the rolled-up `risk.*` name
-exactly as the report spells it. Prefer the `threat_rule` — the `risk.*` name
-waives every rule that rolls up into it, which is a wider decision than the
-one you made.
+than waiving them — stop and investigate.
+
+If it still blocks, look first for `Waivers are not applied` near the top of the
+output: the whole file is then ignored, whatever its records say. If your edit
+is what broke it, mend the edit; otherwise see step 7. With no such line, the
+waiver key or the rule name is wrong: the key is the one the scan prints, with no
+GuardDog version, and the name must be either the `threat_rule` or the rolled-up
+`risk.*` name exactly as the report spells it. Prefer the `threat_rule` — the
+`risk.*` name waives every rule that rolls up into it, which is a wider decision
+than the one you made.
 
 Re-run `guarddog-review` and confirm the entry is no longer awaiting review.
 
