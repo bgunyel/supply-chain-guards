@@ -753,10 +753,11 @@ def _same_failure(first: object, second: object, version: str, alternative: str)
 def _with_failed_retry(first: dict, retried: dict, version: str, alternative: str) -> dict:
     """The first attempt's entry, with what a retry that also failed adds to it.
 
-    All of it, even from a retry that could not get the release either: it may
-    have failed in another way, been killed or been refused, and a waiver for
-    the first attempt's error must not pass the package with that unseen. The
-    risks are the retry's alone, since a first attempt that is retried has none.
+    Its errors and its risks, even from a retry that could not get the release
+    either: it may have failed in another way, been killed or been refused, and
+    a waiver for the first attempt's error must not pass the package with that
+    unseen. The risks are the retry's alone, since a first attempt that is
+    retried has none.
     """
     errors = dict(first["errors"])
     for rule, message in retried["errors"].items():

@@ -743,9 +743,11 @@ MUTANTS += [
      "    if report is not None and not _scan_filled_in(report):",
      "    if report is not None and RESULTS_KEY not in report and report.get(RISKS_KEY) is None:"),
     ("errors-that-are-no-object-explain-a-failed-download", "guarddog_cached.py",
-     "    if not isinstance(report.get(ERRORS_KEY), dict):\n",
-     "    if not isinstance(report.get(ERRORS_KEY), dict) and (\n"
-     "            _scan_filled_in(report) or not report.get(ERRORS_KEY)):\n"),
+     "            else:\n                entry = _with_failed_retry",
+     "            elif (retried_report is None or _scan_filled_in(retried_report)\n"
+     "                  or isinstance(retried_report.get(ERRORS_KEY), dict)\n"
+     "                  or not retried_report.get(ERRORS_KEY)):\n"
+     "                entry = _with_failed_retry"),
     ("results-of-the-wrong-type-read-if-not-empty", "guarddog_cached.py",
      "not isinstance(report.get(RESULTS_KEY), dict):\n        return f",
      "not isinstance(report.get(RESULTS_KEY), dict) and not report.get(RESULTS_KEY):\n"
