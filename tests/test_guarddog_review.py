@@ -35,6 +35,7 @@ def test_the_subject_carries_the_text_each_rule_matched():
     assert gr.review_subject(report) == [{
         "rule": "threat-runtime-obfuscation", "severity": "high", "location": "a.py:9",
         "matched": ["eval("], "detail": "sends data out",
+        "unread": [{"match": "eval("}, {"match": "eval("}, {"match": None}, "junk"],
     }]
 
 
@@ -70,6 +71,191 @@ def test_any_change_to_what_was_seen_changes_the_digest(change):
     before = gr.subject_digest(gr.review_subject(report))
     change(report)
     assert gr.subject_digest(gr.review_subject(report)) != before
+
+
+RULE = "threat-network-exfiltration"
+AT = f"{RULE} [high] at pkg/net.py:12"
+UNREAD = " — matched text could not be read, see the report"
+
+
+def with_recorded(value) -> dict:
+    return finding_report("p", risk("high"), results={RULE: value})
+
+
+def described(report: dict) -> list[str]:
+    return gr.describe(gr.review_subject(report))
+
+
+def digest(report: dict) -> str:
+    return gr.subject_digest(gr.review_subject(report))
+
+
+#: Recorded values that are neither a list of matches nor a plain string.
+ODD_RECORDED = [
+    5, 0, True, False, 1.5, ["eval("], {"match": "eval("}, [{"code": "eval(x)"}],
+    [{"match": None}], [None], [[]],
+]
+
+
+@pytest.mark.parametrize("value", ODD_RECORDED)
+def test_a_recorded_value_that_cannot_be_read_is_said_to_be(value):
+    assert described(with_recorded(value)) == [AT + UNREAD]
+
+
+@pytest.mark.parametrize("odd", ["junk", None, {}, {"code": "x"}, {"match": None}])
+def test_what_can_be_read_beside_an_odd_element_is_still_shown(odd):
+    report = with_recorded([{"match": "eval("}, odd])
+    assert described(report) == [AT + " matched 'eval('" + UNREAD]
+
+
+@pytest.mark.parametrize("results", [[], ["eval("], "eval(", 5, True])
+def test_results_that_are_not_an_object_are_said_to_be_unreadable(results):
+    report = finding_report("p", risk("high"), risk("low", rule="z", location=""))
+    report["results"] = results
+    assert described(report) == [
+        AT + UNREAD, "z [low] — sends data out" + UNREAD]
+
+
+@pytest.mark.parametrize("before, after", [
+    (5, 6), (1, True), (["eval("], ["exec("]), ({"match": "a"}, {"match": "b"}),
+    ([{"match": "eval("}, "junk"], [{"match": "eval("}, "other"]),
+    ([{"match": "eval("}, "junk"], [{"match": "eval("}]),
+    ([{"code": "a"}], [{"code": "b"}]),
+])
+def test_each_change_of_an_odd_value_changes_the_digest(before, after):
+    assert digest(with_recorded(before)) != digest(with_recorded(after))
+
+
+def test_each_change_of_results_that_are_not_an_object_changes_the_digest():
+    report = finding_report("p", risk("high"))
+    digests = set()
+    for results in (["eval("], ["exec("], 5):
+        report["results"] = results
+        digests.add(digest(report))
+    assert len(digests) == 3
+
+
+@pytest.mark.parametrize("flags", [(), ("--all",)])
+@pytest.mark.parametrize("results", [{RULE: 5}, {RULE: True}, ["eval("]])
+def test_an_odd_value_keeps_no_report_from_being_listed(capsys, results, flags):
+    report = finding_report("p", risk("high"))
+    report["results"] = results
+    store("p", "1.0", report)
+    store("q", "1.0", finding_report("q", risk("high"), results={RULE: [{"match": "post("}]}))
+    assert gr.main(["guarddog-review", *flags]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert f"      {AT}{UNREAD}" in lines
+    assert f"      {AT} matched 'post('" in lines
+
+
+NOTHING = " — no matched text was recorded, see the report"
+BARE = {"name": "risk.bundled_binary", "severity": "medium",
+        "threat_description": "ships   a\nbinary"}
+
+
+@pytest.mark.parametrize("results", [
+    {}, None, {"other": [{"match": "x"}]},
+    *({RULE: nothing} for nothing in (None, {}, [], "")),
+])
+def test_a_located_finding_with_nothing_recorded_says_so(results):
+    report = finding_report("p", risk("high"))
+    report["results"] = results
+    assert described(report) == [AT + NOTHING]
+
+
+def test_a_report_with_no_results_says_so_of_its_located_findings():
+    report = finding_report("p", risk("high"))
+    del report["results"]
+    assert described(report) == [AT + NOTHING]
+
+
+@pytest.mark.parametrize("finding", [
+    risk("high"), risk("high", location=""),
+    {**risk("high", location=""), "file_path": "setup.py"},
+])
+def test_a_file_path_alone_locates_a_finding(finding):
+    located = bool(finding["threat_location"] or finding["file_path"])
+    [line] = described(finding_report("p", finding))
+    assert (NOTHING in line) is located
+
+
+def test_a_finding_without_a_location_or_anything_recorded_is_shown_as_before():
+    assert described(finding_report("p", BARE)) == [
+        "risk.bundled_binary [medium] — ships a binary"]
+
+
+@pytest.mark.parametrize("finding, recorded, line", [
+    (risk("high"), "sends data out", AT + " — sends data out"),
+    (risk("high", location=""), "sends data out", f"{RULE} [high] — sends data out"),
+    (risk("high"), "eval(", AT + " recorded 'eval('"),
+    (risk("high", location=""), "eval(\n",
+     f"{RULE} [high] recorded 'eval(\\n' — sends data out"),
+    ({**risk("high"), "threat_description": None}, "eval(", AT + " recorded 'eval('"),
+])
+def test_a_plain_string_is_shown_once_and_gets_no_notice(finding, recorded, line):
+    assert described(finding_report("p", finding, results={RULE: recorded})) == [line]
+
+
+#: A report of each kind whose digest a recorded review may already hold, and
+#: the digest the code gave it before odd values were recorded.
+REVIEWED_BEFORE = [
+    (with_recorded([{"match": "post("}, {"match": 5}]), "ec46bd774966aae2"),
+    (with_recorded("sends data out"), "da07d9a655b774e6"),
+    (finding_report("p", BARE, results={"risk.bundled_binary": "ships   a\nbinary"}),
+     "4e8843f6c4a03752"),
+    (finding_report("p", risk("high")), "da07d9a655b774e6"),
+]
+
+
+@pytest.mark.parametrize("report, before", REVIEWED_BEFORE)
+def test_a_review_already_recorded_is_not_reopened(report, before):
+    assert digest(report) == before
+
+
+def test_a_string_other_than_the_description_counts_towards_the_digest():
+    digests = {digest(with_recorded(value))
+               for value in ("sends data out", "eval(", "exec(")}
+    assert len(digests) == 3
+
+
+CUT = " (cut, see the report)"
+
+
+@pytest.mark.parametrize("length, shown, mark", [(119, 119, ""), (120, 120, ""), (121, 120, CUT)])
+def test_a_description_that_is_cut_says_so(length, shown, mark):
+    bare = {**BARE, "threat_description": "d" * length}
+    assert described(finding_report("p", bare)) == [
+        f"risk.bundled_binary [medium] — {'d' * shown}{mark}"]
+
+
+def test_a_located_finding_marks_the_cut_of_a_string_equal_to_its_description():
+    long = "d" * 121
+    finding = {**risk("high"), "threat_description": long}
+    assert described(finding_report("p", finding, results={RULE: long})) == [
+        f"{AT} — {'d' * 120}{CUT}"]
+
+
+def test_a_description_is_measured_as_it_is_shown():
+    """Runs of white space are shown as one space."""
+    bare = {**BARE, "threat_description": "d" * 60 + " " * 9 + "d" * 59}
+    assert CUT not in described(finding_report("p", bare))[0]
+
+
+@pytest.mark.parametrize("description", ["d" * 121, "half a pair \ud800"])
+def test_the_ledger_and_the_terminal_carry_the_same_notices(capsys, description):
+    bare = {**BARE, "threat_description": description}
+    store("p", "1.0", finding_report("p", bare, risk("high"), risk("low", rule="odd"),
+                                     results={"odd": [5, {"match": "\ud800"}]}))
+    assert gr.main(["guarddog-review"]) == 0
+    out = capsys.readouterr().out
+    assert gr.main(["guarddog-review", "--record", "p==1.0@2.9.0",
+                    "--outcome", "rejected", "--note", "real"]) == 0
+    findings = gr.load_reviewed()["reviewed"]["p==1.0@2.9.0"]["findings"]
+    assert len(findings) == 3
+    assert [line for line in out.splitlines() if line.strip() in findings] == [
+        f"      {line}" for line in findings]
+    assert findings[0] == "odd [low] at pkg/net.py:12 matched '\\ud800'" + UNREAD
+    assert findings[2] == AT + NOTHING
 
 
 # --- what is pending ----------------------------------------------------------
@@ -179,7 +365,7 @@ def test_the_ledger_keeps_the_findings_a_decision_was_about_and_when():
     entry = gr.load_reviewed()["reviewed"]["p==1.0@2.9.0"]
     assert entry["findings"] == [
         "threat-network-exfiltration [high] at pkg/net.py:12 matched 'post('",
-        "z-rule [low] at pkg/net.py:12"]
+        "z-rule [low] at pkg/net.py:12 — no matched text was recorded, see the report"]
     assert before <= datetime.fromisoformat(entry["reviewed_at"]) <= datetime.now(timezone.utc)
 
 
