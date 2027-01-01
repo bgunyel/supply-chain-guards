@@ -709,6 +709,23 @@ MUTANTS += [
      'and RESULTS_KEY not in (_report_problem(report) or RESULTS_KEY))'),
     ("refused-report-with-neither-key-not-asked-for-again", "guarddog_cached.py",
      "(report is not None and _scan_filled_in(report)", "(report is not None"),
+    ("report-with-only-results-asked-for-again", "guarddog_cached.py",
+     "(report is not None and _scan_filled_in(report)",
+     "(report is not None and RISKS_KEY in report"),
+    ("report-with-null-results-asked-for-again", "guarddog_cached.py",
+     "(report is not None and _scan_filled_in(report)",
+     "(report is not None\n"
+     "                       and (report.get(RESULTS_KEY) is not None or RISKS_KEY in report)"),
+    ("report-with-null-risks-asked-for-again", "guarddog_cached.py",
+     "(report is not None and _scan_filled_in(report)",
+     "(report is not None\n"
+     "                       and (RESULTS_KEY in report or report.get(RISKS_KEY) is not None)"),
+    ("errors-that-are-no-object-explain-a-failed-download", "guarddog_cached.py",
+     "return isinstance(errors, dict) and bool(errors) and", "return bool(errors) and"),
+    ("results-of-the-wrong-type-read-if-not-empty", "guarddog_cached.py",
+     "not isinstance(report.get(RESULTS_KEY), dict):\n        return f",
+     "not isinstance(report.get(RESULTS_KEY), dict) and not report.get(RESULTS_KEY):\n"
+     "        return f"),
     ("refused-retry-with-neither-key-forgotten", "guarddog_cached.py",
      "return isinstance(errors, dict) and bool(errors) and not _scan_filled_in(report)",
      "return not _scan_filled_in(report)"),

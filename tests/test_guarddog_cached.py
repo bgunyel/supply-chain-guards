@@ -1185,7 +1185,7 @@ def refused_for_errors(risks: list) -> list[dict]:
 def refused_for_results(risks: list) -> list[dict]:
     report = clean_report("odd", risks=risks)
     return [without("results", report),
-            *({**report, "results": bad} for bad in (None, []))]
+            *({**report, "results": bad} for bad in (None, [], "a"))]
 
 
 def assert_the_high_risk_survives_the_refusal(
@@ -1235,8 +1235,26 @@ def test_a_report_refused_for_another_field_is_not_cleared_by_asking_again(
     assert guarddog.scans() == ["odd==1.0"]
 
 
+#: Refused, and holding only one of the keys a scan fills in, with whatever in it.
+REFUSED_WITH_ONE_KEY = [
+    {"issues": 0, key: value, **errors}
+    for key in ("results", "risks")
+    for value in (None, [], {}, "a")
+    for errors in ({}, {"errors": {}})
+]
+
+
+@pytest.mark.parametrize("report", REFUSED_WITH_ONE_KEY)
+def test_either_key_of_a_scan_stops_the_retry_whatever_it_holds(guarddog, requirements, report):
+    guarddog.answer("odd", "1.0", report)
+    guarddog.answer("odd", "1", clean_report("odd"))
+    assert run(requirements("odd==1.0")) == 1
+    assert guarddog.scans() == ["odd==1.0"]
+
+
 #: Refused, with neither `results` nor `risks`: `errors` does not say why they are absent.
-REFUSED_WITH_NEITHER = [{"issues": 0}, *({"issues": 0, "errors": bad} for bad in ({}, None, []))]
+REFUSED_WITH_NEITHER = [
+    {"issues": 0}, *({"issues": 0, "errors": bad} for bad in ({}, None, [], ["a"], "a"))]
 
 
 @pytest.mark.parametrize("report", REFUSED_WITH_NEITHER)
