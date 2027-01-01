@@ -964,6 +964,40 @@ def verdict_for(entry: dict, waived: set[str]) -> tuple[str, list[str]]:
     return CLEAN, []
 
 
+def _encodable(text: str) -> str:
+    """`text`, with a character that cannot be written out, as its escape.
+
+    JSON can hold half a surrogate pair, and printing one raises.
+    """
+    return text.encode(errors="backslashreplace").decode()
+
+
+def _as_it_is(value: object) -> str:
+    """A value of a shape GuardDog does not give, as it is. Empty: nothing."""
+    return "" if value in (None, [], {}, "") else repr(value)
+
+
+def _score_text(score: object) -> str:
+    """What to show of an entry's `risk_score`, which may be damaged. Empty: nothing.
+
+    A value that is not an object with a label is shown as it is. It decides
+    nothing.
+    """
+    if not isinstance(score, dict) or not score.get("label"):
+        return _as_it_is(score)
+    if score["label"] == "no_risks_detected":
+        return ""
+    return _encodable(f"{score.get('score')}/10 ({score['label']})")
+
+
+def _tactics_text(tactics: object) -> str:
+    """The same for a risk's `mitre_tactics`, a list of names from GuardDog."""
+    if isinstance(tactics, list) and all(isinstance(tactic, str) for tactic in tactics):
+        return _encodable(", ".join(tactics))
+    # Not joined: a string would come apart into its characters.
+    return _as_it_is(tactics)
+
+
 def render(label: str, entry: dict, verdict: str, rules: list[str]) -> str:
     """Human-readable detail for one package, from the stored facts."""
     lines = []
@@ -981,17 +1015,17 @@ def render(label: str, entry: dict, verdict: str, rules: list[str]) -> str:
     if problem:
         return "\n".join(lines)  # nothing below can be read from it
 
-    score = entry.get("risk_score") or {}
-    if score.get("label") and score.get("label") != "no_risks_detected":
+    score = _score_text(entry.get("risk_score"))
+    if score:
         # Shown, not acted on — see `_kept_score`.
-        lines.append(f"  · GuardDog score {score.get('score')}/10 ({score['label']})")
+        lines.append(f"  · GuardDog score {score}")
 
     for risk in sorted(entry["risks"],
                        key=lambda r: (risk_label(r), str(r.get("threat_location") or ""))):
         name = risk_label(risk)
         marker = "✗" if verdict == BLOCKED and name in rules else "·"
         severity = risk.get("severity", "?")
-        tactics = ", ".join(risk.get("mitre_tactics") or [])
+        tactics = _tactics_text(risk.get("mitre_tactics"))
         lines.append(f"  {marker} {name} [{severity}]"
                      f"{f' · {tactics}' if tactics else ''}")
         detail = f"      {risk.get('threat_location') or risk.get('file_path') or ''} " \

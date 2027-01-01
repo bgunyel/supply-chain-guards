@@ -876,6 +876,76 @@ def test_guarddogs_headline_score_is_shown_and_decides_nothing(
     assert "GuardDog score 7.2/10 (high_risk)" in capsys.readouterr().out
 
 
+#: What `mitre_tactics` can hold that is not a list of strings, and how it is shown.
+ODD_TACTICS = [
+    (5, "5"), (0, "0"), (False, "False"), ([1], "[1]"), (["a", 1], "['a', 1]"),
+    ("abc", "'abc'"), ({"a": "b"}, "{'a': 'b'}"),
+    (True, "True"), (1.5, "1.5"), ([None], "[None]"),
+]
+
+
+@pytest.mark.parametrize("severity, code", [("high", 1), ("low", 0)])
+@pytest.mark.parametrize("tactics, shown", ODD_TACTICS)
+def test_odd_tactics_are_shown_and_decide_nothing_when_scanned_and_when_cached(
+        guarddog, requirements, capsys, tactics, shown, severity, code):
+    odd = {**risk(severity), "mitre_tactics": tactics}
+    guarddog.answer("odd", "1.0", clean_report("odd", risks=[odd]))
+    guarddog.answer("next", "1.0", clean_report("next"))
+    path = requirements("odd==1.0", "next==1.0")
+    for source in ("[scanning]", "[cached]"):
+        assert run(path) == code
+        out = capsys.readouterr().out
+        assert f"{source} odd==1.0" in out and f"{source} next==1.0" in out
+        assert f" threat-network-exfiltration [{severity}] · {shown}\n" in out
+        assert "INCOMPLETE 0" in out
+    assert guarddog.scans() == ["odd==1.0", "next==1.0"]
+
+
+@pytest.mark.parametrize("tactics, ending", [
+    (["a", "b"], " · a, b"), ([], ""), (None, ""), ({}, ""), ("", ""),
+    # Not characters a terminal can be sent: each half of a surrogate pair.
+    (["a\ud800"], " · a\\ud800"), (["a\udfff"], " · a\\udfff"),
+])
+def test_tactics_are_listed_and_empty_ones_are_not(tactics, ending):
+    entry = {"errors": {}, "risks": [{**risk("low"), "mitre_tactics": tactics}]}
+    shown = gc.render("pkg==1.0", entry, *gc.verdict_for(entry, set()))
+    assert f"  · threat-network-exfiltration [low]{ending}\n" in shown
+    shown.encode()
+
+
+@pytest.mark.parametrize("severity, code", [("high", 1), ("low", 0)])
+@pytest.mark.parametrize("score, shown", [
+    (["a", "b"], "['a', 'b']"), ("9/10", "'9/10'"), (7.2, "7.2"), (0, "0"),
+    (True, "True"), (False, "False"),
+    # An object that names no label says nothing in the usual form.
+    ({"score": 9}, "{'score': 9}"), ({"label": ""}, "{'label': ''}"),
+    ({"label": None}, "{'label': None}"), ({"label": 0}, "{'label': 0}"),
+])
+def test_an_odd_cached_score_is_shown_and_decides_nothing(
+        guarddog, requirements, capsys, score, shown, severity, code):
+    gc.save_cache({"schema": gc.CACHE_SCHEMA, "entries": {"odd==1.0@2.9.0": {
+        "errors": {}, "risks": [risk(severity)], "risk_score": score}}})
+    guarddog.answer("next", "1.0", clean_report("next"))
+    assert run(requirements("odd==1.0", "next==1.0")) == code
+    out = capsys.readouterr().out
+    assert "[cached] odd==1.0" in out and "[scanning] next==1.0" in out
+    assert f"  · GuardDog score {shown}\n" in out
+    assert "INCOMPLETE 0" in out
+
+
+@pytest.mark.parametrize("score", [
+    {}, None, [], "", {"score": 0, "label": "no_risks_detected"}])
+def test_a_score_that_says_nothing_is_not_shown(score):
+    entry = {"errors": {}, "risks": [], "risk_score": score}
+    assert gc.render("pkg==1.0", entry, *gc.verdict_for(entry, set())) == ""
+
+
+def test_a_score_that_cannot_be_sent_to_a_terminal_is_escaped():
+    entry = {"errors": {}, "risks": [], "risk_score": {"score": 1, "label": "\ud800"}}
+    shown = gc.render("pkg==1.0", entry, *gc.verdict_for(entry, set()))
+    assert shown == "  · GuardDog score 1/10 (\\ud800)"
+
+
 def test_scanning_pypis_spelling_of_a_version_is_announced(guarddog, requirements, capsys):
     guarddog.answer("cuda-toolkit", "13.0.3", clean_report("cuda-toolkit"))
     assert run(requirements("cuda-toolkit==13.0.3.0")) == 0

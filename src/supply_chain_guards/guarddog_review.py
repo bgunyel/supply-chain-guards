@@ -33,10 +33,16 @@ the full cache key — what was scanned and the GuardDog version — exactly lik
 the report they describe.
 
 Within one key, the ledger stores a digest of the findings that were
-actually adjudicated: for each risk, its rule, severity and location, plus
-the text the rule matched. If a re-scan produces a report whose findings
-differ, the digest differs and the entry is pending again. A review answers
-for what the reviewer saw and for nothing else.
+actually adjudicated: for each risk, its rule, severity, location and
+description, plus what `results` records for the rule: the text it matched, a
+string other than the description, or the whole of a value that cannot be read,
+shown or not. If a re-scan produces a report whose findings differ, the digest
+differs and the entry is pending again. A review answers for that report and
+for nothing else.
+
+Where matched text is missing or cannot be read, or a description is cut, the
+finding's line says so: a reviewer must not take a shorter line for all there
+was to see.
 
 Reports with no risks at all are not recorded. There is nothing to adjudicate
 in them, and writing an entry per clean package would bury the handful of real
@@ -53,6 +59,7 @@ from pathlib import Path
 
 from supply_chain_guards.guarddog_cached import (
     REPORT_PROVENANCE_KEY,
+    _encodable,
     _write_json_atomically,
     cache_path,
     reports_dir,
@@ -69,6 +76,15 @@ REVIEW_SCHEMA = 1
 #: offered for review again — an unreviewed finding and a finding judged bad
 #: are different states, and only the first is work outstanding.
 OUTCOMES = ("waived", "rejected")
+
+#: What `review_subject` adds to a finding only to say how to show it. The
+#: digest leaves these out: they record nothing new, so a review already made
+#: still answers for the finding. What else it adds, `recorded` and `unread`,
+#: is new evidence and re-opens one.
+DISPLAY_ONLY = ("as_detail", "unrecorded")
+
+#: The most of a finding's description that a line shows.
+DETAIL_LIMIT = 120
 
 
 def reviewed_path() -> Path:
@@ -97,6 +113,32 @@ def save_reviewed(ledger: dict) -> None:
 
 # --- what a reviewer is being asked to judge -----------------------------
 
+def _recorded(results: object, rule: str, detail: str) -> tuple[list[str], dict]:
+    """The text `results` holds for one rule, and what else it adds to a finding.
+
+    GuardDog records a list of matches, or a plain string, which for a finding
+    about a package as a whole repeats its description. A value that is not
+    empty and has another shape is kept whole under `unread`, beside whatever of
+    it could be read, so that the reviewer is told and the digest covers it.
+    """
+    if results is None:
+        return [], {"unrecorded": True}
+    if not isinstance(results, dict):
+        return [], {"unread": results}
+    value = results.get(rule)
+    if value in (None, {}, [], ""):
+        return [], {"unrecorded": True}
+    if isinstance(value, str):
+        return [], {"as_detail": True} if value == detail else {"recorded": value}
+    entries = value if isinstance(value, list) else []
+    texts = [entry["match"] for entry in entries
+             if isinstance(entry, dict) and entry.get("match") is not None]
+    matched = sorted({str(text) for text in texts})
+    if not isinstance(value, list) or len(texts) != len(value):
+        return matched, {"unread": value}
+    return matched, {}
+
+
 def review_subject(report: dict) -> list[dict]:
     """The findings in one report, canonically ordered.
 
@@ -105,40 +147,45 @@ def review_subject(report: dict) -> list[dict]:
     actually matched — the part that decides whether a finding is a rule
     defect. `google-genai`'s high-severity steganography risk and the string
     `eval(` inside the word `Retrieval(` are the same finding seen from the
-    two halves of the report; only together do they support a decision.
+    two halves of the report; only together do they support a decision. What
+    cannot be read of it is carried too: see `_recorded`.
 
     `stored_reports` has already refused a report whose `risks` cannot be
     judged, so nothing is filtered out here.
     """
-    matches = report.get("results")
-    matches = matches if isinstance(matches, dict) else {}
-
     subject = []
     for risk in report["risks"]:
         rule = risk_label(risk)
-        matched = sorted({
-            str(m.get("match"))
-            for m in (matches.get(rule) or [])
-            if isinstance(m, dict) and m.get("match") is not None
-        })
+        # Carried for the risks that name no file at all: a metadata risk
+        # like `bundled_binary` is about the package as a whole, and its
+        # description is the only statement of what was found.
+        detail = str(risk.get("threat_description") or "")
+        matched, extra = _recorded(report.get("results"), rule, detail)
         subject.append({
             "rule": rule,
             "severity": str(risk.get("severity")),
             "location": str(risk.get("threat_location") or risk.get("file_path") or ""),
             "matched": matched,
-            # Carried for the risks that name no file at all: a metadata risk
-            # like `bundled_binary` is about the package as a whole, and its
-            # description is the only statement of what was found.
-            "detail": str(risk.get("threat_description") or ""),
+            "detail": detail,
+            **extra,
         })
     return sorted(subject, key=lambda f: (f["rule"], f["location"], f["severity"]))
 
 
 def subject_digest(subject: list[dict]) -> str:
     """Identifies exactly what was adjudicated, so a changed report re-opens."""
+    covered = [{key: value for key, value in finding.items() if key not in DISPLAY_ONLY}
+               for finding in subject]
     return hashlib.sha256(
-        json.dumps(subject, sort_keys=True, separators=(",", ":")).encode()
+        json.dumps(covered, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()[:16]
+
+
+def _shown_detail(description: str) -> str:
+    """The description on one line, cut at the limit, and saying so if it is."""
+    text = " ".join(description.split())
+    cut = " (cut, see the report)" if len(text) > DETAIL_LIMIT else ""
+    return _encodable(text[:DETAIL_LIMIT]) + cut
 
 
 def describe(subject: list[dict]) -> list[str]:
@@ -148,12 +195,20 @@ def describe(subject: list[dict]) -> list[str]:
         where = f" at {finding['location']}" if finding["location"] else ""
         matched = (f" matched {', '.join(repr(m) for m in finding['matched'])}"
                    if finding["matched"] else "")
-        # Only when there is no location: for a located finding the
-        # description restates the rule and crowds out the match.
+        recorded = f" recorded {finding['recorded']!r}" if "recorded" in finding else ""
+        # Only when there is no location, or the description is what was
+        # recorded: for a located finding it otherwise restates the rule and
+        # crowds out the match.
         detail = ""
-        if not where and finding["detail"]:
-            detail = " — " + " ".join(finding["detail"].split())[:120]
-        lines.append(f"{finding['rule']} [{finding['severity']}]{where}{matched}{detail}")
+        if (not where or "as_detail" in finding) and finding["detail"]:
+            detail = " — " + _shown_detail(finding["detail"])
+        notice = ""
+        if "unread" in finding:
+            notice = " — matched text could not be read, see the report"
+        elif where and "unrecorded" in finding:
+            notice = " — no matched text was recorded, see the report"
+        lines.append(f"{finding['rule']} [{finding['severity']}]{where}{matched}{recorded}"
+                     f"{detail}{notice}")
     return lines
 
 
