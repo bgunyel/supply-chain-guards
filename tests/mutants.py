@@ -2657,3 +2657,16 @@ MUTANTS += [
     ("temporary-variables-after-tmpdir-not-checked", PRIVATE,
      '("TMPDIR", "TEMP", "TMP")\n', '("TMPDIR",)\n'),
 ]
+
+MUTANTS += [
+    # --- git sources: git works in the checkout ---
+    ('git-path-entries-left-as-they-are', 'gitsource.py',
+     'os.path.abspath(entry) for entry in',
+     'entry for entry in'),
+    ('git-path-relative-entries-dropped', 'gitsource.py',
+     'self.env.get("PATH", os.defpath).split(os.pathsep)),',
+     'self.env.get("PATH", os.defpath).split(os.pathsep) if os.path.isabs(entry)),'),
+    ('checkout-applies-the-machines-filters', 'gitsource.py',
+     'write_text("* -filter\\n")',
+     'write_text("")'),
+]

@@ -422,8 +422,10 @@ export left out is not noticed.
 **A git source** is fetched over https or ssh only, at exactly the locked
 commit: no branch or tag is resolved. Nothing in it is built, installed or
 imported, nothing can prompt, and GuardDog runs on it inside its sandbox. Your
-git and ssh configuration serves the fetch as it serves uv, except that hooks
-and LFS are off. PyPI's metadata rules (`typosquatting`, `metadata_mismatch`
+git and ssh configuration serves the fetch as it serves uv, except that hooks,
+LFS and content filters are off: the files scanned are the committed ones. git
+works in the checkout, so a relative entry on `PATH` is taken from the folder the
+run started in. PyPI's metadata rules (`typosquatting`, `metadata_mismatch`
 and others) need a PyPI release, so they do not run, and every run says so: a
 git scan is not a full scan.
 

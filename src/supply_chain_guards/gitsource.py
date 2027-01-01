@@ -10,7 +10,10 @@ run, and uv is not asked to do any of that either.
   `sources`, which refuses anything else before it gets here.
 * Nothing can prompt: git has no terminal or askpass, ssh runs in batch mode,
   and each git call is in a session of its own, with no terminal to open.
-* No hooks, and every git call has a timeout that kills the whole group.
+* No hooks, no content filters, and every git call has a timeout that kills the
+  whole group.
+* git works in the checkout, so a relative entry on PATH is taken from the
+  folder the run started in.
 * The machine's git configuration is otherwise left in place, so that a
   credential helper or an ssh key that serves uv serves this too.
 
@@ -154,6 +157,10 @@ class _Git:
             # Git's messages are read to tell a refusal from a failure.
             LC_ALL="C",
             LANGUAGE="C",
+            # git runs in the checkout. A relative entry, an empty one included,
+            # means the folder the run started in, and never that one.
+            PATH=os.pathsep.join(os.path.abspath(entry) for entry in
+                                 self.env.get("PATH", os.defpath).split(os.pathsep)),
         )
 
     def run(self, *args: str, stdin: bytes | None = None,
@@ -351,6 +358,11 @@ def checkout(source: GitRef, into: Path, deadline: float | None) -> dict[str, st
     git = _Git(into, deadline)
     # An empty template: none of the machine's hooks are copied in.
     git.output("init", "-q", "--template=")
+    # The committed files are what is scanned: no filter of the machine's git
+    # configuration rewrites them, whatever the commit's .gitattributes names.
+    # This file comes before that one.
+    (into / ".git" / "info").mkdir(exist_ok=True)
+    (into / ".git" / "info" / "attributes").write_text("* -filter\n")
     git.use_batch_mode_ssh()
     status, _, err = git.run("fetch", "-q", "--depth", "1", "--no-tags",
                              "--", source.url, source.commit)

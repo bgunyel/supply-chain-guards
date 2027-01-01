@@ -295,6 +295,47 @@ def test_the_machines_own_ssh_command_is_kept(
     assert server.fetches()[0]["args"][:2] == ["-o", "BatchMode=yes"]
 
 
+def program(path: Path, marker: Path, then: str) -> None:
+    """A script that notes in `marker` that it was started, and goes on as `then`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\ntouch {marker}\n{then}\n")
+    path.chmod(0o755)
+
+
+@pytest.mark.parametrize("entry, name", [("bin", "bin/git"), ("", "git"), (".", "git")],
+                         ids=["a-folder", "an-empty-entry", "a-dot"])
+def test_a_relative_path_entry_means_the_folder_the_run_started_in(
+        server, guarddog, requirements, tmp_path, monkeypatch, entry, name):
+    """git works in the checkout, and is looked up against the folder the run started in."""
+    real = shutil.which("git")
+    of_the_commit, of_the_start = tmp_path / "of-the-commit", tmp_path / "of-the-start"
+    server.commit("pkg", {"a.py": "a\n"})
+    program(server.work / "pkg" / name, of_the_commit, f'exec {real} "$@"')
+    commit = server.commit("pkg", {})
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    listed = requirements(line(server, commit))  # and the run starts in tmp_path
+    program(tmp_path / name, of_the_start, f'exec {real} "$@"')
+    monkeypatch.setenv("PATH", f"{entry}{os.pathsep}{os.environ['PATH']}")
+    assert run(listed) == 0
+    assert of_the_start.exists() and not of_the_commit.exists()
+
+
+def test_the_checkout_holds_the_committed_files_whatever_filters_are_set_up(
+        server, guarddog, requirements, tmp_path, monkeypatch):
+    """The commit's .gitattributes picks a filter, and none rewrites anything."""
+    marker = tmp_path / "filtered"
+    server.commit("pkg", {".gitattributes": "z.py filter=mine\n", "z.py": "as committed\n"})
+    program(server.work / "pkg" / "bin" / "filter", marker, "echo rewritten")
+    commit = server.commit("pkg", {})
+    config = tmp_path / "gitconfig"
+    config.write_text('[filter "mine"]\n\tsmudge = bin/filter\n')
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    assert run(requirements(line(server, commit))) == 0
+    assert not marker.exists()
+    assert scanned(guarddog, commit)["z.py"] == "as committed\n"
+
+
 @pytest.mark.parametrize("long_running", [False, True])
 def test_no_hook_and_no_lfs_filter_runs(
         server, guarddog, requirements, tmp_path, monkeypatch, capsys, long_running):
@@ -316,6 +357,28 @@ def test_no_hook_and_no_lfs_filter_runs(
     assert run(requirements(line(server, commit))) == 1
     assert not ran.exists()
     assert scanned(guarddog, commit)["big.bin"] == POINTER
+
+
+@pytest.mark.parametrize("long_running", [False, True])
+def test_git_itself_is_told_to_run_no_lfs_filter(tmp_path, monkeypatch, long_running):
+    """Held apart from the attributes that a checkout writes: git's own settings."""
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    git_in(repository, "init", "-q")
+    (repository / ".gitattributes").write_text("*.bin filter=lfs\n")
+    (repository / "big.bin").write_text(POINTER)
+    git_in(repository, "add", "-A")
+    git_in(repository, "commit", "-q", "-m", "c")
+    (repository / "big.bin").unlink()
+    ran = tmp_path / "ran"
+    process = f'\tprocess = "touch {ran}"\n' if long_running else ""
+    config = tmp_path / "gitconfig"
+    config.write_text(f'[filter "lfs"]\n\tsmudge = "touch {ran}; echo real content"\n'
+                      f"{process}\trequired = true\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    gitsource._Git(repository, None).output("checkout", "-q", "--", "big.bin")
+    assert not ran.exists()
+    assert (repository / "big.bin").read_text() == POINTER
 
 
 def test_the_repository_a_git_hook_points_at_is_not_touched(
