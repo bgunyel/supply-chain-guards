@@ -586,7 +586,7 @@ def test_uv_told_to_colour_a_pipe_is_still_understood(repo, tools, monkeypatch, 
 
 
 @pytest.mark.parametrize("case", ["the-projects-absolute-comes-first", "UV_NO_CACHE",
-                                  "no-cache"])
+                                  "no-cache", "the-users-no-cache"])
 def test_a_relative_cache_that_uv_does_not_go_by_is_not_refused(repo, tools, monkeypatch,
                                                                tmp_path, case):
     """And uv does write nothing for it in the repository."""
@@ -599,7 +599,24 @@ def test_a_relative_cache_that_uv_does_not_go_by_is_not_refused(repo, tools, mon
     elif case == "UV_NO_CACHE":
         monkeypatch.setenv("UV_NO_CACHE", "1")
         write(repo, {"uv.toml": relative})
-    else:
+    elif case == "no-cache":
         write(repo, {"uv.toml": "no-cache = true\n" + relative})
+    else:
+        write(Path(os.environ["XDG_CONFIG_HOME"]), {"uv/uv.toml": "no-cache = true\n"})
+        write(repo, {"uv.toml": relative})
     assert cli.main(["upgrade-safe"]) == 0
     assert not (repo / "a-cache").exists()
+
+
+def test_a_cache_that_the_users_no_cache_does_not_reach_is_refused(repo, monkeypatch, capsys):
+    """The project says no-cache = false first, so uv does write the folder."""
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.delenv("UV_CACHE_DIR")
+    write(Path(os.environ["XDG_CONFIG_HOME"]),
+          {"uv/uv.toml": 'no-cache = true\ncache-dir = "a-cache"\n'})
+    write(repo, {"uv.toml": "no-cache = false\n"})
+    assert cli.main(["upgrade-safe"]) == 2
+    assert "sets cache-dir to the relative path a-cache" in capsys.readouterr().out
+    assert not (repo / "a-cache").exists()
+    subprocess.run(LOCK, cwd=repo, check=True, capture_output=True)
+    assert (repo / "a-cache").exists(), "uv no longer writes it: this case tests nothing"

@@ -242,8 +242,10 @@ class _Walk:
         #: Each folder read, and whether more than its project file was.
         self.done: dict[str, bool] = {}
         self.metadata: list[dict] = []
-        #: Whether what decides uv's cache has been seen: these come before any file.
-        self.cache_settled = bool(os.environ.get("UV_CACHE_DIR")) or _is_set("UV_NO_CACHE")
+        #: What the settings say of uv's cache, each from the first source to say
+        #: it: whether it is off, and (where, folder) for the folder.
+        self.no_cache: bool | None = None
+        self.cache_dir: tuple[str, str] | None = None
 
     # --- refusing ------------------------------------------------------------------
 
@@ -338,17 +340,27 @@ class _Walk:
             self.references(_strings(entry.get("requires-dist")), where)
 
     def cache(self, table: dict, where: str) -> None:
+        """Note what one source of settings says of the cache.
+
+        The sources are given in uv's order. uv takes `cache-dir` and `no-cache`
+        apart, each from the first source that sets it, `false` included.
+        """
+        if self.no_cache is None and isinstance(table.get("no-cache"), bool):
+            self.no_cache = table["no-cache"]
+        if self.cache_dir is None and isinstance(table.get("cache-dir"), str):
+            self.cache_dir = (where, table["cache-dir"])
+
+    def cache_outside(self) -> None:
         """Refuse a cache that uv would write in the repository.
 
         uv reads a relative `cache-dir` against the folder it runs in, `~` and
-        all. Each source of settings is given here in uv's order: the first that
-        names a folder, or turns the cache off, is the one uv goes by.
+        all. The variables come before any file.
         """
-        folder = table.get("cache-dir")
-        if self.cache_settled or not (isinstance(folder, str) or table.get("no-cache") is True):
+        if (os.environ.get("UV_CACHE_DIR") or _is_set("UV_NO_CACHE") or self.no_cache
+                or self.cache_dir is None):
             return
-        self.cache_settled = True
-        if table.get("no-cache") is not True and not os.path.isabs(folder):
+        where, folder = self.cache_dir
+        if not os.path.isabs(folder):
             self.refuse(f"{where} sets cache-dir to the relative path {folder}, so uv would "
                         f"write its cache in the repository. Make it absolute, or set "
                         f"UV_CACHE_DIR.")
@@ -738,6 +750,7 @@ class _Walk:
             self.cache(table, SETTINGS_FILE if settings is not None else PROJECT_FILE)
         self.metadata = _tables(table.get("dependency-metadata"))
         self.user_settings()
+        self.cache_outside()
         self.queue.append((".", "root", ""))
         self.follow()
         self.holds_no_stray_file()

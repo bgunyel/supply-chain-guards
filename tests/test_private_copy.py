@@ -1510,7 +1510,10 @@ def test_project_root_is_no_matter_where_nothing_refers_to_it(repo, tools, monke
     ('no-cache = false\n', 'cache-dir = "cache"\n', True),
     ('offline = false\n', 'cache-dir = "cache"\n', True),
     ('cache-dir = "cache"\n', 'cache-dir = "/absolute"\n', True),
-], ids=["absolute-first", "off-first", "not-off", "silent-first", "relative-first"])
+    ('cache-dir = "cache"\n', "no-cache = true\n", False),
+    ("no-cache = false\n", 'no-cache = true\ncache-dir = "cache"\n', True),
+], ids=["absolute-first", "off-first", "not-off", "silent-first", "relative-first",
+        "off-later", "on-first-though-off-later"])
 def test_the_first_settings_that_decide_the_cache_are_the_ones_judged(repo, tools, capsys, first,
                                                                      then, refuses):
     write(repo, {"uv.toml": first})
@@ -1540,3 +1543,15 @@ def test_project_root_with_a_slash_at_its_end_is_the_root(repo, tools, monkeypat
     declare(repo, ROOTED, {"libs/x/pyproject.toml": package("x")})
     monkeypatch.setenv("PROJECT_ROOT", f"{repo}/")
     resolved(repo, tools)
+
+
+def test_a_candidate_in_a_folder_with_a_colon_is_still_named_to_osv_scanner(
+        repo, tools, monkeypatch, tmp_path):
+    """osv-scanner reads A:B as a parser and a path."""
+    folder = tmp_path / "t:mp"
+    folder.mkdir()
+    monkeypatch.setenv("TMPDIR", str(folder))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    resolved(repo, tools)
+    [[given, _]] = [c["args"] for c in tools.calls("osv-scanner")]
+    assert given.startswith(f"--lockfile=:{folder}/") and given.endswith("/project/uv.lock")

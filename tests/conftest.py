@@ -110,7 +110,9 @@ where = {}
 while args[:1] and args[0] in ("--color", "--directory", "--project"):
     where[args[0][2:]], args = args[1], args[2:]
 lock = os.path.join(where.get("project") or os.getcwd(), "uv.lock")
-named = next((a.split("=", 1)[1] for a in args if a.startswith("--lockfile=")), None)
+# As osv-scanner reads it: nothing before a first colon means the rest is the path.
+named = next((a.split("=", 1)[1].removeprefix(":") for a in args
+              if a.startswith("--lockfile=")), None)
 with open(os.environ["FAKE_TOOL_LOG"], "a") as log:
     env = {name: os.environ.get(name) for name in
            ("UV_PROJECT", "UV_WORKING_DIR", "UV_PYTHON", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT",

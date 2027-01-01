@@ -177,7 +177,10 @@ def osv_passes(base_ref: str | None = None, repository: Path = Path(),
     entries = accepted_advisories(repository)
     if os.path.lexists(repository / REPOSITORY_OSV_CONFIG):
         say(f"⚠ {REPOSITORY_OSV_CONFIG} is there and is not read.")
-    command = ("osv-scanner", f"--lockfile={lock}", "--config=/dev/null")
+    # osv-scanner reads A:B as a parser and a path. With nothing before the
+    # first colon it takes the rest for the path, and chooses the parser itself.
+    given = f":{lock}" if ":" in str(lock) else str(lock)
+    command = ("osv-scanner", f"--lockfile={given}", "--config=/dev/null")
     if entries is None:
         code = run(*command)
     else:
