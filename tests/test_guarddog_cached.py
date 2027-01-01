@@ -547,6 +547,14 @@ def test_a_refusal_is_still_explained_when_guarddog_also_fails(guarddog, exit):
     assert "'risks' holds something" in entry["errors"]["guarddog-cached"]
 
 
+@pytest.mark.parametrize("field", ["errors", "results"])
+@pytest.mark.parametrize("exit", FAILURES)
+def test_a_refusal_of_another_field_is_not_replaced_by_the_exit_code(guarddog, field, exit):
+    guarddog.answer("pkg", "1.0.1", without(field, clean_report("pkg")), exit=exit)
+    entry = gc.scan_package("pkg", "1.0.1", "2.9.0")
+    assert f"'{field}' is missing" in entry["errors"]["guarddog-cached"]
+
+
 @pytest.mark.parametrize("results", [{}, None, []])
 def test_missing_risks_beside_results_refuse_the_report(guarddog, results):
     """GuardDog leaves both out when a scan fails, so one alone is a changed format."""
@@ -1125,8 +1133,8 @@ HIGH = clean_report("odd", risks=[risk("high")])
     *(({"report": clean_report("odd", risks=bad)}, {"guarddog-cached"}, False)
       for bad in BAD_RISKS),
     ({"report": without("risks", HIGH)}, {"guarddog-cached"}, False),
-    ({"report": without("errors", HIGH)}, {"guarddog-cached"}, False),
-    ({"report": without("results", HIGH)}, {"guarddog-cached"}, False),
+    ({"report": without("errors", HIGH)}, {"guarddog-cached"}, True),
+    ({"report": without("results", HIGH)}, {"guarddog-cached"}, True),
     ({"raw": "Traceback: boom\n"}, {"guarddog-cached"}, False),
     ({"report": HIGH, "sleep": 5}, {"guarddog-cached"}, False),
     ({"report": HIGH, "exit": 1}, {"guarddog-cached"}, True),
@@ -1162,6 +1170,111 @@ def test_a_refused_report_is_not_cleared_by_asking_again(guarddog, requirements,
     guarddog.answer("odd", "1", clean_report("odd"))
     assert run(requirements("odd==1.0")) == 1
     assert guarddog.scans() == ["odd==1.0"]
+
+
+#: A high risk, alone and beside something in `risks` that is not one.
+HIGH_RISKS = [[risk("high")], ["threat-x", risk("high")]]
+
+
+def refused_for_errors(risks: list) -> list[dict]:
+    report = clean_report("odd", risks=risks)
+    return [without("errors", report),
+            *({**report, "errors": bad} for bad in (None, [], ["a"]))]
+
+
+def refused_for_results(risks: list) -> list[dict]:
+    report = clean_report("odd", risks=risks)
+    return [without("results", report),
+            *({**report, "results": bad} for bad in (None, [], "a"))]
+
+
+def assert_the_high_risk_survives_the_refusal(
+        guarddog, requirements, isolated_cache, capsys, report, refusal):
+    guarddog.answer("odd", "1.0.1", report)
+    path = requirements("odd==1.0.1")
+    assert run(path) == 1
+    out = capsys.readouterr().out
+    assert "INCOMPLETE odd==1.0.1  (guarddog-cached)" in out
+    assert refusal in out
+    assert "threat-network-exfiltration [high]" in out
+    waive(isolated_cache, {"odd==1.0.1": ["guarddog-cached"]})
+    assert run(path) == 1
+    assert "BLOCKED    odd==1.0.1  (threat-network-exfiltration)" in capsys.readouterr().out
+    assert gc.load_cache()["entries"] == {}
+    assert not gc.reports_dir().exists()
+
+
+@pytest.mark.parametrize("report", [
+    report for risks in HIGH_RISKS for report in refused_for_errors(risks)])
+def test_a_report_refused_for_its_errors_keeps_its_high_risk(
+        guarddog, requirements, isolated_cache, capsys, report):
+    assert_the_high_risk_survives_the_refusal(
+        guarddog, requirements, isolated_cache, capsys, report,
+        "'errors' is missing or not an object")
+
+
+@pytest.mark.parametrize("report", [
+    report for risks in HIGH_RISKS for report in refused_for_results(risks)])
+def test_a_report_refused_for_its_results_keeps_its_high_risk(
+        guarddog, requirements, isolated_cache, capsys, report):
+    assert_the_high_risk_survives_the_refusal(
+        guarddog, requirements, isolated_cache, capsys, report,
+        "'results' is missing or not an object on a scan that reported no errors")
+
+
+@pytest.mark.parametrize("report", [
+    *refused_for_errors([risk("high")]), *refused_for_results([risk("high")])])
+def test_a_report_refused_for_another_field_is_not_cleared_by_asking_again(
+        guarddog, requirements, capsys, report):
+    guarddog.answer("odd", "1.0", report)
+    guarddog.answer("odd", "1", clean_report("odd"))
+    assert run(requirements("odd==1.0")) == 1
+    out = capsys.readouterr().out
+    assert "INCOMPLETE odd==1.0  (guarddog-cached)" in out
+    assert "threat-network-exfiltration [high]" in out
+    assert guarddog.scans() == ["odd==1.0"]
+
+
+#: Refused, and holding only one of the keys a scan fills in, with whatever in it.
+REFUSED_WITH_ONE_KEY = [
+    {"issues": 0, key: value, **errors}
+    for key in ("results", "risks")
+    for value in (None, [], {}, "a")
+    for errors in ({}, {"errors": {}})
+]
+
+
+@pytest.mark.parametrize("report", REFUSED_WITH_ONE_KEY)
+def test_either_key_of_a_scan_stops_the_retry_whatever_it_holds(guarddog, requirements, report):
+    guarddog.answer("odd", "1.0", report)
+    guarddog.answer("odd", "1", clean_report("odd"))
+    assert run(requirements("odd==1.0")) == 1
+    assert guarddog.scans() == ["odd==1.0"]
+
+
+#: Refused, with neither `results` nor `risks`: `errors` does not say why they are absent.
+REFUSED_WITH_NEITHER = [
+    {"issues": 0}, *({"issues": 0, "errors": bad} for bad in ({}, None, [], ["a"], "a"))]
+
+
+@pytest.mark.parametrize("report", REFUSED_WITH_NEITHER)
+def test_a_refused_report_with_neither_key_is_asked_for_again(guarddog, requirements, report):
+    guarddog.answer("odd", "1.0", report)
+    guarddog.answer("odd", "1", clean_report("odd"))
+    assert run(requirements("odd==1.0")) == 0
+    assert guarddog.scans() == ["odd==1.0", "odd==1"]
+
+
+@pytest.mark.parametrize("report", REFUSED_WITH_NEITHER)
+def test_a_refused_retry_with_neither_key_is_not_taken_for_a_failed_download(
+        guarddog, requirements, isolated_cache, capsys, report):
+    guarddog.answer("odd", "1", report)
+    waive(isolated_cache, {"odd==1.0": ["fetch"]})
+    assert run(requirements("odd==1.0")) == 1
+    out = capsys.readouterr().out
+    assert "INCOMPLETE odd==1.0  (guarddog-cached)" in out
+    assert "guarddog-cached: retried as 1: unrecognised report shape" in out
+    assert gc.load_cache()["entries"] == {}
 
 
 def test_an_empty_risk_blocks(guarddog, requirements, capsys):

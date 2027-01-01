@@ -32,12 +32,12 @@ MUTANTS = [
 
     # --- reading a report ---
     ("missing-errors-is-empty", "guarddog_cached.py",
-     "    if not isinstance(report.get(ERRORS_KEY), dict):\n        return _unreadable",
+     "    errors = report.get(ERRORS_KEY)\n    errors = dict(errors)",
      "    report.setdefault(ERRORS_KEY, {})\n"
-     "    if not isinstance(report.get(ERRORS_KEY), dict):\n        return _unreadable"),
+     "    errors = report.get(ERRORS_KEY)\n    errors = dict(errors)"),
     ("missing-risks-is-empty", "guarddog_cached.py",
-     "    problem = _refused_risks(report)\n    if problem:\n",
-     "    problem = _refused_risks(report)\n    if problem and (errors or RISKS_KEY in report):\n"),
+     "    return risks_problem(report)\n",
+     "    return risks_problem(report) if report[ERRORS_KEY] or RISKS_KEY in report else None\n"),
     ("exit-code-ignored", "guarddog_cached.py",
      "    if proc.returncode != 0:", "    if False:"),
     ("no-timeout", "guarddog_cached.py",
@@ -369,9 +369,9 @@ MUTANTS += [
      "    risks = list({risk_label(risk): risk for risk in risks}.values())\n"
      "    # A waiver names either the threat rule"),
     ("only-the-first-error-kept", "guarddog_cached.py",
-     "errors = dict(report[ERRORS_KEY])", "errors = dict(list(report[ERRORS_KEY].items())[:1])"),
+     "errors = dict(errors) if", "errors = dict(list(errors.items())[:1]) if"),
     ("only-the-last-error-kept", "guarddog_cached.py",
-     "errors = dict(report[ERRORS_KEY])", "errors = dict(list(report[ERRORS_KEY].items())[-1:])"),
+     "errors = dict(errors) if", "errors = dict(list(errors.items())[-1:]) if"),
     ("an-error-drops-the-risks", "guarddog_cached.py",
      "    if proc.returncode != 0:", "    if errors:\n        risks = []\n    if proc.returncode != 0:"),
     ("a-waived-error-ends-the-verdict", "guarddog_cached.py",
@@ -629,26 +629,34 @@ MUTANTS += [
 ]
 
 MUTANTS += [
-    # --- a report whose risks cannot be judged ---
+    # --- a refused report, and the risks it holds ---
     ("odd-risk-dropped-from-a-report", "guarddog_cached.py",
-     "    problem = _refused_risks(report)\n    if problem:\n",
-     "    problem = _refused_risks(report)\n"
+     "    problem = _report_problem(report)\n    if problem:\n",
+     "    problem = _report_problem(report)\n"
      '    if problem and "holds" not in problem:\n'),
     ("only-the-first-risk-checked", "guarddog_cached.py",
      "isinstance(risk, dict) for risk in risks)", "isinstance(risk, dict) for risk in risks[:1])"),
     ("risks-not-checked-beside-errors", "guarddog_cached.py",
-     "    problem = _refused_risks(report)\n    if problem:\n",
-     "    problem = _refused_risks(report)\n    if problem and not errors:\n"),
+     "    problem = _report_problem(report)\n    if problem:\n",
+     "    problem = _report_problem(report)\n    if problem and not errors:\n"),
     ("missing-risks-beside-results-and-errors-pass", "guarddog_cached.py",
-     "    problem = _refused_risks(report)\n    if problem:\n",
-     "    problem = _refused_risks(report)\n    if problem and (RISKS_KEY in report or not errors):\n"),
+     "    problem = _report_problem(report)\n    if problem:\n",
+     "    problem = _report_problem(report)\n    if problem and (RISKS_KEY in report or not errors):\n"),
     ("bad-risks-without-results-pass", "guarddog_cached.py",
-     "RESULTS_KEY not in report and RISKS_KEY not in report", "RESULTS_KEY not in report"),
+     "and not _scan_filled_in(report)", "and RESULTS_KEY not in report"),
     ("failed-download-called-unreadable", "guarddog_cached.py",
      "    if _download_failed(report):\n        return None\n", ""),
     ("refusal-replaces-guarddogs-errors", "guarddog_cached.py",
      'errors.setdefault("guarddog-cached", _refusal(problem))',
      'errors = {"guarddog-cached": _refusal(problem)}'),
+    ("errors-refusal-drops-the-readable-risks", "guarddog_cached.py",
+     "    if not isinstance(risks, list):\n        risks = []",
+     "    if not isinstance(risks, list) or not isinstance(report.get(ERRORS_KEY), dict):\n"
+     "        risks = []"),
+    ("results-refusal-drops-the-readable-risks", "guarddog_cached.py",
+     "    if not isinstance(risks, list):\n        risks = []",
+     '    if not isinstance(risks, list) or RESULTS_KEY in (problem or ""):\n'
+     "        risks = []"),
     ("refusal-drops-the-readable-risks", "guarddog_cached.py",
      "    if not isinstance(risks, list):\n        risks = []", "    if problem:\n        risks = []"),
     ("middle-risk-not-checked", "guarddog_cached.py",
@@ -673,7 +681,7 @@ MUTANTS += [
      "            elif retried_report and not _download_failed(retried_report):"),
     ("only-a-refused-retry-kept", "guarddog_cached.py",
      "            elif retried_report is None or not _download_failed(retried_report):",
-     "            elif retried_report is None or _refused_risks(retried_report):"),
+     "            elif retried_report is None or _report_problem(retried_report):"),
     ("retry-that-finds-nothing-reported", "guarddog_cached.py",
      "            elif retried_report is None or not _download_failed(retried_report):",
      "            else:"),
@@ -691,7 +699,36 @@ MUTANTS += [
     ("same-error-explained-twice", "guarddog_cached.py",
      "        elif errors[rule] != message:", "        else:"),
     ("refused-report-asked-for-again", "guarddog_cached.py",
-     '    if entry["errors"] and not _refused_risks(report or {}):', '    if entry["errors"]:'),
+     '    if entry["errors"] and not refused_release:', '    if entry["errors"]:'),
+    ("report-refused-for-errors-asked-for-again", "guarddog_cached.py",
+     "and _report_problem(report) is not None)",
+     "and _report_problem(report) is not None\n"
+     "                       and isinstance(report.get(ERRORS_KEY), dict))"),
+    ("report-refused-for-results-asked-for-again", "guarddog_cached.py",
+     "and _report_problem(report) is not None)",
+     'and RESULTS_KEY not in (_report_problem(report) or RESULTS_KEY))'),
+    ("refused-report-with-neither-key-not-asked-for-again", "guarddog_cached.py",
+     "(report is not None and _scan_filled_in(report)", "(report is not None"),
+    ("report-with-only-results-asked-for-again", "guarddog_cached.py",
+     "(report is not None and _scan_filled_in(report)",
+     "(report is not None and RISKS_KEY in report"),
+    ("report-with-null-results-asked-for-again", "guarddog_cached.py",
+     "(report is not None and _scan_filled_in(report)",
+     "(report is not None\n"
+     "                       and (report.get(RESULTS_KEY) is not None or RISKS_KEY in report)"),
+    ("report-with-null-risks-asked-for-again", "guarddog_cached.py",
+     "(report is not None and _scan_filled_in(report)",
+     "(report is not None\n"
+     "                       and (RESULTS_KEY in report or report.get(RISKS_KEY) is not None)"),
+    ("errors-that-are-no-object-explain-a-failed-download", "guarddog_cached.py",
+     "return isinstance(errors, dict) and bool(errors) and", "return bool(errors) and"),
+    ("results-of-the-wrong-type-read-if-not-empty", "guarddog_cached.py",
+     "not isinstance(report.get(RESULTS_KEY), dict):\n        return f",
+     "not isinstance(report.get(RESULTS_KEY), dict) and not report.get(RESULTS_KEY):\n"
+     "        return f"),
+    ("refused-retry-with-neither-key-forgotten", "guarddog_cached.py",
+     "return isinstance(errors, dict) and bool(errors) and not _scan_filled_in(report)",
+     "return not _scan_filled_in(report)"),
 
     # --- a cache entry that cannot be judged ---
     ("damaged-entry-not-rescanned", "guarddog_cached.py",
@@ -713,7 +750,9 @@ MUTANTS += [
     ("entry-that-is-not-an-object-crashes", "guarddog_cached.py",
      '    if not isinstance(entry, dict):\n        return "it is not an object"\n', ""),
     ("entry-without-errors-passes", "guarddog_cached.py",
+     "    if not isinstance(entry.get(ERRORS_KEY), dict):\n"
      '        return f"{ERRORS_KEY!r} is missing or not an object"\n',
+     "    if not isinstance(entry.get(ERRORS_KEY), dict):\n"
      '        entry["errors"] = {}\n'),
     ("entry-without-readable-risks-passes", "guarddog_cached.py",
      "    return risks_problem(entry)\n",
