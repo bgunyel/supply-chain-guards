@@ -587,27 +587,18 @@ def _scan_filled_in(report: dict) -> bool:
     return RESULTS_KEY in report or RISKS_KEY in report
 
 
-def _download_failed(report: dict) -> bool:
-    """Whether this is GuardDog's report of a release it could not fetch.
-
-    It holds what went wrong and neither of the keys a scan fills in. Without
-    the errors that say why they are absent, it is a report to refuse.
-    """
-    errors = report.get(ERRORS_KEY)
-    return isinstance(errors, dict) and bool(errors) and not _scan_filled_in(report)
-
-
 def _report_problem(report: dict) -> str | None:
     """Why a report is refused, if it is: the field that cannot be read.
 
     A failed download is the one report allowed to lack `results` and `risks`:
     its `errors` say why, and a shape problem beside them would only obscure it.
+    Without errors that say why, their absence is refused like any other.
     """
     if not isinstance(report.get(ERRORS_KEY), dict):
         return f"{ERRORS_KEY!r} is missing or not an object"
     if not report[ERRORS_KEY] and not isinstance(report.get(RESULTS_KEY), dict):
         return f"{RESULTS_KEY!r} is missing or not an object on a scan that reported no errors"
-    if _download_failed(report):
+    if not _scan_filled_in(report):
         return None
     return risks_problem(report)
 
@@ -749,22 +740,31 @@ def _scan_once(name: str, version: str | None,
     }, report
 
 
-def _with_failed_retry(first: dict, retried: dict, alternative: str) -> dict:
+def _same_failure(first: object, second: object, version: str, alternative: str) -> bool:
+    """Whether the retry's message says nothing that the first one did not.
+
+    GuardDog names the version it was asked for, so the two may differ in that
+    alone. Its wording is not read: any other difference shows both.
+    """
+    return first == second or (
+        isinstance(first, str) and first.replace(version, alternative) == second)
+
+
+def _with_failed_retry(first: dict, retried: dict, version: str, alternative: str) -> dict:
     """The first attempt's entry, with what a retry that also failed adds to it.
 
-    Not for a retry that could not fetch the release either: that says nothing
-    new. Any other failure does. Dropped, it would leave only the first
-    attempt's error, and a waiver for that one would pass a package whose
-    retry was refused, was killed or showed a high risk.
+    All of it, even from a retry that could not get the release either: it may
+    have failed in another way, been killed or been refused, and a waiver for
+    the first attempt's error must not pass the package with that unseen. The
+    risks are the retry's alone, since a first attempt that is retried has none.
     """
     errors = dict(first["errors"])
     for rule, message in retried["errors"].items():
         if rule not in errors:
             errors[rule] = f"retried as {alternative}: {message}"
-        elif errors[rule] != message:
+        elif not _same_failure(errors[rule], message, version, alternative):
             errors[rule] = f"{errors[rule]}; retried as {alternative}: {message}"
-    risks = first["risks"] + [risk for risk in retried["risks"] if risk not in first["risks"]]
-    return {**first, "errors": errors, "risks": risks}
+    return {**first, "errors": errors, "risks": retried["risks"]}
 
 
 def scan_package(name: str, version: str, guarddog_version: str | None = None,
@@ -787,21 +787,20 @@ def scan_package(name: str, version: str, guarddog_version: str | None = None,
     # does not use as a release key, so a second attempt against the
     # canonical form is worth one round trip.
     #
+    # Only a report with neither of the keys a scan fills in can mean that, and
+    # such a report has always failed. With either key, PyPI had the release,
+    # and a second answer must not clear what the first one showed. With no
+    # report (a timeout, output that cannot be read) nothing was said about the
+    # spelling: GuardDog reports an unknown version as an ordinary report.
+    #
     # This cannot smuggle in a different release. PyPI refuses two releases
     # whose versions compare equal under PEP 440, so the canonical form
     # resolves either to this same release or to nothing at all: a genuine
-    # `2.114.0` that failed for some other reason retries as `2.114`, finds
-    # no such release, and keeps the error it already had. The retry is
-    # accepted only when it completes, so "not checked" still never becomes
-    # a pass.
-    #
-    # A refused report that a scan filled in, whatever it put there, is not
-    # asked for again: PyPI had the release, and a second answer must not clear
-    # what the first one showed.
+    # `2.114.0` that could not be fetched retries as `2.114`, finds no such
+    # release, and keeps the error it already had. The retry is accepted only
+    # when it completes, so "not checked" still never becomes a pass.
     scanned_version = None
-    refused_release = (report is not None and _scan_filled_in(report)
-                       and _report_problem(report) is not None)
-    if entry["errors"] and not refused_release:
+    if report is not None and not _scan_filled_in(report):
         alternative = _pypi_release_key(version)
         if alternative is not None:
             retried, retried_report = _scan_once(name, alternative, timeout)
@@ -810,8 +809,8 @@ def scan_package(name: str, version: str, guarddog_version: str | None = None,
                 scanned_version = alternative
                 print(f"  · PyPI has this release as {alternative}; scanned that",
                       flush=True)
-            elif retried_report is None or not _download_failed(retried_report):
-                entry = _with_failed_retry(entry, retried, alternative)
+            else:
+                entry = _with_failed_retry(entry, retried, version, alternative)
 
     if scanned_version is not None:
         # The lock's spelling stays the identity — cache key, report filename
