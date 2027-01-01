@@ -51,7 +51,9 @@ The same failure must not be possible twice, so **anything this wrapper
 does not understand blocks rather than passes**: an unrecognised severity
 is treated as blocking, and a report whose `risks` is missing, is not a
 list or holds anything but objects is INCOMPLETE rather than clean. A gate
-that stops understanding its input has to say so.
+that stops understanding its input has to say so. Whichever field a report is
+refused for, the risks in it that can be read are kept and shown, and they
+block once the refusal is waived.
 
 The verdict is computed when an entry is read, not when it is written, so
 changing `BLOCKING_SEVERITY` or accepting a finding re-decides every
@@ -580,19 +582,30 @@ def risks_problem(holder: dict) -> str | None:
     return None
 
 
+def _scan_filled_in(report: dict) -> bool:
+    """Whether it holds either of the keys a scan fills in: PyPI had the release."""
+    return RESULTS_KEY in report or RISKS_KEY in report
+
+
 def _download_failed(report: dict) -> bool:
     """Whether this is GuardDog's report of a release it could not fetch.
 
-    It holds what went wrong and neither of the keys a scan fills in.
+    It holds what went wrong and neither of the keys a scan fills in. Without
+    the errors that say why they are absent, it is a report to refuse.
     """
-    return RESULTS_KEY not in report and RISKS_KEY not in report
+    errors = report.get(ERRORS_KEY)
+    return isinstance(errors, dict) and bool(errors) and not _scan_filled_in(report)
 
 
-def _refused_risks(report: dict) -> str | None:
-    """Why a report is refused for its `risks`, if it is.
+def _report_problem(report: dict) -> str | None:
+    """Why a report is refused, if it is: the field that cannot be read.
 
-    A failed download is the one report allowed to lack them.
+    A failed download is the one report allowed to lack `results` and `risks`.
     """
+    if not isinstance(report.get(ERRORS_KEY), dict):
+        return f"{ERRORS_KEY!r} is missing or not an object"
+    if not report[ERRORS_KEY] and not isinstance(report.get(RESULTS_KEY), dict):
+        return f"{RESULTS_KEY!r} is missing or not an object on a scan that reported no errors"
     if _download_failed(report):
         return None
     return risks_problem(report)
@@ -620,11 +633,6 @@ def _entry_errors(entry: object) -> dict:
 def _refusal(detail: str) -> str:
     return (f"unrecognised report shape — {detail}; "
             f"refusing to read this as a completed scan")
-
-
-def _unreadable(detail: str) -> dict:
-    """A report we cannot interpret is a failed scan, never an empty one."""
-    return {"issues": 0, "errors": {"guarddog-cached": _refusal(detail)}, "risks": []}
 
 
 def _pypi_release_key(version: str) -> str | None:
@@ -694,25 +702,13 @@ def _scan_once(name: str, version: str | None,
         return {"issues": 0, "errors": {"guarddog-cached": "output was not an object"},
                 "risks": []}, None
 
-    if not isinstance(report.get(ERRORS_KEY), dict):
-        return _unreadable(f"{ERRORS_KEY!r} is missing or not an object"), None
-
-    errors = dict(report[ERRORS_KEY])
-
-    # A failing scan reports no `results` at all — the keys are just
+    # A failing scan reports no `results` and no `risks`: the keys are just
     # ('package', 'issues', 'errors'). That is coherent, not corrupt, and the
     # `errors` map already says what went wrong; reporting a shape problem
-    # here would replace GuardDog's real message with our own and leave the
-    # user with no idea why the scan failed. Absent `results` is only
-    # suspicious when nothing explains it.
-    results = report.get(RESULTS_KEY)
-    if not isinstance(results, dict):
-        if not errors:
-            return _unreadable(
-                f"{RESULTS_KEY!r} is missing or not an object on a scan that "
-                f"reported no errors"
-            ), None
-        results = {}
+    # there would replace GuardDog's real message with our own. Their absence
+    # is only suspicious when nothing explains it.
+    errors = report.get(ERRORS_KEY)
+    errors = dict(errors) if isinstance(errors, dict) else {}
 
     # The verdict rests on `risks`, so a report whose `risks` cannot be judged
     # is unreadable rather than reassuring — the gate must not be able to pass
@@ -720,9 +716,9 @@ def _scan_once(name: str, version: str | None,
     #
     # The refusal goes beside GuardDog's own errors, not in their place: they
     # say what else went wrong, and a waiver for one of them must not clear
-    # this. The risks that can be read are kept, so that a waiver for the
-    # refusal does not clear a finding along with it.
-    problem = _refused_risks(report)
+    # this. Whichever field is refused, the risks that can be read are kept, so
+    # that a waiver for the refusal does not clear a finding along with it.
+    problem = _report_problem(report)
     if problem:
         errors.setdefault("guarddog-cached", _refusal(problem))
     risks = report.get(RISKS_KEY)
@@ -801,10 +797,13 @@ def scan_package(name: str, version: str, guarddog_version: str | None = None,
     # accepted only when it completes, so "not checked" still never becomes
     # a pass.
     #
-    # A report refused for its `risks` is not asked for again: PyPI had the
-    # release, and a second answer must not clear what the first one showed.
+    # A refused report that a scan filled in, whatever it put there, is not
+    # asked for again: PyPI had the release, and a second answer must not clear
+    # what the first one showed.
     scanned_version = None
-    if entry["errors"] and not _refused_risks(report or {}):
+    refused_release = (report is not None and _scan_filled_in(report)
+                       and _report_problem(report) is not None)
+    if entry["errors"] and not refused_release:
         alternative = _pypi_release_key(version)
         if alternative is not None:
             retried, retried_report = _scan_once(name, alternative, timeout)
