@@ -33,10 +33,16 @@ the full cache key — what was scanned and the GuardDog version — exactly lik
 the report they describe.
 
 Within one key, the ledger stores a digest of the findings that were
-actually adjudicated: for each risk, its rule, severity and location, plus
-the text the rule matched. If a re-scan produces a report whose findings
-differ, the digest differs and the entry is pending again. A review answers
-for what the reviewer saw and for nothing else.
+actually adjudicated: for each risk, its rule, severity, location and
+description, plus what `results` records for the rule: the text it matched, a
+string other than the description, or the whole of a value that cannot be read,
+shown or not. If a re-scan produces a report whose findings differ, the digest
+differs and the entry is pending again. A review answers for that report and
+for nothing else.
+
+Where matched text is missing or cannot be read, or a description is cut, the
+finding's line says so: a reviewer must not take a shorter line for all there
+was to see.
 
 Reports with no risks at all are not recorded. There is nothing to adjudicate
 in them, and writing an entry per clean package would bury the handful of real
@@ -72,7 +78,9 @@ REVIEW_SCHEMA = 1
 OUTCOMES = ("waived", "rejected")
 
 #: What `review_subject` adds to a finding only to say how to show it. The
-#: digest leaves these out, so that showing more does not re-open a review.
+#: digest leaves these out: they record nothing new, so a review already made
+#: still answers for the finding. What else it adds, `recorded` and `unread`,
+#: is new evidence and re-opens one.
 DISPLAY_ONLY = ("as_detail", "unrecorded")
 
 #: The most of a finding's description that a line shows.
@@ -139,7 +147,8 @@ def review_subject(report: dict) -> list[dict]:
     actually matched — the part that decides whether a finding is a rule
     defect. `google-genai`'s high-severity steganography risk and the string
     `eval(` inside the word `Retrieval(` are the same finding seen from the
-    two halves of the report; only together do they support a decision.
+    two halves of the report; only together do they support a decision. What
+    cannot be read of it is carried too: see `_recorded`.
 
     `stored_reports` has already refused a report whose `risks` cannot be
     judged, so nothing is filtered out here.
@@ -165,10 +174,10 @@ def review_subject(report: dict) -> list[dict]:
 
 def subject_digest(subject: list[dict]) -> str:
     """Identifies exactly what was adjudicated, so a changed report re-opens."""
-    seen = [{key: value for key, value in finding.items() if key not in DISPLAY_ONLY}
-            for finding in subject]
+    covered = [{key: value for key, value in finding.items() if key not in DISPLAY_ONLY}
+               for finding in subject]
     return hashlib.sha256(
-        json.dumps(seen, sort_keys=True, separators=(",", ":")).encode()
+        json.dumps(covered, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()[:16]
 
 

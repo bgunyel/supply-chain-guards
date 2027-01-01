@@ -251,7 +251,7 @@ MUTANTS += [
      "        for label, verdict, rules, report in problems:",
      "        for label, verdict, rules, report in {p[1]: p for p in problems}.values():"),
     ("score-not-shown", "guarddog_cached.py",
-     '    if score.get("label") and', '    if False and'),
+     '    if score:\n', '    if False:\n'),
 ]
 
 MUTANTS += [
@@ -2751,12 +2751,18 @@ MUTANTS += [
      "if isinstance(tactics, list) and all(isinstance(tactic, str) for tactic in tactics):",
      "if isinstance(tactics, (list, str)) and all(isinstance(t, str) for t in tactics):"),
     ("odd-tactics-not-shown", "guarddog_cached.py",
-     'return "" if tactics in (None, {}, "") else repr(tactics)', 'return ""'),
+     "return _as_it_is(tactics)", 'return ""'),
     ("odd-score-read-as-an-object", "guarddog_cached.py",
-     '    if not isinstance(score, dict):\n        return "" if',
-     '    if score in (None, [], ""):\n        return "" if'),
+     'if not isinstance(score, dict) or not score.get("label"):',
+     'if score in (None, [], ""):'),
     ("odd-score-not-shown", "guarddog_cached.py",
-     'return "" if score in (None, [], "") else repr(score)', 'return ""'),
+     "return _as_it_is(score)", 'return ""'),
+    ("score-object-without-a-label-not-shown", "guarddog_cached.py",
+     'if not isinstance(score, dict) or not score.get("label"):\n        return _as_it_is(score)',
+     'if not isinstance(score, dict):\n        return _as_it_is(score)\n'
+     '    if not score.get("label"):\n        return ""'),
+    ("empty-value-shown", "guarddog_cached.py",
+     'return "" if value in (None, [], {}, "") else repr(value)', "return repr(value)"),
     ("unwritable-character-printed-raw", "guarddog_cached.py",
      'return text.encode(errors="backslashreplace").decode()', "return text"),
 

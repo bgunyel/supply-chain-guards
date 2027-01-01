@@ -972,14 +972,20 @@ def _encodable(text: str) -> str:
     return text.encode(errors="backslashreplace").decode()
 
 
+def _as_it_is(value: object) -> str:
+    """A value of a shape GuardDog does not give, as it is. Empty: nothing."""
+    return "" if value in (None, [], {}, "") else repr(value)
+
+
 def _score_text(score: object) -> str:
     """What to show of an entry's `risk_score`, which may be damaged. Empty: nothing.
 
-    A value that is not an object is shown as it is. It decides nothing.
+    A value that is not an object with a label is shown as it is. It decides
+    nothing.
     """
-    if not isinstance(score, dict):
-        return "" if score in (None, [], "") else repr(score)
-    if not score.get("label") or score.get("label") == "no_risks_detected":
+    if not isinstance(score, dict) or not score.get("label"):
+        return _as_it_is(score)
+    if score["label"] == "no_risks_detected":
         return ""
     return _encodable(f"{score.get('score')}/10 ({score['label']})")
 
@@ -989,7 +995,7 @@ def _tactics_text(tactics: object) -> str:
     if isinstance(tactics, list) and all(isinstance(tactic, str) for tactic in tactics):
         return _encodable(", ".join(tactics))
     # Not joined: a string would come apart into its characters.
-    return "" if tactics in (None, {}, "") else repr(tactics)
+    return _as_it_is(tactics)
 
 
 def render(label: str, entry: dict, verdict: str, rules: list[str]) -> str:

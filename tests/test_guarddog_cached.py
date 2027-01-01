@@ -915,6 +915,8 @@ def test_tactics_are_listed_and_empty_ones_are_not(tactics, ending):
 @pytest.mark.parametrize("severity, code", [("high", 1), ("low", 0)])
 @pytest.mark.parametrize("score, shown", [
     (["a", "b"], "['a', 'b']"), ("9/10", "'9/10'"), (7.2, "7.2"), (0, "0"),
+    # An object that names no label says nothing in the usual form.
+    ({"score": 9}, "{'score': 9}"), ({"label": ""}, "{'label': ''}"),
 ])
 def test_an_odd_cached_score_is_shown_and_decides_nothing(
         guarddog, requirements, capsys, score, shown, severity, code):

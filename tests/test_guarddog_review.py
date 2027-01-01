@@ -196,8 +196,9 @@ def test_a_plain_string_is_shown_once_and_gets_no_notice(finding, recorded, line
     assert described(finding_report("p", finding, results={RULE: recorded})) == [line]
 
 
-#: A report of each kind whose digest a recorded review may already hold, and
-#: the digest the code gave it before odd values were recorded.
+#: Reports whose recorded reviews must stand: a well-formed list, a string equal
+#: to the description and nothing recorded, each with the digest the code gave it
+#: before odd values and other strings counted.
 REVIEWED_BEFORE = [
     (with_recorded([{"match": "post("}, {"match": 5}]), "ec46bd774966aae2"),
     (with_recorded("sends data out"), "da07d9a655b774e6"),
