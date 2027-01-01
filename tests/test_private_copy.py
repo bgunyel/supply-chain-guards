@@ -1555,3 +1555,22 @@ def test_a_candidate_in_a_folder_with_a_colon_is_still_named_to_osv_scanner(
     resolved(repo, tools)
     [[given, _]] = [c["args"] for c in tools.calls("osv-scanner")]
     assert given.startswith(f"--lockfile=:{folder}/") and given.endswith("/project/uv.lock")
+
+
+@pytest.mark.parametrize("dirs, first, then, refuses", [
+    ("{one}:{two}", 'cache-dir = "cache"\n', "no-cache = true\n", True),
+    ("{one}:{two}", "no-cache = true\n", 'cache-dir = "cache"\n', False),
+    ("{one}:{two}", "offline = false\n", 'cache-dir = "cache"\n', False),
+    (":{two}", "", 'cache-dir = "cache"\n', False),
+    ("{one}/none:{two}", "", 'cache-dir = "cache"\n', True),
+], ids=["the-first-is-taken", "the-first-turns-it-off", "the-second-is-not-read",
+        "nothing-after-an-empty-entry", "the-first-that-is-there"])
+def test_only_the_system_file_uv_reads_decides_the_cache(repo, tools, capsys, monkeypatch,
+                                                         tmp_path, dirs, first, then, refuses):
+    monkeypatch.delenv("UV_NO_SYSTEM_CONFIG")
+    write(tmp_path, {"one/uv/uv.toml": first, "two/uv/uv.toml": then})
+    monkeypatch.setenv("XDG_CONFIG_DIRS", dirs.format(one=tmp_path / "one", two=tmp_path / "two"))
+    if refuses:
+        assert "sets cache-dir to the relative path cache" in refused(repo, tools, capsys)
+    else:
+        resolved(repo, tools)

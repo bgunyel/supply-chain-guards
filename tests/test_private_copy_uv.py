@@ -620,3 +620,17 @@ def test_a_cache_that_the_users_no_cache_does_not_reach_is_refused(repo, monkeyp
     assert not (repo / "a-cache").exists()
     subprocess.run(LOCK, cwd=repo, check=True, capture_output=True)
     assert (repo / "a-cache").exists(), "uv no longer writes it: this case tests nothing"
+
+
+def test_the_first_of_two_system_files_decides_the_cache(repo, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.delenv("UV_CACHE_DIR")
+    monkeypatch.delenv("UV_NO_SYSTEM_CONFIG")
+    write(tmp_path, {"one/uv/uv.toml": 'cache-dir = "a-cache"\n',
+                     "two/uv/uv.toml": "no-cache = true\n"})
+    monkeypatch.setenv("XDG_CONFIG_DIRS", f"{tmp_path / 'one'}:{tmp_path / 'two'}")
+    assert cli.main(["upgrade-safe"]) == 2
+    assert "sets cache-dir to the relative path a-cache" in capsys.readouterr().out
+    assert not (repo / "a-cache").exists()
+    subprocess.run(LOCK, cwd=repo, check=True, capture_output=True)
+    assert (repo / "a-cache").exists(), "uv no longer writes it: this case tests nothing"

@@ -31,6 +31,7 @@ import tomllib
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
+from itertools import takewhile
 from pathlib import Path, PurePosixPath
 from typing import Callable, Iterator
 from urllib.parse import unquote, urlsplit
@@ -664,16 +665,24 @@ class _Walk:
             return
         home = os.environ.get("XDG_CONFIG_HOME", "")
         folders = [home if os.path.isabs(home) else os.path.expanduser("~/.config")]
+        taken = None
         if not _is_set("UV_NO_SYSTEM_CONFIG"):
             system = (os.environ.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(os.pathsep)
             folders += [*filter(None, system), "/etc"]
-        # uv takes the first system file it finds. Each is looked at all the same:
-        # to refuse for one uv passes over is the smaller error.
-        for folder in folders:
+            # The one system file uv reads: the first there is, in the folders
+            # up to an empty entry, and then in /etc.
+            searched = (*takewhile(bool, system), "/etc")
+            taken = next((path for path in (Path(folder) / "uv" / SETTINGS_FILE
+                                            for folder in searched) if path.is_file()), None)
+        # What names a place is looked for in every file, and one uv passes over
+        # is refused all the same: the smaller error. What decides the cache is
+        # taken only from the files uv reads.
+        for position, folder in enumerate(folders):
             path = Path(folder) / "uv" / SETTINGS_FILE
             document = _readable_toml(path) or {}
             self.settings(document, str(path))
-            self.cache(document, str(path))
+            if position == 0 or path == taken:
+                self.cache(document, str(path))
 
     def above(self, document: dict | None, own_settings: bool) -> None:
         """Refuse what uv reads above the repository and the copy cannot hold."""

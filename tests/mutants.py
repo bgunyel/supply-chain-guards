@@ -2680,3 +2680,19 @@ MUTANTS += [
      '    if not _FILTER_NOT_RUN.search(said):\n',
      '    if True:\n'),
 ]
+
+MUTANTS += [
+    # --- the private copy: which settings decide the cache ---
+    ('every-system-file-decides-the-cache', PRIVATE,
+     '            if position == 0 or path == taken:\n',
+     '            if True:\n'),
+    ('users-file-does-not-decide-the-cache', PRIVATE,
+     '            if position == 0 or path == taken:\n',
+     '            if path == taken:\n'),
+    ('system-search-goes-past-an-empty-entry', PRIVATE,
+     'takewhile(bool, system)',
+     'filter(None, system)'),
+    ('system-file-that-is-not-there-taken', PRIVATE,
+     'for folder in searched) if path.is_file()), None)',
+     'for folder in searched)), None)'),
+]
