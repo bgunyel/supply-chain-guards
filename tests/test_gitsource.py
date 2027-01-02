@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -935,6 +936,20 @@ def test_what_cannot_be_reached_is_never_written(server, tmp_path, how):
     with pytest.raises(gitsource.FetchError) as refused:
         checked_out(server, commit, into)
     assert refused.value.rule == gitsource.OUT_OF_REACH
+    # The start of the path as a message shows it, and the numbers of all of it.
+    path = "/".join([*folders, leaf])
+    assert refused.value.message == (
+        f"not scanned: the scanner cannot reach {path[:60]}… "
+        f"(length {len(path)}, folders {len(folders)})")
+    assert list(into.iterdir()) == []
+
+
+def test_a_submodule_too_deep_is_never_written(server, tmp_path):
+    tree = tree_of(server, ("160000", SHA, "dep"))
+    for _ in range(201):
+        tree = tree_of(server, ("040000", tree, "a"))
+    into = tmp_path / "co"
+    assert refused_as(server, commit_holding(server, tree), into).rule == gitsource.OUT_OF_REACH
     assert list(into.iterdir()) == []
 
 
@@ -946,7 +961,7 @@ def test_200_folders_are_not_too_many(server, tmp_path):
 def test_what_git_cannot_write_is_a_failed_fetch(
         server, tmp_path, monkeypatch, what):
     """Without the check before it, which would have named the path first."""
-    monkeypatch.setattr(gitsource, "_refuse_what_cannot_be_reached", lambda git, into: None)
+    monkeypatch.setattr(gitsource, "_refuse_before_writing", lambda git, into: None)
     into = tmp_path / "co"
     folders, leaf = parts_of(room_in(into) + 20)
     mode = "120000" if what == "a link" else "100644"
@@ -1075,3 +1090,394 @@ def test_a_machine_that_checks_out_sparsely_gets_nothing_passed_in_part(
     guarddog.answer_tree("pkg", commit, clean_report("pkg"))
     assert run(requirements(line(server, commit))) == 0
     assert scanned(guarddog, commit) == {"a.py": "$Id$\n", "d/b.py": "b\n"}
+
+
+# --- what a commit may hold -------------------------------------------------------
+
+def tree_of(server, *entries: tuple[str, str, str]) -> str:
+    """A tree of (mode, object, name), made in the repository of `pkg`."""
+    work = server.work / "pkg"
+    if not work.exists():
+        server.commit("pkg", {})
+    kinds = {"040000": "tree", "160000": "commit"}
+    return git_in(work, "mktree", "--missing", data="".join(
+        f"{mode} {kinds.get(mode, 'blob')} {oid}\t{name}\n" for mode, oid, name in entries))
+
+
+def blob_of(server, content: str) -> str:
+    server.commit("pkg", {})
+    return git_in(server.work / "pkg", "hash-object", "-w", "--stdin", data=content)
+
+
+def commit_holding(server, tree: str) -> str:
+    work = server.work / "pkg"
+    git_in(work, "update-ref", "HEAD", git_in(work, "commit-tree", tree, "-m", "c"))
+    server.publish("pkg")
+    return git_in(work, "rev-parse", "HEAD")
+
+
+def ten_of(server, mode: str, oid: str) -> str:
+    return tree_of(server, *((mode, oid, f"n{n}") for n in range(10)))
+
+
+def expanding(server, levels: int) -> str:
+    """A commit of `levels` trees and one blob, which holds 10**levels files."""
+    tree = ten_of(server, "100644", blob_of(server, "a\n"))
+    for _ in range(levels - 1):
+        tree = ten_of(server, "040000", tree)
+    return commit_holding(server, tree)
+
+
+def refused_as(server, commit: str, into: Path) -> gitsource.FetchError:
+    with pytest.raises(gitsource.FetchError) as refused:
+        checked_out(server, commit, into)
+    return refused.value
+
+
+def test_a_few_objects_that_name_too_many_files_are_refused(server, tmp_path, monkeypatch):
+    monkeypatch.setattr(gitsource, "_MAX_ENTRIES", 50)
+    into = tmp_path / "co"
+    refused = refused_as(server, expanding(server, 3), into)
+    assert refused.rule == "git-too-large"
+    assert refused.message == "not scanned: the commit holds more than 50 files and folders"
+    assert list(into.iterdir()) == []
+
+
+def started_gits(monkeypatch) -> list[subprocess.Popen]:
+    """Every git started from here on."""
+    started: list[subprocess.Popen] = []
+    real = subprocess.Popen.__init__
+
+    def init(process, args, *rest, **kwargs):
+        if args[0] == "git":
+            started.append(process)
+        real(process, args, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", init)
+    return started
+
+
+@pytest.fixture
+def endless(monkeypatch):
+    """For a commit whose listing would not end: nothing here waits for it to."""
+    monkeypatch.setattr(gitsource, "_MAX_ENTRIES", 50)
+    # Should the limit not hold, git is still killed before it writes for long.
+    monkeypatch.setattr(gitsource, "GIT_TIMEOUT_SECONDS", 15.0)
+
+
+def test_the_listing_is_stopped_early(server, tmp_path, monkeypatch, endless):
+    commit = expanding(server, 9)  # a billion files
+    filed = []
+    real = tempfile.TemporaryFile
+    monkeypatch.setattr(tempfile, "TemporaryFile", lambda *a, **k: filed.append(1) or real(*a, **k))
+    started = started_gits(monkeypatch)
+    with within(10):
+        refused = refused_as(server, commit, tmp_path / "co")
+    assert refused.rule == "git-too-large" and "files and folders" in refused.message
+    [listing] = [proc for proc in started if "ls-tree" in proc.args]
+    # git writes it to a pipe, and no temporary file is made to hold it.
+    assert listing.stdout is not None and filed == []
+    assert all(ended(proc.pid) for proc in started)
+
+
+def empty_folders(server, levels: int) -> str:
+    """A commit of `levels` trees, which holds 10**levels folders and no file."""
+    tree = tree_of(server)
+    for _ in range(levels):
+        tree = ten_of(server, "040000", tree)
+    return commit_holding(server, tree)
+
+
+def test_nested_empty_folders_are_counted(server, tmp_path, endless):
+    commit = empty_folders(server, 9)
+    with within(30):
+        refused = refused_as(server, commit, tmp_path / "co")
+    # Not by the listing's limit, which a listing this long would pass too.
+    assert refused.rule == "git-too-large" and "files and folders" in refused.message
+
+
+def test_a_folder_is_only_counted_and_not_judged_by_its_path(server, tmp_path):
+    """Nothing is written for an empty one, however deep it lies."""
+    tree = tree_of(server)
+    for _ in range(gitsource._MAX_DEPTH + 10):
+        tree = tree_of(server, ("040000", tree, "a"))
+    commit = commit_holding(server, tree_of(
+        server, ("040000", tree, "deep"), ("100644", blob_of(server, "a\n"), "a.py")))
+    into = tmp_path / "co"
+    assert checked_out(server, commit, into) == {}
+    assert os.listdir(into) == ["a.py"]
+
+
+def test_one_large_blob_named_many_times_is_refused_by_its_listed_size(
+        server, tmp_path, monkeypatch):
+    monkeypatch.setattr(gitsource, "_MAX_BYTES", 10_000)
+    commit = commit_holding(server, ten_of(
+        server, "040000", ten_of(server, "100644", blob_of(server, "x" * 1000))))
+    into = tmp_path / "co"
+    refused = refused_as(server, commit, into)
+    assert refused.rule == "git-too-large"
+    assert refused.message == (
+        "not scanned: the commit's files add up to more than 10,000 bytes as listed")
+    assert list(into.iterdir()) == []
+
+
+#: Seven entries (four files, the folders `d` and `d/e`, and a link) and 24
+#: bytes: 11, 2, 3 and 4 in the files, and the 4 of what the link names.
+NORMAL = {".gitattributes": "*.txt text\n", "a.py": "a\n", "d/b.py": "bb\n",
+          "d/e/c.txt": "ccc\n"}
+
+
+@pytest.mark.parametrize("entries, size, over", [
+    (7, 24, None), (6, 24, "files and folders"), (7, 23, "bytes as listed")],
+    ids=["exactly-both", "one-entry-more", "one-byte-more"])
+def test_exactly_a_limit_is_accepted_and_one_more_is_not(
+        server, tmp_path, monkeypatch, entries, size, over):
+    monkeypatch.setattr(gitsource, "_MAX_ENTRIES", entries)
+    monkeypatch.setattr(gitsource, "_MAX_BYTES", size)
+    commit = server.commit("pkg", NORMAL, links={"l": "a.py"})
+    into = tmp_path / "co"
+    if over:
+        refused = refused_as(server, commit, into)
+        assert refused.rule == "git-too-large" and over in refused.message
+        assert list(into.iterdir()) == []
+    else:
+        assert checked_out(server, commit, into) == {}
+        assert (into / "d" / "e" / "c.txt").read_text() == "ccc\n"
+        assert os.readlink(into / "l") == "a.py"
+
+
+def test_a_submodule_is_one_entry_of_no_bytes(server, tmp_path, monkeypatch):
+    monkeypatch.setattr(gitsource, "_MAX_ENTRIES", 2)
+    monkeypatch.setattr(gitsource, "_MAX_BYTES", 2)
+    commit = server.commit("pkg", {"a.py": "a\n"}, gitlinks=("dep",))
+    assert list(checked_out(server, commit, tmp_path / "co")) == [gitsource.SUBMODULE]
+    monkeypatch.setattr(gitsource, "_MAX_ENTRIES", 1)
+    assert refused_as(server, commit, tmp_path / "again").rule == "git-too-large"
+
+
+def test_the_limits_are_guarddogs_own_for_an_archive():
+    assert (gitsource._MAX_ENTRIES, gitsource._MAX_BYTES) == (100_000, 2_147_483_648)
+
+
+def test_the_listing_may_be_far_longer_than_one_of_paths_that_can_be_opened():
+    longest = os.pathconf("/", "PC_PATH_MAX") + gitsource._KEPT
+    assert gitsource._MAX_LISTING_BYTES == 1_073_741_824
+    assert gitsource._MAX_LISTING_BYTES > 2 * gitsource._MAX_ENTRIES * longest
+
+
+def listed(server, commit: str) -> bytes:
+    """What git prints for the first listing of `commit`."""
+    return subprocess.run(
+        ["git", "ls-tree", "-r", "-t", "-l", "-z", commit], cwd=server.work / "pkg",
+        capture_output=True, check=True).stdout
+
+
+@pytest.mark.parametrize("short", [0, 1], ids=["exactly", "one-byte-more"])
+def test_a_listing_at_its_limit_is_accepted_and_one_byte_more_is_not(
+        server, tmp_path, monkeypatch, short):
+    commit = server.commit("pkg", NORMAL)
+    limit = len(listed(server, commit)) - short
+    monkeypatch.setattr(gitsource, "_MAX_LISTING_BYTES", limit)
+    into = tmp_path / "co"
+    if not short:
+        assert checked_out(server, commit, into) == {}
+        return
+    refused = refused_as(server, commit, into)
+    assert (refused.rule, refused.message) == (
+        "git-too-large", f"not scanned: git's listing of the commit is more than {limit:,} bytes")
+    assert list(into.iterdir()) == []
+
+
+def test_a_long_name_over_many_folders_is_stopped_early(
+        server, tmp_path, monkeypatch, endless):
+    """A handful of objects, and a listing of 10**9 folders under one long name."""
+    monkeypatch.setattr(gitsource, "_MAX_ENTRIES", 10**12)
+    monkeypatch.setattr(gitsource, "_MAX_LISTING_BYTES", 5_000_000)
+    tree = tree_of(server)
+    for _ in range(9):
+        tree = ten_of(server, "040000", tree)
+    commit = commit_holding(server, tree_of(server, ("040000", tree, "a" * 100_000)))
+    with within(10):
+        refused = refused_as(server, commit, tmp_path / "co")
+    assert refused.rule == "git-too-large" and "listing" in refused.message
+
+
+#: A record as `ls-tree -l -z` prints it.
+def record(path: bytes) -> bytes:
+    return b"100644 blob " + b"1" * 40 + b"       2\t" + path + b"\0"
+
+
+@pytest.mark.parametrize("size", [1, 7, 64, 100_000])
+def test_records_are_the_same_however_the_listing_is_cut(size):
+    long, short = b"d/" * 300 + b"f", b"a/b\t.py"  # a name may hold a tab
+    listing = record(long) + record(short)
+    chunks = [listing[at:at + size] for at in range(0, len(listing), size)]
+    about = [b"100644", b"blob", b"1" * 40, b"2"]
+    head = record(long).index(b"\t") + 1
+    assert list(gitsource._parsed(chunks)) == [
+        (about, long[:gitsource._KEPT - head], len(long), 300), (about, short, len(short), 1)]
+
+
+def test_a_long_record_is_not_held():
+    """Held whole, it would be joined up again with every read of it."""
+    piece = b"d/" * (1 << 15)
+    chunks = (chunk for part in ([record(b"")[:-1]], [piece] * 1000, [b"\0"]) for chunk in part)
+    tracemalloc.start()
+    try:
+        [(_, _, length, folders)] = list(gitsource._parsed(chunks))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert (length, folders) == (65_536_000, 32_768_000)
+    assert peak < 1_000_000
+
+
+def git_that(tmp_path, monkeypatch, command: str, does: str) -> None:
+    """Put ahead of git one that runs `does` for `command`, and is git otherwise."""
+    shim = tmp_path / "shim" / "git"
+    shim.parent.mkdir()
+    shim.write_text(f'#!/bin/sh\ncase " $* " in *{command}*)\n{does}\n;; esac\n'
+                    f'exec {shutil.which("git")} "$@"\n')
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim.parent}{os.pathsep}{os.environ['PATH']}")
+
+
+#: The first listing, as the arguments of git name it: the only one with sizes.
+FIRST_LISTING = '" ls-tree "*" -l "'
+
+
+def test_a_size_git_does_not_give_is_a_failed_fetch_and_the_sweep_goes_on(
+        server, guarddog, requirements, tmp_path, monkeypatch, capsys):
+    """git prints BAD for an object it does not have, and ends well."""
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    git_that(tmp_path, monkeypatch, FIRST_LISTING,
+             f"printf '100644 blob {'0' * 40}     BAD\\ta.py\\000'; exit 0")
+    guarddog.answer("idna", "1.0", clean_report("idna"))
+    assert run(requirements(line(server, commit), "idna==1.0")) == 1
+    out = capsys.readouterr().out
+    assert f"INCOMPLETE {key(commit)}  (git-fetch-failed)" in out
+    assert "git gives no size for an object the commit names: a.py" in out
+    assert "Traceback" not in out and guarddog.scans() == ["idna==1.0"]
+
+
+def test_a_commit_too_large_cannot_be_waived_and_the_sweep_goes_on(
+        server, guarddog, requirements, isolated_cache, monkeypatch, workspace, capsys):
+    monkeypatch.setattr(gitsource, "_MAX_ENTRIES", 1)
+    commit = server.commit("pkg", {"a.py": "a\n", "b.py": "b\n"})
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    guarddog.answer("idna", "1.0", clean_report("idna"))
+    waive(isolated_cache, key(commit), "git-too-large", "guarddog-cached")
+    assert run(requirements(line(server, commit), "idna==1.0")) == 1
+    out = capsys.readouterr().out
+    assert f"INCOMPLETE {key(commit)}  (git-too-large)" in out
+    assert "the commit holds more than 1 files and folders" in out and "cannot be waived" in out
+    assert "un it again" not in out
+    assert guarddog.trees() == [] and guarddog.scans() == ["idna==1.0"]
+    assert list(gc.load_cache()["entries"]) == ["idna==1.0@2.9.0"]
+    assert list(workspace.iterdir()) == []
+
+
+def hang_in_the_first_listing(tmp_path, monkeypatch) -> Path:
+    """git prints nothing there, and has started another process. Both are named."""
+    pids = tmp_path / "pids"
+    git_that(tmp_path, monkeypatch, FIRST_LISTING,
+             f"sleep 30 & echo $$ $! > {pids}.part; mv {pids}.part {pids}; wait")
+    return pids
+
+
+@pytest.mark.parametrize("limit", ["of the scan", "of every git call"])
+def test_the_time_limit_ends_a_first_listing_and_what_it_started(
+        server, guarddog, requirements, tmp_path, monkeypatch, workspace, capsys, limit):
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    pids = hang_in_the_first_listing(tmp_path, monkeypatch)
+    flags = ("--scan-timeout", "3") if limit == "of the scan" else ()
+    if not flags:
+        monkeypatch.setattr(gitsource, "GIT_TIMEOUT_SECONDS", 3.0)
+    started = time.monotonic()
+    assert run(requirements(line(server, commit)), *flags) == 1
+    assert time.monotonic() - started < 10
+    assert "git-fetch-failed: no result after " in capsys.readouterr().out
+    assert all(ended(int(pid)) for pid in pids.read_text().split())
+    assert guarddog.trees() == [] and list(workspace.iterdir()) == []
+
+
+@pytest.mark.parametrize("signum, status", [
+    (signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129)])
+def test_a_signal_ends_a_first_listing_and_what_it_started(
+        server, guarddog, requirements, tmp_path, monkeypatch, workspace, signum, status):
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    pids = hang_in_the_first_listing(tmp_path, monkeypatch)
+
+    def as_a_terminal_would_leave_them():
+        for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(each, signal.SIG_DFL)
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "supply_chain_guards.guarddog_cached",
+         str(requirements(line(server, commit)))],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        preexec_fn=as_a_terminal_would_leave_them)
+    for _ in range(200):
+        if pids.exists():
+            break
+        time.sleep(0.05)
+    proc.send_signal(signum)
+    out = proc.communicate(timeout=10)[0]
+    assert proc.returncode == status, out
+    assert all(ended(int(pid)) for pid in pids.read_text().split())
+    assert list(workspace.iterdir()) == []
+
+
+def test_the_time_limit_holds_for_a_git_that_closes_its_output_and_goes_on(
+        server, tmp_path, monkeypatch):
+    monkeypatch.setattr(gitsource, "GIT_TIMEOUT_SECONDS", 3.0)
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    pid = tmp_path / "pid"
+    git_that(tmp_path, monkeypatch, FIRST_LISTING,
+             f"echo $$ > {pid}; exec >&- 2>&-; exec sleep 20")
+    with within(10):
+        refused = refused_as(server, commit, tmp_path / "co")
+    assert refused.rule == "git-fetch-failed"
+    assert refused.message.startswith("no result after ")
+    assert ended(int(pid.read_text()))
+
+
+def test_what_git_says_while_listing_does_not_stop_it(server, tmp_path, monkeypatch):
+    """More than a pipe holds, which git would wait on if it were not read."""
+    monkeypatch.setattr(gitsource, "GIT_TIMEOUT_SECONDS", 10.0)
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    git_that(tmp_path, monkeypatch, FIRST_LISTING, "head -c 1000000 /dev/zero >&2")
+    assert checked_out(server, commit, tmp_path / "co") == {}
+
+
+def test_all_that_git_says_while_listing_is_heard(server, tmp_path, monkeypatch):
+    """In two reads, and what failed is named in the first."""
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    git_that(tmp_path, monkeypatch, FIRST_LISTING,
+             "echo 'fatal: boom' >&2; sleep 0.5; echo 'and more' >&2; exit 128")
+    assert refused_as(server, commit, tmp_path / "co").message == (
+        "git ls-tree failed: fatal: boom")
+
+
+@pytest.mark.parametrize("does, said", [
+    ("exec >&-; sleep 0.5; echo 'fatal: boom' >&2; exit 128", "fatal: boom"),
+    ("printf 'fatal: \\377\\n' >&2; exit 128", "fatal: \ufffd"),
+    ("exit 1", "(no output)"),
+    ("echo 'fatal: boom' >&2; kill -9 $$", "fatal: boom"),
+], ids=["said-after-its-output-ended", "not-utf-8", "without-a-word", "killed"])
+def test_however_the_first_listing_ends_badly_it_is_a_failed_fetch(
+        server, tmp_path, monkeypatch, does, said):
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    git_that(tmp_path, monkeypatch, FIRST_LISTING, does)
+    refused = refused_as(server, commit, tmp_path / "co")
+    assert (refused.rule, refused.message) == ("git-fetch-failed", f"git ls-tree failed: {said}")
+    assert list((tmp_path / "co").iterdir()) == []
+
+
+def test_a_first_listing_that_fails_is_a_failed_fetch(server, tmp_path, monkeypatch):
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    git_that(tmp_path, monkeypatch, FIRST_LISTING, "echo 'fatal: boom' >&2; exit 128")
+    refused = refused_as(server, commit, tmp_path / "co")
+    assert (refused.rule, refused.message) == (
+        "git-fetch-failed", "git ls-tree failed: fatal: boom")
+    assert list((tmp_path / "co").iterdir()) == []
