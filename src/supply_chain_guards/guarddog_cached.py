@@ -137,8 +137,8 @@ A rule can also say that something was not scanned. Waiving one does not make
 it clean: it is named on every run as accepted without being scanned. Where
 there is no exact thing to accept, or fetching it is unsafe, or running again
 may read it (a failed fetch, a git scan that did not finish), or the scanner
-cannot reach what was written, the rule cannot be waived at all
-(`NOT_WAIVABLE`).
+cannot reach what was written, or a commit holds more than is checked out, the
+rule cannot be waived at all (`NOT_WAIVABLE`).
 
 A file is used only if its `schema` is `ACCEPTED_SCHEMA`: one with another, or
 with none, waives nothing, since its records may not mean what they would here.
@@ -213,7 +213,7 @@ ACCEPTED = "accepted"
 #: Rules that did not run which no waiver clears.
 NOT_WAIVABLE = frozenset({
     sources.UNIDENTIFIED, sources.NOT_UNDERSTOOD, sources.REFUSED, gitsource.FETCH_FAILED,
-    gitsource.SCAN_INCOMPLETE, gitsource.OUT_OF_REACH,
+    gitsource.SCAN_INCOMPLETE, gitsource.OUT_OF_REACH, gitsource.TOO_LARGE,
 })
 
 #: Rules that say some code was not read at all.

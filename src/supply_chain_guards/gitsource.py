@@ -35,17 +35,28 @@ cannot open or what was never written. So a path too long for that is code that
 is never read. A commit that lists one, or one too deep
 to walk and remove, is refused before anything is written, and after the
 checkout everything listed must be there to be walked.
+
+How much a commit may hold
+--------------------------
+A tree can name the same subtree any number of times, so a few small objects
+can expand until the disk is full. So a commit that lists too many files and
+folders, or whose files add up to too much, is refused before anything is
+written. The listing is judged as git prints it, since it too is as long as
+the expanded tree. The sizes are as listed: `.gitattributes` can make a file
+larger as it is written, and what a server sends is limited only by time.
 """
 from __future__ import annotations
 
 import os
 import re
+import selectors
 import shlex
 import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from contextlib import closing
 from pathlib import Path
 
 from supply_chain_guards.sources import GIT_SCHEMES, GitRef, printable, scrub
@@ -64,6 +75,13 @@ OUTWARD_LINK = "git-outward-link"
 SCAN_INCOMPLETE = "git-scan-incomplete"
 # Nor was it here: some of it lies where the scanner cannot reach.
 OUT_OF_REACH = "git-path-unreachable"
+# Nor is anything checked out: the commit holds more than the gate writes.
+TOO_LARGE = "git-too-large"
+
+#: The most a commit may list, folders included, and the most its files may add
+#: up to as listed: GuardDog's own limits for an archive it unpacks.
+_MAX_ENTRIES = 100_000
+_MAX_BYTES = 2 * 1024**3
 
 #: Folders in folders: more than any real project has, and few enough to
 #: remove again, which holds a file open for each.
@@ -169,23 +187,30 @@ class _Git:
                                         self.env.get("PATH", os.defpath).split(os.pathsep))),
         )
 
-    def run(self, *args: str, stdin: bytes | None = None,
-            stdout=subprocess.PIPE) -> tuple[int, bytes, str]:
+    def _limit(self) -> float:
+        """How long a git call that starts now may take."""
         limit = GIT_TIMEOUT_SECONDS
         if self.deadline is not None:
             limit = min(limit, max(self.deadline - time.monotonic(), 0.0))
+        return limit
+
+    def _start(self, args: tuple[str, ...], stdin: int, stdout) -> subprocess.Popen:
         argv = ["git", *(word for setting in _CONFIG for word in ("-c", setting)), *args]
-        proc = subprocess.Popen(
+        return subprocess.Popen(
             argv, cwd=self.directory, env=self.env, start_new_session=True,
-            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-            stdout=stdout, stderr=subprocess.PIPE,
+            stdin=stdin, stdout=stdout, stderr=subprocess.PIPE,
         )
+
+    def run(self, *args: str, stdin: bytes | None = None,
+            stdout=subprocess.PIPE) -> tuple[int, bytes, str]:
+        limit = self._limit()
+        proc = self._start(args, subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                           stdout)
         try:
             out, err = proc.communicate(stdin, timeout=limit)
         except subprocess.TimeoutExpired:
             _kill(proc)
-            raise FetchError(FETCH_FAILED,
-                             f"no result after {limit:.3g}s; git killed. Run it again")
+            raise _out_of_time(limit)
         except BaseException:
             # Ctrl-C does not reach a child in another session, so end it here.
             _kill(proc)
@@ -195,8 +220,43 @@ class _Git:
     def output(self, *args: str, stdin: bytes | None = None, stdout=subprocess.PIPE) -> bytes:
         status, out, err = self.run(*args, stdin=stdin, stdout=stdout)
         if status != 0:
-            raise FetchError(FETCH_FAILED, f"git {args[0]} failed: {_last_said(err)}")
+            raise _failed(args[0], err)
         return out
+
+    def stream(self, *args: str) -> Iterator[bytes]:
+        """As `output`, but yield what git prints as it prints it.
+
+        A caller that may stop before the end has to close this, which kills git.
+        """
+        limit = self._limit()
+        end = time.monotonic() + limit
+        said = bytearray()
+        with self._start(args, subprocess.DEVNULL, subprocess.PIPE) as proc:
+            try:
+                # Both pipes are read, so that neither fills and stops git.
+                with selectors.DefaultSelector() as pipes:
+                    pipes.register(proc.stdout, selectors.EVENT_READ)
+                    pipes.register(proc.stderr, selectors.EVENT_READ)
+                    while pipes.get_map():
+                        if (left := end - time.monotonic()) <= 0:
+                            raise _out_of_time(limit)
+                        for ready, _ in pipes.select(left):
+                            if not (data := os.read(ready.fd, 1 << 16)):
+                                pipes.unregister(ready.fileobj)
+                            elif ready.fileobj is proc.stdout:
+                                yield data
+                            else:
+                                said += data
+                try:
+                    proc.wait(max(end - time.monotonic(), 0.0))
+                except subprocess.TimeoutExpired:
+                    raise _out_of_time(limit) from None
+            except BaseException:
+                # Closing this, too: Python raises GeneratorExit at the yield.
+                _kill(proc)
+                raise
+        if proc.returncode != 0:
+            raise _failed(args[0], said.decode("utf-8", errors="replace"))
 
     def use_batch_mode_ssh(self) -> None:
         """Keep the ssh command the machine uses, and stop it asking anything."""
@@ -226,6 +286,14 @@ def _last_said(stderr: str, secrets: tuple[str, ...] = ()) -> str:
     if chosen == "fatal: Could not read from remote repository." and lines[0] != chosen:
         chosen = next((line for line in lines if not line.startswith("Warning:")), chosen)
     return scrub(chosen, secrets)[:300]
+
+
+def _out_of_time(limit: float) -> FetchError:
+    return FetchError(FETCH_FAILED, f"no result after {limit:.3g}s; git killed. Run it again")
+
+
+def _failed(command: str, stderr: str) -> FetchError:
+    return FetchError(FETCH_FAILED, f"git {command} failed: {_last_said(stderr)}")
 
 
 def _fetch_error(stderr: str, secrets: tuple[str, ...]) -> FetchError:
@@ -261,6 +329,16 @@ def _is_lfs_pointer(head: bytes) -> bool:
     return False
 
 
+def _parsed(chunks: Iterable[bytes]) -> Iterator[tuple[list[bytes], bytes]]:
+    """(what is said of it, path) of each entry in what `ls-tree -z` prints."""
+    rest = b""
+    for chunk in chunks:
+        *records, rest = (rest + chunk).split(b"\0")
+        for record in records:
+            about, _, path = record.partition(b"\t")
+            yield about.split(), path
+
+
 def _entries(git: _Git, revision: str) -> Iterator[tuple[bytes, bytes, bytes]]:
     """(mode, object, path) of all a commit lists.
 
@@ -269,29 +347,50 @@ def _entries(git: _Git, revision: str) -> Iterator[tuple[bytes, bytes, bytes]]:
     with tempfile.TemporaryFile() as listing:
         git.output("ls-tree", "-r", "-z", revision, stdout=listing)
         listing.seek(0)
-        rest = b""
-        while chunk := listing.read(1 << 16):
-            *records, rest = (rest + chunk).split(b"\0")
-            for record in records:
-                about, _, path = record.partition(b"\t")
-                mode, _, oid = about.split()
-                yield mode, oid, path
+        for (mode, _, oid), path in _parsed(iter(lambda: listing.read(1 << 16), b"")):
+            yield mode, oid, path
+
+
+def _shown(path: bytes) -> str:
+    """The start of a path, which can be of any length."""
+    return printable(path[:60].decode("utf-8", errors="replace")) + "…" * (len(path) > 60)
 
 
 def _out_of_reach(path: bytes) -> FetchError:
-    shown = printable(path[:60].decode("utf-8", errors="replace")) + "…" * (len(path) > 60)
     return FetchError(OUT_OF_REACH, (
-        f"not scanned: the scanner cannot reach {shown} "
+        f"not scanned: the scanner cannot reach {_shown(path)} "
         f"(length {len(path)}, folders {path.count(b'/')})"))
 
 
-def _refuse_what_cannot_be_reached(git: _Git, into: Path) -> None:
-    """Before anything is written: a path too long to open, or too deep."""
+def _refuse_before_writing(git: _Git, into: Path) -> None:
+    """Before anything is written: too much of it, or a path too long or too deep.
+
+    Judged as git prints the listing, which is as long as the expanded tree and
+    not as the objects it is made of. Git is killed at the first refusal.
+    """
     # PATH_MAX counts the closing NUL, and a "/" joins the two.
     room = os.pathconf(into, "PC_PATH_MAX") - len(os.fsencode(into)) - 2
-    for _, _, path in _entries(git, "FETCH_HEAD"):
-        if len(path) > room or path.count(b"/") > _MAX_DEPTH:
-            raise _out_of_reach(path)
+    entries = size_listed = 0
+    # -t lists the folders too: folders of folders can be any number with no file.
+    with closing(git.stream("ls-tree", "-r", "-t", "-l", "-z", "FETCH_HEAD")) as listing:
+        for (_, kind, _, size), path in _parsed(listing):
+            entries += 1
+            if entries > _MAX_ENTRIES:
+                raise FetchError(TOO_LARGE, (
+                    f"not scanned: the commit holds more than {_MAX_ENTRIES:,} files and folders"))
+            if kind == b"tree":
+                continue  # Only counted: nothing is written for one but what it holds.
+            if kind != b"commit":  # A submodule has no size, and nothing is written of it.
+                if not size.isdigit():  # "BAD", for an object git does not have
+                    raise FetchError(FETCH_FAILED, (
+                        f"git gives no size for an object the commit names: {_shown(path)}"))
+                size_listed += int(size)
+                if size_listed > _MAX_BYTES:
+                    raise FetchError(TOO_LARGE, (
+                        "not scanned: the commit's files add up to more than "
+                        f"{_MAX_BYTES:,} bytes as listed"))
+            if len(path) > room or path.count(b"/") > _MAX_DEPTH:
+                raise _out_of_reach(path)
 
 
 def _require_reached(into: Path, entries: list[tuple[bytes, bytes, bytes]]) -> None:
@@ -370,7 +469,7 @@ def checkout(source: GitRef, into: Path, deadline: float | None) -> dict[str, st
                                  "--", source.url, source.commit)
         if status != 0:
             raise _fetch_error(err, source.secrets)
-        _refuse_what_cannot_be_reached(git, into)
+        _refuse_before_writing(git, into)
         head = git.output("rev-parse", "--verify", "FETCH_HEAD^{commit}").decode().strip()
         if head != source.commit:
             raise FetchError(FETCH_FAILED,
