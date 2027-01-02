@@ -523,7 +523,11 @@ def test_all_lists_reviewed_reports_too(capsys):
 # --- what the review list tells the reader --------------------------------------
 
 def listed(out: str) -> dict[str, list[str]]:
-    """The lines under each report of a list, by its cache key, in the order listed."""
+    """The lines under each report of a list, in the order listed.
+
+    By the first word of the report's own line, which for a PyPI release is its
+    cache key.
+    """
     reports: dict[str, list[str]] = {}
     under = None
     for line in out.splitlines():
@@ -564,7 +568,8 @@ def test_the_list_says_which_reports_it_holds(capsys, flags, says):
     lines = capsys.readouterr().out.splitlines()
     first = [at for at, line in enumerate(lines) if line.startswith("  p==1.0@2.9.0")]
     assert len(first) == 1
-    assert says in lines[first[0] - 1]
+    # The counts further up also say "awaiting review", in lower case.
+    assert says in [line for line in lines[:first[0]] if line.strip()][-1]
 
 
 @pytest.mark.parametrize("outcome", gr.OUTCOMES)

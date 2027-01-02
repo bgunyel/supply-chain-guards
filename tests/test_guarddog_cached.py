@@ -1653,30 +1653,39 @@ def test_the_command_runs_as_installed(guarddog, requirements):
 
 # --- what the sweep tells the reader ------------------------------------------
 
-def said(out: str, tmp_path) -> list[str]:
+def lines_without(out: str, tmp_path) -> list[str]:
     """The output's lines without the test's own directory, whose name holds the
     test's name and with it words that a test looks for."""
     return out.replace(str(tmp_path), "").splitlines()
 
 
-def test_an_unfinished_run_says_that_running_again_continues(guarddog, requirements, capsys):
-    assert run(requirements("a==1.0"), "--time-budget", "0") == gc.EXIT_UNFINISHED
-    after_the_names = capsys.readouterr().out.partition("never scanned:\n")[2].partition("\n\n")[2]
+#: Fewer skipped packages than the end of a sweep names, and more.
+SKIPPED = [2, 12]
+
+
+@pytest.mark.parametrize("skipped", SKIPPED)
+def test_an_unfinished_run_says_that_running_again_continues(
+        guarddog, requirements, capsys, skipped):
+    path = requirements(*(f"p{n:02}==1.0" for n in range(skipped)))
+    assert run(path, "--time-budget", "0") == gc.EXIT_UNFINISHED
+    last = capsys.readouterr().out.rstrip().splitlines()[-1]
     for fact in ("cached", "re-run", "continue"):
-        assert fact in after_the_names
+        assert fact in last
 
 
-def test_the_summary_says_how_many_packages_were_skipped(guarddog, requirements, capsys):
-    """All of them, more than are named at the end, and not the cached one."""
+@pytest.mark.parametrize("skipped", SKIPPED)
+def test_the_summary_says_how_many_packages_were_skipped(
+        guarddog, requirements, capsys, skipped):
+    """All of them, and not the cached one."""
     guarddog.answer("done", "1.0", clean_report("done"))
     run(requirements("done==1.0"))
-    path = requirements("done==1.0", *(f"p{n:02}==1.0" for n in range(12)))
+    path = requirements("done==1.0", *(f"p{n:02}==1.0" for n in range(skipped)))
     capsys.readouterr()
     assert run(path, "--time-budget", "0") == gc.EXIT_UNFINISHED
     summary = [line for line in capsys.readouterr().out.splitlines()
                if line.startswith("Summary:")]
     assert len(summary) == 1
-    assert " 12 skipped" in summary[0]
+    assert f" {skipped} skipped" in summary[0]
 
 
 def test_the_requirements_file_being_read_is_named(guarddog, requirements, capsys):
@@ -1698,7 +1707,7 @@ def test_a_requirements_file_that_is_not_there_is_named(guarddog, tmp_path, caps
 def test_removing_a_legacy_cache_is_said(guarddog, requirements, tmp_path, capsys):
     (tmp_path / gc.LEGACY_CACHE_NAME).write_text("{}")
     run(requirements())
-    about_it = [line for line in said(capsys.readouterr().out, tmp_path)
+    about_it = [line for line in lines_without(capsys.readouterr().out, tmp_path)
                 if gc.LEGACY_CACHE_NAME in line]
     assert len(about_it) == 1
     assert "Removed" in about_it[0] and "re-scanned" in about_it[0]
@@ -1707,7 +1716,18 @@ def test_removing_a_legacy_cache_is_said(guarddog, requirements, tmp_path, capsy
 def test_a_source_that_cannot_be_read_is_announced_as_not_scanned(
         guarddog, requirements, capsys):
     assert run(requirements("unpinned>=1.0")) == 1
-    assert "[not scanned] unpinned>=1.0" in capsys.readouterr().out.splitlines()
+    assert any("[not scanned]" in line and "unpinned>=1.0" in line
+               for line in capsys.readouterr().out.splitlines())
+
+
+def test_what_did_not_pass_comes_with_a_warning_to_read_before_accepting(
+        guarddog, requirements, capsys):
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    assert run(requirements("bad==1.0")) == 1
+    warned = [line for line in capsys.readouterr().out.splitlines()
+              if "before accepting" in line]
+    assert len(warned) == 1
+    assert "matched code" in warned[0]
 
 
 def test_an_interrupted_run_says_how_far_it_got(
@@ -1725,7 +1745,8 @@ def test_an_interrupted_run_says_how_far_it_got(
         return real(accepted, name, version)
     monkeypatch.setattr(gc, "waived_rules", interrupt_at_d)
     assert run(requirements("a==1.0", "b==1.0", "c==1.0", "d==1.0")) == 130
-    told = [line for line in said(capsys.readouterr().out, tmp_path) if "Interrupted" in line]
+    told = [line for line in lines_without(capsys.readouterr().out, tmp_path)
+            if "Interrupted" in line]
     assert len(told) == 1
     for fact in ("1 cached", "2 scanned", "saved"):
         assert fact in told[0]
