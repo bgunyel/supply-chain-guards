@@ -311,7 +311,9 @@ A blocking finding is decided by a person, with `guarddog-review` and the
 for one package version, one git commit or one other index's files. GuardDog's
 full report for every completed scan is
 kept in `~/.cache/guarddog-cached/reports/`, because the cache stores where a
-rule fired, not what it matched.
+rule fired, not what it matched. A package that does not pass is pointed at its
+report, where there is one, and the line says so when the report is from another
+scan than the one the verdict rests on, or from one that cannot be told.
 
 ## Dependencies that are not from PyPI
 
@@ -616,13 +618,13 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-2633 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+2685 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
 network beyond the machine and no access to the real cache. The 70 that depend
 on what uv does, when told to build nothing and when run in the private copy,
 run the real `uv`, with a cache and settings of their own. Those that tell which
 Python uv takes need two minor versions of Python on the machine, and are
-skipped, saying so, where there is one. A mutation check plants 999
+skipped, saying so, where there is one. A mutation check plants 1015
 known defects in the code and the workflow, one at a time, and requires the
 tests to catch each one: to run, and to fail. Both run on every push to a
 `dev-NN` branch and every pull request into one or into main, and the gate

@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from conftest import FAILURES, NOT_RISKS, clean_report, risk
+from conftest import FAILURES, NOT_RISKS, clean_report, risk, within
 from supply_chain_guards import guarddog_cached as gc
 from supply_chain_guards import guarddog_review as gr
 from supply_chain_guards import sources
@@ -446,16 +446,7 @@ def test_the_cache_entry_keeps_what_the_verdict_and_the_output_need(guarddog):
     }]
 
 
-def test_a_report_says_what_was_asked_for_and_agrees_with_its_entry(guarddog, monkeypatch):
-    # A clock that never gives the same time twice: with the real one, two
-    # readings in the same second would look like one.
-    ticks = count()
-
-    class Clock:
-        @staticmethod
-        def now(tz=None):
-            return datetime(2026, 12, 18, tzinfo=timezone.utc) + timedelta(hours=next(ticks))
-    monkeypatch.setattr(gc, "datetime", Clock)
+def test_a_report_says_what_was_asked_for_and_agrees_with_its_entry(guarddog, clock):
     guarddog.answer("cuda-toolkit", "13.0.3", clean_report("cuda-toolkit"))
     entry = gc.scan_package("cuda-toolkit", "13.0.3.0", "2.9.0")
     stored = json.loads(gc.report_path("cuda-toolkit", "13.0.3.0", "2.9.0").read_text())
@@ -825,11 +816,33 @@ def test_the_packages_never_scanned_are_named(guarddog, requirements, capsys, sk
     assert listed.split("\n\n")[0].splitlines() == named
 
 
+def at(hour: int) -> str:
+    """The time the `clock` gives on its reading number `hour`, as it is written."""
+    return f"2026-12-18T{hour:02}:00:00+00:00"
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """A clock that gives an hour more at each reading, from `at(0)`.
+
+    With the real one, two scans in a test often fall in the same second and
+    look like one.
+    """
+    ticks = count()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 18, tzinfo=timezone.utc) + timedelta(hours=next(ticks))
+    monkeypatch.setattr(gc, "datetime", Clock)
+
+
 def test_every_failing_package_is_pointed_at_its_own_report(
-        guarddog, requirements, isolated_cache, capsys):
+        guarddog, requirements, isolated_cache, capsys, clock):
     """Every one that has a report, however it failed: blocked by this run's scan
     or by a cached one, or not fully checked while an earlier report is still
-    there. One with no report is given no path."""
+    there, which is said to be another scan's. One with no report is given no
+    path."""
     for name in ("bad", "cached", "bare", "lost"):
         guarddog.answer(name, "1.0", clean_report(name, risks=[risk("high")]))
     # `lost` keeps its report and loses its cache entry, then fails to scan.
@@ -843,15 +856,11 @@ def test_every_failing_package_is_pointed_at_its_own_report(
 
     assert run(requirements(
         "bad==1.0", "cached==1.0", "lost==1.0", "bare==1.0", "gone==1.2.3")) == 1
-    listed = capsys.readouterr().out.split("Not passed:\n")[1].split("\n\n")[0]
-
-    def pointer(name):
-        return f"matched code: {gc.report_path(name, '1.0', '2.9.0')}"
-    assert [line.strip() for line in listed.splitlines()] == [
-        "BLOCKED    bad==1.0  (threat-network-exfiltration)", pointer("bad"),
-        "BLOCKED    cached==1.0  (threat-network-exfiltration)", pointer("cached"),
-        "INCOMPLETE lost==1.0  (a)", pointer("lost"),
-        "BLOCKED    bare==1.0  (threat-network-exfiltration)",
+    assert listed(capsys.readouterr().out) == [
+        blocked("bad"), pointer("bad"),
+        blocked("cached"), pointer("cached"),
+        "INCOMPLETE lost==1.0  (a)", pointer("lost", another(at(0))),
+        blocked("bare"),
         "INCOMPLETE gone==1.2.3  (fetch)"]
 
 
@@ -861,6 +870,257 @@ def test_an_incomplete_package_is_not_pointed_at_a_report_it_does_not_have(
     out = capsys.readouterr().out
     assert "INCOMPLETE gone==1.2.3" in out
     assert "matched code:" not in out
+
+
+# --- which scan the report it is pointed at is from ----------------------------
+
+#: A report's or an entry's `scanned_at`, when there is none at all.
+MISSING = object()
+#: The time of the entry's scan in the tests below, and of one that is another.
+MINE = at(0)
+OTHER = "2026-12-17T08:30:00+00:00"
+#: What a `scanned_at` can be that is not a time with a UTC offset.
+NOT_TIMES = [MISSING, None, 1766016000, [MINE], "yesterday", "",
+             "2026-12-18T00:00:00", "2026-12-18"]
+UNKNOWN = " (from an unknown scan)"
+
+
+def another(time: str) -> str:
+    return f" (from another scan, {time})"
+
+
+def report_of(name: str) -> Path:
+    return gc.report_path(name, "1.0", "2.9.0")
+
+
+def listed(out: str) -> list[str]:
+    """The lines under "Not passed"."""
+    return [line.strip() for line in out.split("Not passed:\n")[1].split("\n\n")[0].splitlines()]
+
+
+def pointer(name: str, said: str = "") -> str:
+    return f"matched code{said}: {report_of(name)}"
+
+
+def blocked(name: str) -> str:
+    return f"BLOCKED    {name}==1.0  (threat-network-exfiltration)"
+
+
+def with_time(holder: dict, time: object) -> dict:
+    kept = {k: v for k, v in holder.items() if k != "scanned_at"}
+    return kept if time is MISSING else {**kept, "scanned_at": time}
+
+
+def set_report_time(name: str, time: object) -> None:
+    """As in a report brought in from outside: what it says of when it was scanned."""
+    report = json.loads(report_of(name).read_text())
+    report[gc.REPORT_PROVENANCE_KEY] = with_time(report[gc.REPORT_PROVENANCE_KEY], time)
+    report_of(name).write_text(json.dumps(report))
+
+
+def sweep_of_times(guarddog, requirements, isolated_cache, capsys,
+                   entry: object = MINE, report: object = MINE) -> str:
+    """The output of a sweep of a cached, blocked `bad==1.0` whose entry and
+    report say they were scanned at these times."""
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    path = requirements("bad==1.0")
+    run(path)
+    cache = isolated_cache / "cache.json"
+    stored = json.loads(cache.read_text())
+    stored["entries"]["bad==1.0@2.9.0"] = with_time(stored["entries"]["bad==1.0@2.9.0"], entry)
+    cache.write_text(json.dumps(stored))
+    set_report_time("bad", report)
+    capsys.readouterr()
+    assert run(path) == 1
+    out = capsys.readouterr().out
+    assert "[cached] bad==1.0" in out
+    return out
+
+
+@pytest.mark.parametrize("entry, report, said", [
+    (MINE, MINE, ""),
+    # One instant, written with another offset.
+    (MINE, "2026-12-18T01:00:00+01:00", ""),
+    (MINE, OTHER, another(OTHER)),
+    # Printed to the second, as the wrapper writes a time.
+    (MINE, "2026-12-17T08:30:00.5+00:00", another(OTHER)),
+    # Newer than the entry: two projects can scan one package at once.
+    (MINE, "2026-12-19T08:30:00+00:00", another("2026-12-19T08:30:00+00:00")),
+    (MISSING, OTHER, another(OTHER)),
+    ("yesterday", OTHER, another(OTHER)),
+    (MINE, MISSING, UNKNOWN),
+    # Two missing times are not one time.
+    (MISSING, MISSING, UNKNOWN),
+    ("yesterday", "yesterday", UNKNOWN),
+])
+def test_the_line_says_which_scan_the_report_is_from(
+        guarddog, requirements, isolated_cache, capsys, clock, entry, report, said):
+    out = sweep_of_times(guarddog, requirements, isolated_cache, capsys, entry, report)
+    assert listed(out) == [blocked("bad"), pointer("bad", said)]
+
+
+@pytest.mark.parametrize("time", NOT_TIMES, ids=repr)
+def test_a_report_whose_time_is_not_one_is_from_an_unknown_scan(
+        guarddog, requirements, isolated_cache, capsys, clock, time):
+    out = sweep_of_times(guarddog, requirements, isolated_cache, capsys, report=time)
+    assert listed(out) == [blocked("bad"), pointer("bad", UNKNOWN)]
+
+
+@pytest.mark.parametrize("time", NOT_TIMES, ids=repr)
+def test_an_entry_whose_time_is_not_one_matches_no_report(
+        guarddog, requirements, isolated_cache, capsys, clock, time):
+    out = sweep_of_times(guarddog, requirements, isolated_cache, capsys, entry=time)
+    assert listed(out) == [blocked("bad"), pointer("bad", another(MINE))]
+
+
+@pytest.mark.parametrize("separator", ["\x1b", "\n"], ids=["esc", "newline"])
+def test_the_reports_time_is_printed_as_read_and_never_as_stored(
+        guarddog, requirements, isolated_cache, capsys, clock, separator):
+    """Any one character may stand between the date and the time of a string that parses."""
+    stored = OTHER.replace("T", separator)
+    assert datetime.fromisoformat(stored) == datetime.fromisoformat(OTHER)
+    out = sweep_of_times(guarddog, requirements, isolated_cache, capsys, report=stored)
+    assert stored not in out and "\x1b" not in out
+    assert listed(out) == [blocked("bad"), pointer("bad", another(OTHER))]
+
+
+@pytest.mark.parametrize("provenance", [MISSING, None, "text", 3, [], ["scanned_at"]], ids=repr)
+def test_a_report_with_no_provenance_to_read_is_from_an_unknown_scan(
+        guarddog, requirements, capsys, provenance):
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    path = requirements("bad==1.0")
+    run(path)
+    report = without(gc.REPORT_PROVENANCE_KEY, json.loads(report_of("bad").read_text()))
+    if provenance is not MISSING:
+        report[gc.REPORT_PROVENANCE_KEY] = provenance
+    report_of("bad").write_text(json.dumps(report))
+    capsys.readouterr()
+    assert run(path) == 1
+    assert listed(capsys.readouterr().out) == [blocked("bad"), pointer("bad", UNKNOWN)]
+
+
+#: Provenance that would be read, so that the rest of the file is what cannot be.
+PROVENANCE = f'"{gc.REPORT_PROVENANCE_KEY}": {{"scanned_at": "{MINE}"}}'.encode()
+UNREADABLE_REPORTS = {
+    "not-json": b"{",
+    "not-utf-8": b"{" + PROVENANCE + b', "n": "\xff"}',
+    "a-number-too-long": b"{" + PROVENANCE + b', "n": ' + b"1" * 5000 + b"}",
+    "nested-too-deeply": b"{" + PROVENANCE + b', "n": ' + b"[" * 100000 + b"]" * 100000 + b"}",
+    "a-list": b"[]",
+    "a-number": b"3",
+    "a-string": b'"text"',
+    "null": b"null",
+    # In its place, and not a file, so it is not opened.
+    "a-directory": Path.mkdir,
+    # A file that may not be read, so that reading it is an OSError.
+    "not-permitted": lambda path: path.touch(0),
+    # Nothing writes to it, so reading it would not end.
+    "a-named-pipe": os.mkfifo,
+}
+
+
+@pytest.mark.parametrize("content", UNREADABLE_REPORTS.values(), ids=UNREADABLE_REPORTS)
+def test_a_report_that_cannot_be_read_does_not_end_the_sweep(
+        guarddog, requirements, capsys, content):
+    if content is UNREADABLE_REPORTS["not-permitted"] and os.geteuid() == 0:
+        pytest.skip("root reads any file")
+    for name in ("bad", "worse"):
+        guarddog.answer(name, "1.0", clean_report(name, risks=[risk("high")]))
+    path = requirements("bad==1.0", "worse==1.0", "gone==1.2.3")
+    readable = run(path)
+    report_of("bad").unlink()
+    if callable(content):
+        content(report_of("bad"))
+    else:
+        report_of("bad").write_bytes(content)
+    capsys.readouterr()
+
+    with within(60):
+        assert run(path) == readable == 1
+    assert listed(capsys.readouterr().out) == [
+        blocked("bad"), pointer("bad", UNKNOWN), blocked("worse"), pointer("worse"),
+        "INCOMPLETE gone==1.2.3  (fetch)"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches any directory")
+def test_a_reports_directory_that_cannot_be_searched_does_not_end_the_sweep(
+        guarddog, requirements, capsys):
+    """Whether there is a report cannot be told, so no path is named."""
+    for name in ("bad", "worse"):
+        guarddog.answer(name, "1.0", clean_report(name, risks=[risk("high")]))
+    path = requirements("bad==1.0", "worse==1.0")
+    run(path)
+    capsys.readouterr()
+    gc.reports_dir().chmod(0)
+    try:
+        assert run(path) == 1
+    finally:
+        gc.reports_dir().chmod(0o755)
+    assert listed(capsys.readouterr().out) == [blocked("bad"), blocked("worse")]
+
+
+@pytest.mark.parametrize("report, said", [(MINE, another(MINE)), (MISSING, UNKNOWN)],
+                         ids=["a-time", "no-time"])
+@pytest.mark.parametrize("failure", [
+    {"raw": "Traceback: boom\n"},
+    {"report": clean_report("bad"), "sleep": 8},
+], ids=["unreadable-output", "killed"])
+def test_a_scan_that_left_no_time_matches_no_report(
+        guarddog, requirements, isolated_cache, capsys, clock, failure, report, said):
+    """An entry with no `scanned_at`, beside the report an earlier scan stored."""
+    guarddog.answer("bad", "1.0", clean_report("bad"))
+    path = requirements("bad==1.0")
+    assert run(path) == 0
+    set_report_time("bad", report)
+    (isolated_cache / "cache.json").unlink()
+    guarddog.answer("bad", "1.0", **failure)
+    capsys.readouterr()
+    assert run(path, "--scan-timeout", "2") == 1
+    assert listed(capsys.readouterr().out) == [
+        "INCOMPLETE bad==1.0  (guarddog-cached)", pointer("bad", said)]
+
+
+def test_a_blocked_package_whose_new_report_cannot_be_stored_has_another_scans(
+        guarddog, requirements, isolated_cache, capsys, monkeypatch, clock):
+    """The report there is a clean scan's, with none of the risks that block."""
+    guarddog.answer("bad", "1.0", clean_report("bad"))
+    path = requirements("bad==1.0")
+    assert run(path) == 0
+    (isolated_cache / "cache.json").unlink()
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    replace = gc.os.replace
+
+    def no_room_for_reports(source, target):
+        if Path(target).parent == gc.reports_dir():
+            raise OSError("no room")
+        replace(source, target)
+    monkeypatch.setattr(gc.os, "replace", no_room_for_reports)
+    capsys.readouterr()
+
+    for source in ("[scanning]", "[cached]"):
+        assert run(path) == 1
+        out = capsys.readouterr().out
+        assert f"{source} bad==1.0" in out
+        assert listed(out) == [blocked("bad"), pointer("bad", another(at(0)))]
+
+
+def test_an_incomplete_git_source_with_its_own_report_is_not_said_to_have_another(
+        server, guarddog, requirements, capsys, clock):
+    """Content that is not fetched makes it INCOMPLETE, and the rest was scanned."""
+    oid = "4" * 64
+    commit = server.commit("pkg", {"big.bin": "version https://git-lfs.github.com/spec/v1\n"
+                                              f"oid sha256:{oid}\nsize 5\n"})
+    guarddog.answer_tree("pkg", commit, clean_report("pkg"))
+    url = f"git+{server.url('pkg')}@{commit}"
+    identity = f"pkg @ git+ssh://example.test/pkg.git@{commit}"
+    path = requirements(f"pkg @ {url}")
+    for source in ("[scanning]", "[cached]"):
+        assert run(path) == 1
+        out = capsys.readouterr().out
+        assert f"{source} {identity}" in out
+        assert listed(out) == [
+            f"INCOMPLETE {identity}  (git-lfs)",
+            f"matched code: {gc.report_path(identity, None, '2.9.0')}"]
 
 
 def test_an_incomplete_package_is_shown_with_guarddogs_own_message(guarddog, requirements, capsys):
