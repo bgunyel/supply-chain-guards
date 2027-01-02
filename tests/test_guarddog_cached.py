@@ -474,7 +474,7 @@ def test_a_scan_that_reports_errors_keeps_guarddogs_message_and_stores_nothing(g
     guarddog.answer("pkg", "1.0", {"package": "pkg", "issues": 0,
                                    "errors": {"fetch": "HTTP 503"}})
     entry = gc.scan_package("pkg", "1.0", "2.9.0")
-    assert entry["errors"] == {"fetch": "HTTP 503"}
+    assert entry["errors"] == {"fetch": "HTTP 503; retried as 1: no release 1"}
     assert not gc.reports_dir().exists()
 
 
@@ -623,19 +623,18 @@ def test_a_failed_retry_keeps_the_first_error(guarddog, retry, beside):
 ])
 def test_two_attempts_that_fail_the_same_rule_are_both_explained(
         guarddog, first, second, message):
-    """And a risk that both of them show is listed once."""
     low, high = risk("low", rule="threat-a"), risk("high", rule="threat-b")
-    guarddog.answer("pkg", "1.0", clean_report("pkg", errors={"a": first}, risks=[low]))
+    guarddog.answer("pkg", "1.0", {"issues": 0, "errors": {"a": first}})
     guarddog.answer("pkg", "1", clean_report("pkg", errors={"a": second}, risks=[low, high]))
     entry = gc.scan_package("pkg", "1.0", "2.9.0")
     assert entry["errors"] == {"a": message}
     assert [r["threat_rule"] for r in entry["risks"]] == ["threat-a", "threat-b"]
 
 
-def test_a_retry_that_finds_nothing_keeps_what_the_first_attempt_showed(guarddog):
+def test_a_first_attempt_that_reached_the_release_keeps_what_it_showed(guarddog):
     guarddog.answer("pkg", "1.0", clean_report("pkg", errors={"a": "boom"}, risks=[risk("high")]))
     entry = gc.scan_package("pkg", "1.0", "2.9.0")
-    assert guarddog.scans() == ["pkg==1.0", "pkg==1"]
+    assert guarddog.scans() == ["pkg==1.0"]
     assert entry["errors"] == {"a": "boom"}
     assert [r["severity"] for r in entry["risks"]] == ["high"]
 
@@ -643,6 +642,18 @@ def test_a_retry_that_finds_nothing_keeps_what_the_first_attempt_showed(guarddog
 def test_a_canonical_version_is_not_retried(guarddog):
     gc.scan_package("pkg", "1.0.1", "2.9.0")
     assert guarddog.scans() == ["pkg==1.0.1"]
+
+
+def test_a_first_report_with_only_results_is_not_retried(guarddog):
+    guarddog.answer("pkg", "1.0", {"issues": 0, "errors": {"a": "boom"}, "results": {}})
+    gc.scan_package("pkg", "1.0", "2.9.0")
+    assert guarddog.scans() == ["pkg==1.0"]
+
+
+def test_a_first_report_with_only_risks_is_not_retried(guarddog):
+    guarddog.answer("pkg", "1.0", {"issues": 0, "errors": {"a": "boom"}, "risks": []})
+    gc.scan_package("pkg", "1.0", "2.9.0")
+    assert guarddog.scans() == ["pkg==1.0"]
 
 
 def test_get_guarddog_version(guarddog):
@@ -1345,6 +1356,132 @@ def test_a_refused_retry_with_neither_key_is_not_taken_for_a_failed_download(
     assert "INCOMPLETE odd==1.0  (guarddog-cached)" in out
     assert "guarddog-cached: retried as 1: unrecognised report shape" in out
     assert gc.load_cache()["entries"] == {}
+
+
+#: A first attempt that failed without saying anything about the spelling: its
+#: report has a key that a scan fills in, or there is no report.
+NOT_ABOUT_THE_SPELLING = [
+    *(({"report": clean_report("odd", errors={"a": "boom"}, risks=risks)}, "a", high)
+      for risks, high in (([risk("high")], True), ([risk("low")], False), ([], False))),
+    *(({"report": clean_report("odd", risks=risks), "exit": exit}, "guarddog-cached", bool(risks))
+      for exit in (1, -9) for risks in ([risk("high")], [])),
+    ({"report": clean_report("odd"), "sleep": 5}, "guarddog-cached", False),
+    ({"raw": "Traceback: boom\n"}, "guarddog-cached", False),
+    ({"raw": "[1, 2]"}, "guarddog-cached", False),
+]
+
+
+@pytest.mark.parametrize("first, rule, high", NOT_ABOUT_THE_SPELLING)
+def test_a_first_attempt_that_says_nothing_of_the_spelling_is_not_retried(
+        guarddog, requirements, isolated_cache, capsys, first, rule, high):
+    """So a clean answer for the other spelling cannot clear it."""
+    guarddog.answer("odd", "1.0", **first)
+    guarddog.answer("odd", "1", clean_report("odd"))
+    path = requirements("odd==1.0")
+    flags = ("--scan-timeout", "2") if "sleep" in first else ()
+    assert run(path, *flags) == 1
+    out = capsys.readouterr().out
+    assert f"INCOMPLETE odd==1.0  ({rule})" in out
+    assert ("threat-network-exfiltration [high]" in out) is high
+    assert guarddog.scans() == ["odd==1.0"]
+    assert gc.load_cache()["entries"] == {}
+    assert not gc.reports_dir().exists()
+    if high:
+        waive(isolated_cache, {"odd==1.0": [rule]})
+        assert run(path) == 1
+        assert "BLOCKED    odd==1.0  (threat-network-exfiltration)" in capsys.readouterr().out
+
+
+def neither_key(message: object, *, rule: str = "download-package") -> dict:
+    """The report of a release GuardDog could not get."""
+    return {"issues": 0, "errors": {rule: message}}
+
+
+@pytest.mark.parametrize("exit", [-9, 1])
+def test_a_retry_that_could_not_get_the_release_either_keeps_its_message_and_exit_code(
+        guarddog, requirements, isolated_cache, capsys, exit):
+    """Waiving the download does not clear how the retry exited."""
+    guarddog.answer("p", "1.0", neither_key("no such version"))
+    guarddog.answer("p", "1", neither_key("tar corrupt"), exit=exit)
+    path = requirements("p==1.0")
+    assert run(path) == 1
+    out = capsys.readouterr().out
+    assert "download-package: no such version; retried as 1: tar corrupt\n" in out
+    assert f"guarddog-cached: retried as 1: guarddog exited {exit}\n" in out
+    waive(isolated_cache, {"p==1.0": ["download-package"]})
+    assert run(path) == 1
+    assert "INCOMPLETE p==1.0  (guarddog-cached)" in capsys.readouterr().out
+    assert gc.load_cache()["entries"] == {}
+
+
+def test_a_waiver_for_the_download_covers_a_retry_that_fails_the_same_way(
+        guarddog, requirements, isolated_cache):
+    """The two failures have one name, whatever their messages say."""
+    guarddog.answer("p", "1.0", neither_key("no such version"))
+    guarddog.answer("p", "1", neither_key("tar corrupt"))
+    waive(isolated_cache, {"p==1.0": ["download-package"]})
+    assert run(requirements("p==1.0")) == 0
+
+
+@pytest.mark.parametrize("first, second, shown", [
+    ("404 from PyPI", "404 from PyPI", "404 from PyPI"),
+    # Equal once the lock's spelling is read as the retry's, everywhere in it.
+    ("no p 1.0 at /p/1.0/json", "no p 1 at /p/1/json", "no p 1.0 at /p/1.0/json"),
+    # Any other difference, and a difference the other way round, shows both.
+    ("no p 1.0", "no p 2", "no p 1.0; retried as 1: no p 2"),
+    ("no p 1", "no p 1.0", "no p 1; retried as 1: no p 1.0"),
+    ("no p 1.0", "no p 1.0.", "no p 1.0; retried as 1: no p 1.0."),
+    # Exactly: neither message may be a part of the other, at either end.
+    ("gone: killed", "gone", "gone: killed; retried as 1: gone"),
+    ("gone", "gone.", "gone; retried as 1: gone."),
+    ("tar: gone", "gone", "tar: gone; retried as 1: gone"),
+    ("gone", "tar: gone", "gone; retried as 1: tar: gone"),
+    # Nor is case or spacing set aside.
+    ("Gone", "gone", "Gone; retried as 1: gone"),
+    (" gone", "gone", " gone; retried as 1: gone"),
+    ("gone ", "gone", "gone ; retried as 1: gone"),
+    ("not found", "not  found", "not found; retried as 1: not  found"),
+    # Nor is any part of a long message or of one with several lines.
+    ("gone\nin a", "gone\nin b", "gone\nin a; retried as 1: gone\nin b"),
+    ("a\ngone", "b\ngone", "a\ngone; retried as 1: b\ngone"),
+    ("x" * 1000 + "a" + "x" * 1000, "x" * 1000 + "b" + "x" * 1000,
+     "x" * 1000 + "a" + "x" * 1000 + "; retried as 1: " + "x" * 1000 + "b" + "x" * 1000),
+    # Not strings.
+    (503, 503, "503"),
+    (503, 504, "503; retried as 1: 504"),
+    (503, "503", "503; retried as 1: 503"),
+    (None, "gone", "None; retried as 1: gone"),
+    (["1.0"], ["1"], "['1.0']; retried as 1: ['1']"),
+    ({"v": "1.0"}, "gone", "{'v': '1.0'}; retried as 1: gone"),
+    ("gone 1.0", None, "gone 1.0; retried as 1: None"),
+])
+def test_two_messages_are_shown_once_only_when_they_differ_in_the_spelling_alone(
+        guarddog, requirements, capsys, first, second, shown):
+    guarddog.answer("p", "1.0", neither_key(first))
+    guarddog.answer("p", "1", neither_key(second))
+    assert run(requirements("p==1.0")) == 1
+    assert f"      download-package: {shown}\n" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("first, second, shown", [
+    (1, 1, "guarddog exited 1"),
+    (1, -9, "guarddog exited 1; retried as 1: guarddog exited -9"),
+])
+def test_a_nonzero_exit_of_both_attempts_is_shown_once_only_when_it_is_the_same(
+        guarddog, requirements, capsys, first, second, shown):
+    guarddog.answer("p", "1.0", neither_key("gone"), exit=first)
+    guarddog.answer("p", "1", neither_key("gone"), exit=second)
+    assert run(requirements("p==1.0")) == 1
+    assert f"      guarddog-cached: {shown}\n" in capsys.readouterr().out
+
+
+def test_an_empty_risk_of_a_failed_retry_blocks(guarddog, requirements, isolated_cache, capsys):
+    """Waiving both attempts' errors does not clear it."""
+    guarddog.answer("p", "1.0", neither_key("gone"))
+    guarddog.answer("p", "1", clean_report("p", errors={"rule-a": "boom"}, risks=[{}]))
+    waive(isolated_cache, {"p==1.0": ["download-package", "rule-a"]})
+    assert run(requirements("p==1.0")) == 1
+    assert "BLOCKED    p==1.0  (unnamed-risk)" in capsys.readouterr().out
 
 
 def test_an_empty_risk_blocks(guarddog, requirements, capsys):
