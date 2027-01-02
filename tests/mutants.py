@@ -3064,4 +3064,5 @@ MUTANTS += [
      "        if proc.returncode > 0:\n            raise _failed("),
     ("what-git-says-while-listing-not-utf-8-ends-the-sweep", "gitsource.py",
      'said.decode("utf-8", errors="replace")', 'said.decode("utf-8")'),
+    ("too-little-of-a-path-held-to-show", "gitsource.py", "_KEPT = 256", "_KEPT = 100"),
 ]

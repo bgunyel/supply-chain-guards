@@ -936,9 +936,11 @@ def test_what_cannot_be_reached_is_never_written(server, tmp_path, how):
     with pytest.raises(gitsource.FetchError) as refused:
         checked_out(server, commit, into)
     assert refused.value.rule == gitsource.OUT_OF_REACH
-    # Of the whole path, though only its start is held.
-    assert refused.value.message.endswith(
-        f"(length {len('/'.join([*folders, leaf]))}, folders {len(folders)})")
+    # The start of the path as a message shows it, and the numbers of all of it.
+    path = "/".join([*folders, leaf])
+    assert refused.value.message == (
+        f"not scanned: the scanner cannot reach {path[:60]}… "
+        f"(length {len(path)}, folders {len(folders)})")
     assert list(into.iterdir()) == []
 
 
@@ -1300,7 +1302,7 @@ def test_a_long_name_over_many_folders_is_stopped_early(
     assert refused.rule == "git-too-large" and "listing" in refused.message
 
 
-#: A record as `ls-tree -l -z` prints it, and a folder path that fills many reads.
+#: A record as `ls-tree -l -z` prints it.
 def record(path: bytes) -> bytes:
     return b"100644 blob " + b"1" * 40 + b"       2\t" + path + b"\0"
 
