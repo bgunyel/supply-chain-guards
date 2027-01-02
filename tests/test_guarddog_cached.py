@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from conftest import FAILURES, NOT_RISKS, clean_report, risk
+from conftest import FAILURES, NOT_RISKS, clean_report, risk, within
 from supply_chain_guards import guarddog_cached as gc
 from supply_chain_guards import guarddog_review as gr
 from supply_chain_guards import sources
@@ -446,16 +446,7 @@ def test_the_cache_entry_keeps_what_the_verdict_and_the_output_need(guarddog):
     }]
 
 
-def test_a_report_says_what_was_asked_for_and_agrees_with_its_entry(guarddog, monkeypatch):
-    # A clock that never gives the same time twice: with the real one, two
-    # readings in the same second would look like one.
-    ticks = count()
-
-    class Clock:
-        @staticmethod
-        def now(tz=None):
-            return datetime(2026, 12, 18, tzinfo=timezone.utc) + timedelta(hours=next(ticks))
-    monkeypatch.setattr(gc, "datetime", Clock)
+def test_a_report_says_what_was_asked_for_and_agrees_with_its_entry(guarddog, clock):
     guarddog.answer("cuda-toolkit", "13.0.3", clean_report("cuda-toolkit"))
     entry = gc.scan_package("cuda-toolkit", "13.0.3.0", "2.9.0")
     stored = json.loads(gc.report_path("cuda-toolkit", "13.0.3.0", "2.9.0").read_text())
@@ -865,16 +856,11 @@ def test_every_failing_package_is_pointed_at_its_own_report(
 
     assert run(requirements(
         "bad==1.0", "cached==1.0", "lost==1.0", "bare==1.0", "gone==1.2.3")) == 1
-    listed = capsys.readouterr().out.split("Not passed:\n")[1].split("\n\n")[0]
-
-    def pointer(name):
-        return f"matched code: {gc.report_path(name, '1.0', '2.9.0')}"
-    assert [line.strip() for line in listed.splitlines()] == [
-        "BLOCKED    bad==1.0  (threat-network-exfiltration)", pointer("bad"),
-        "BLOCKED    cached==1.0  (threat-network-exfiltration)", pointer("cached"),
-        "INCOMPLETE lost==1.0  (a)",
-        f"matched code (from another scan, {at(0)}): {gc.report_path('lost', '1.0', '2.9.0')}",
-        "BLOCKED    bare==1.0  (threat-network-exfiltration)",
+    assert listed(capsys.readouterr().out) == [
+        blocked("bad"), pointer("bad"),
+        blocked("cached"), pointer("cached"),
+        "INCOMPLETE lost==1.0  (a)", pointer("lost", another(at(0))),
+        blocked("bare"),
         "INCOMPLETE gone==1.2.3  (fetch)"]
 
 
@@ -891,7 +877,7 @@ def test_an_incomplete_package_is_not_pointed_at_a_report_it_does_not_have(
 #: A report's or an entry's `scanned_at`, when there is none at all.
 MISSING = object()
 #: The time of the entry's scan in the tests below, and of one that is another.
-MINE = "2026-12-18T00:00:00+00:00"
+MINE = at(0)
 OTHER = "2026-12-17T08:30:00+00:00"
 #: What a `scanned_at` can be that is not a time with a UTC offset.
 NOT_TIMES = [MISSING, None, 1766016000, [MINE], "yesterday", "",
@@ -1023,7 +1009,9 @@ UNREADABLE_REPORTS = {
     "a-string": b'"text"',
     "null": b"null",
     # In its place, so that reading it is an OSError.
-    "a-directory": None,
+    "a-directory": Path.mkdir,
+    # Nothing writes to it, so reading it would not end.
+    "a-named-pipe": os.mkfifo,
 }
 
 
@@ -1035,13 +1023,14 @@ def test_a_report_that_cannot_be_read_does_not_end_the_sweep(
     path = requirements("bad==1.0", "worse==1.0", "gone==1.2.3")
     readable = run(path)
     report_of("bad").unlink()
-    if content is None:
-        report_of("bad").mkdir()
+    if callable(content):
+        content(report_of("bad"))
     else:
         report_of("bad").write_bytes(content)
     capsys.readouterr()
 
-    assert run(path) == readable == 1
+    with within(60):
+        assert run(path) == readable == 1
     assert listed(capsys.readouterr().out) == [
         blocked("bad"), pointer("bad", UNKNOWN), blocked("worse"), pointer("worse"),
         "INCOMPLETE gone==1.2.3  (fetch)"]

@@ -240,7 +240,7 @@ MUTANTS += [
      '— time budget reached", flush=True)\n                continue',
      '— time budget reached", flush=True)\n                break'),
     ("missing-report-named", "guarddog_cached.py",
-     "            if report.exists():", "            if True:"),
+     "            if os.path.exists(report):", "            if True:"),
     ("respelling-not-announced", "guarddog_cached.py",
      '                print(f"  · PyPI has this release as {alternative}; scanned that",\n'
      "                      flush=True)\n", ""),
@@ -832,11 +832,11 @@ MUTANTS += [
 MUTANTS += [
     # --- the matched code of every failing package ---
     ("only-the-first-failure-points-at-its-report", "guarddog_cached.py",
-     "            if report.exists():",
-     "            if report.exists() and label == problems[0][0]:"),
+     "            if os.path.exists(report):",
+     "            if os.path.exists(report) and label == problems[0][0]:"),
     ("only-the-last-failure-points-at-its-report", "guarddog_cached.py",
-     "            if report.exists():",
-     "            if report.exists() and label == problems[-1][0]:"),
+     "            if os.path.exists(report):",
+     "            if os.path.exists(report) and label == problems[-1][0]:"),
 ]
 
 MUTANTS += [
@@ -882,14 +882,14 @@ MUTANTS += [
 MUTANTS += [
     # --- every kind of failing, skipped or unreadable thing, not only one kind ---
     ("incomplete-package-not-pointed-at-its-report", "guarddog_cached.py",
-     "            if report.exists():",
-     "            if report.exists() and verdict == BLOCKED:"),
+     "            if os.path.exists(report):",
+     "            if os.path.exists(report) and verdict == BLOCKED:"),
     ("cached-package-not-pointed-at-its-report", "guarddog_cached.py",
-     "            if report.exists():",
-     "            if report.exists() and not cached:"),
+     "            if os.path.exists(report):",
+     "            if os.path.exists(report) and not cached:"),
     ("blocked-package-pointed-at-a-missing-report", "guarddog_cached.py",
-     "            if report.exists():",
-     "            if report.exists() or verdict == BLOCKED:"),
+     "            if os.path.exists(report):",
+     "            if os.path.exists(report) or verdict == BLOCKED:"),
     ("heading-only-over-the-first-of-each-verdict", "guarddog_cached.py",
      "            if detail:\n",
      "            if detail and not any(v == verdict for _, v, _, _, _ in problems):\n"),
@@ -2930,19 +2930,19 @@ MUTANTS += [
 MUTANTS += [
     # --- which scan the report it is pointed at is from ---
     ("another-scan-never-said", "guarddog_cached.py",
-     "    if theirs != _scan_time(scanned_at):", "    if False:"),
+     "    if report_time != _scan_time(scanned_at):", "    if False:"),
     ("every-report-said-to-be-another-scans", "guarddog_cached.py",
-     "    if theirs != _scan_time(scanned_at):", "    if True:"),
+     "    if report_time != _scan_time(scanned_at):", "    if True:"),
     ("another-scan-decided-from-the-verdict", "guarddog_cached.py",
      "{_matched_code(report, scanned_at)}",
      "{_matched_code(report, None if verdict == INCOMPLETE "
      "else str(_report_scan_time(report)))}"),
     ("two-missing-times-are-one-scan", "guarddog_cached.py",
-     '    if theirs is None:\n        return f"matched code (from an unknown',
-     '    if theirs is None and _scan_time(scanned_at) is not None:\n'
+     '    if report_time is None:\n        return f"matched code (from an unknown',
+     '    if report_time is None and _scan_time(scanned_at) is not None:\n'
      '        return f"matched code (from an unknown'),
     ("stored-time-printed-as-written", "guarddog_cached.py",
-     "{theirs.isoformat(timespec='seconds')}",
+     "{report_time.isoformat(timespec='seconds')}",
      '{json.loads(report.read_text())[REPORT_PROVENANCE_KEY]["scanned_at"]}'),
     ("time-without-an-offset-is-a-time", "guarddog_cached.py",
      "    return None if when.utcoffset() is None else when", "    return when"),
@@ -2966,6 +2966,7 @@ MUTANTS += [
      "    except (OSError, ValueError, RecursionError):",
      "    except (OSError, ValueError):"),
     ("unsearchable-reports-directory-ends-the-sweep", "guarddog_cached.py",
-     "            except OSError:  # no search permission",
-     "            except ZeroDivisionError:  # no search permission"),
+     "            if os.path.exists(report):", "            if report.stat():"),
+    ("report-that-is-not-a-file-is-read", "guarddog_cached.py",
+     "        if not path.is_file():", "        if path.is_dir():"),
 ]

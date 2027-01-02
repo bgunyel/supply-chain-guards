@@ -486,8 +486,7 @@ def save_report(name: str, version: str | None, guarddog_version: str, report: d
         "guarddog_version": guarddog_version,
         "cache_key": entry_key(name, version, guarddog_version),
         # The same string the cache entry carries, not a second reading of
-        # the clock, so the report and the entry cannot disagree about when
-        # the scan they both describe happened.
+        # the clock: by it the sweep tells a scan's own report from another's.
         "scanned_at": scanned_at,
     }
     if scanned_version is not None:
@@ -519,6 +518,8 @@ def _report_scan_time(path: Path) -> datetime | None:
     Reports can be imported from outside, so nothing of the file is assumed.
     """
     try:
+        if not path.is_file():  # a pipe or a device could hold the sweep for ever
+            return None
         report = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
         return None
@@ -531,17 +532,17 @@ def _report_scan_time(path: Path) -> datetime | None:
 def _matched_code(report: Path, scanned_at: object) -> str:
     """The line that points at a report, for an entry scanned at `scanned_at`.
 
-    It says so when the report is not that scan's. `scanned_at` is kept to the
-    second, so two scans in the same second look like one; that is accepted.
+    It says so unless the report's time is the entry's. `scanned_at` is kept to
+    the second, so two scans in the same second look like one; that is accepted.
     """
-    theirs = _report_scan_time(report)
-    if theirs is None:
+    report_time = _report_scan_time(report)
+    if report_time is None:
         return f"matched code (from an unknown scan): {report}"
-    if theirs != _scan_time(scanned_at):
+    if report_time != _scan_time(scanned_at):
         # The parsed time, never the stored text: a string that parses can still
         # hold any character between its date and its time, an ESC included.
         return (f"matched code (from another scan, "
-                f"{theirs.isoformat(timespec='seconds')}): {report}")
+                f"{report_time.isoformat(timespec='seconds')}): {report}")
     return f"matched code: {report}"
 
 
@@ -1292,12 +1293,10 @@ def _sweep(argv: list[str]) -> int:
             # There may be none: entries cached before reports existed have
             # none, and a failed scan stores none. Say nothing rather than name
             # a path that is not there. One that is there may be another scan's,
-            # whatever the verdict.
-            try:
-                if report.exists():
-                    print(f"  {'':10s} {_matched_code(report, scanned_at)}")
-            except OSError:  # no search permission on `reports/`: none can be seen
-                pass
+            # whatever the verdict. Not `report.exists()`, which raises where
+            # `reports/` cannot be searched.
+            if os.path.exists(report):
+                print(f"  {'':10s} {_matched_code(report, scanned_at)}")
         print()
         # An ignored file waives nothing, whatever is added to it.
         if not accepted["ignored"]:
