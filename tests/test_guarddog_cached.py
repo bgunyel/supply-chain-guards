@@ -15,12 +15,14 @@ import sys
 from datetime import datetime, timedelta, timezone
 from itertools import count
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from conftest import FAILURES, NOT_RISKS, clean_report, risk
 from supply_chain_guards import guarddog_cached as gc
 from supply_chain_guards import guarddog_review as gr
+from supply_chain_guards import sources
 
 
 # --- the verdict ------------------------------------------------------------
@@ -1649,3 +1651,209 @@ def test_the_command_runs_as_installed(guarddog, requirements):
     proc = subprocess.run([sys.executable, "-m", "supply_chain_guards.guarddog_cached",
                            str(path)], capture_output=True, text=True, env=os.environ)
     assert proc.returncode == 1, proc.stderr
+
+
+# --- what the sweep tells the reader ------------------------------------------
+#
+# A line can be printed in one situation and lost in another. So each is tried in
+# a run where little happens and again in one where much does.
+
+def lines_without(out: str, tmp_path) -> list[str]:
+    """The output's lines without the test's own directory, whose name holds the
+    test's name and with it words that a test looks for."""
+    return out.replace(str(tmp_path), "").splitlines()
+
+
+#: Fewer skipped packages than the end of a sweep names, and more.
+SKIPPED = [2, 12]
+
+
+@pytest.mark.parametrize("skipped", SKIPPED)
+def test_an_unfinished_run_says_that_running_again_continues(
+        guarddog, requirements, capsys, skipped):
+    path = requirements(*(f"p{n:02}==1.0" for n in range(skipped)))
+    assert run(path, "--time-budget", "0") == gc.EXIT_UNFINISHED
+    last = capsys.readouterr().out.rstrip().splitlines()[-1]
+    for fact in ("cached", "re-run", "continue"):
+        assert fact in last
+
+
+@pytest.mark.parametrize("done", [(), ("done==1.0",)])
+@pytest.mark.parametrize("skipped", SKIPPED)
+def test_the_summary_says_how_many_packages_were_skipped(
+        guarddog, requirements, capsys, skipped, done):
+    """All of them, and not the cached one, if there is one."""
+    guarddog.answer("done", "1.0", clean_report("done"))
+    run(requirements(*done))
+    path = requirements(*done, *(f"p{n:02}==1.0" for n in range(skipped)))
+    capsys.readouterr()
+    assert run(path, "--time-budget", "0") == gc.EXIT_UNFINISHED
+    summary = [line for line in capsys.readouterr().out.splitlines()
+               if line.startswith("Summary:")]
+    assert len(summary) == 1
+    assert f" {skipped} skipped" in summary[0]
+
+
+@pytest.mark.parametrize("severity, code", [("medium", gc.EXIT_UNFINISHED), ("high", 1)])
+def test_a_budget_that_runs_out_after_some_work_still_says_what_was_skipped(
+        guarddog, requirements, monkeypatch, capsys, severity, code):
+    """One package cached with a finding, one scanned, and one left over."""
+    guarddog.answer("old", "1.0", clean_report("old", risks=[risk(severity)]))
+    guarddog.answer("new", "1.0", clean_report("new"))
+    run(requirements("old==1.0"))
+    capsys.readouterr()
+    now = [0.0]
+    real = gc.scan_package
+
+    def take_a_minute(*args):
+        now[0] += 60
+        return real(*args)
+    monkeypatch.setattr(gc, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(gc, "scan_package", take_a_minute)
+    path = requirements("old==1.0", "new==1.0", "late==1.0")
+    assert run(path, "--time-budget", "30") == code
+    out = capsys.readouterr().out
+    for progress in ("[cached] old==1.0", "[scanning] new==1.0", "[skipped] late==1.0"):
+        assert progress in out
+    assert any(line.startswith("Summary:") and " 1 skipped" in line
+               for line in out.splitlines())
+    if code == gc.EXIT_UNFINISHED:
+        last = out.rstrip().splitlines()[-1]
+        for fact in ("cached", "re-run", "continue"):
+            assert fact in last
+    else:  # a failure outranks the unfinished run, and ends it another way
+        assert "before accepting" in out
+
+
+@pytest.mark.parametrize("pins", [(), ("a==1.0",)])
+def test_the_requirements_file_being_read_is_named(guarddog, requirements, capsys, pins):
+    guarddog.answer("a", "1.0", clean_report("a"))
+    path = requirements(*pins)
+    assert run(path) == 0
+    naming = [line.replace(str(path), "") for line in capsys.readouterr().out.splitlines()
+              if str(path) in line]
+    assert any("Requirements file" in line for line in naming)
+
+
+def test_a_requirements_file_that_is_not_there_is_named(guarddog, tmp_path, capsys):
+    path = tmp_path / "nope.txt"
+    assert run(path) == 2
+    err = capsys.readouterr().err
+    assert str(path) in err
+    assert "not found" in err.replace(str(path), "")
+
+
+@pytest.mark.parametrize("pins", [(), ("a==1.0",)])
+def test_removing_a_legacy_cache_is_said(guarddog, requirements, tmp_path, capsys, pins):
+    """Also where the new cache already holds something."""
+    guarddog.answer("a", "1.0", clean_report("a"))
+    path = requirements(*pins)
+    run(path)
+    capsys.readouterr()
+    (tmp_path / gc.LEGACY_CACHE_NAME).write_text("{}")
+    run(path)
+    about_it = [line for line in lines_without(capsys.readouterr().out, tmp_path)
+                if gc.LEGACY_CACHE_NAME in line]
+    assert len(about_it) == 1
+    assert "Removed" in about_it[0] and "re-scanned" in about_it[0]
+
+
+#: One of each kind of source that is not scanned, with a rule that says why.
+UNSCANNABLE = [
+    (sources.UNKNOWN, "unpinned>=1.0", sources.NOT_UNDERSTOOD),
+    (sources.GIT, "g @ git+http://example.com/g@0", sources.REFUSED),
+    (sources.ARCHIVE, "a @ https://example.com/a.tar.gz", sources.UNIDENTIFIED),
+    (sources.ARCHIVE, "b @ https://example.com/b.tar.gz#sha256=0", sources.UNREADABLE),
+    (sources.DIRECTORY, "d @ path:../d", sources.UNREADABLE),
+    (sources.INDEX, "i==1.0 @ registry+https://example.com/simple", sources.UNREADABLE),
+]
+
+
+def test_a_source_that_cannot_be_read_is_announced_as_not_scanned(
+        guarddog, requirements, isolated_cache, capsys):
+    """Every kind of one, whether or not its being unread has been accepted."""
+    found = [sources.Source(kind, key, key, problem=(rule, "not scanned"))
+             for kind, key, rule in UNSCANNABLE]
+    waive(isolated_cache, {"d @ path:../d": [sources.UNREADABLE]})
+    with gc.told(found):
+        assert run(requirements()) == 1
+    said = [line for line in capsys.readouterr().out.splitlines() if "[not scanned]" in line]
+    for _, key, _ in UNSCANNABLE:
+        assert any(key in line for line in said), key
+
+
+@pytest.mark.parametrize("pins", [
+    ("bad==1.0",),                 # blocked
+    ("gone==1.2.3",),              # not fully checked, and with no report
+    ("bad==1.0", "gone==1.2.3"),
+])
+def test_what_did_not_pass_comes_with_a_warning_to_read_before_accepting(
+        guarddog, requirements, capsys, pins):
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[risk("high")]))
+    path = requirements(*pins)
+    for _ in range(2):  # the second time, `bad` comes from the cache
+        assert run(path) == 1
+        warned = [line for line in capsys.readouterr().out.splitlines()
+                  if "before accepting" in line]
+        assert len(warned) == 1
+        assert "matched code" in warned[0]
+
+
+@pytest.mark.parametrize("pins, flags, during, said", [
+    # Between two packages, so that every scan counted is a finished one.
+    (("a==1.0", "b==1.0", "c==1.0", "d==1.0"), (), "waived_rules", ("1 cached", "2 scanned")),
+    # Before anything was done.
+    (("d==1.0",), (), "waived_rules", ("0 cached", "0 scanned")),
+    # After a package that did not pass and one that was skipped.
+    (("b==1.0", "c==1.0", "d==1.0"), ("--time-budget", "0"), "waived_rules",
+     ("1 cached", "0 scanned")),
+    # During a scan. Whether that one counts as scanned is not asked here.
+    (("d==1.0",), (), "scan_package", ("0 cached",)),
+])
+def test_an_interrupted_run_says_how_far_it_got(
+        guarddog, requirements, tmp_path, monkeypatch, capsys, pins, flags, during, said):
+    for name in ("a", "c"):
+        guarddog.answer(name, "1.0", clean_report(name))
+    guarddog.answer("b", "1.0", clean_report("b", risks=[risk("high")]))
+    run(requirements("b==1.0"))
+    capsys.readouterr()
+    real = getattr(gc, during)
+
+    def interrupt_at_d(*args):
+        if "d" in args[:2]:  # the package's name, in either function
+            raise KeyboardInterrupt
+        return real(*args)
+    monkeypatch.setattr(gc, during, interrupt_at_d)
+    assert run(requirements(*pins), *flags) == 130
+    told = [line for line in lines_without(capsys.readouterr().out, tmp_path)
+            if "Interrupted" in line]
+    assert len(told) == 1
+    for fact in (*said, "saved"):
+        assert fact in told[0]
+
+
+def test_the_risks_that_block_are_marked_apart_from_the_others(
+        guarddog, requirements, isolated_cache, capsys):
+    """A waived risk does not block, however severe. Each line keeps its tactics."""
+    guarddog.answer("bad", "1.0", clean_report("bad", risks=[
+        risk("high", rule="threat-a"), risk("low", rule="threat-b"),
+        risk("high", rule="threat-c"), risk("medium", rule="threat-d"),
+        risk("high", rule="threat-waived")]))
+    waive(isolated_cache, {"bad==1.0": ["threat-waived"]})
+    assert run(requirements("bad==1.0")) == 1
+    rules = ("threat-a", "threat-b", "threat-c", "threat-d", "threat-waived")
+    lines = {rule: line for line in capsys.readouterr().out.splitlines()
+             for rule in rules if f"{rule} [" in line}
+    assert {rule: line.split()[0] for rule, line in lines.items()} == {
+        "threat-a": "✗", "threat-b": "·", "threat-c": "✗", "threat-d": "·",
+        "threat-waived": "·"}
+    assert all(line.endswith(" · exfiltration") for line in lines.values())
+
+
+def test_the_tactics_of_a_package_not_fully_checked_are_listed(guarddog, requirements, capsys):
+    guarddog.answer("half", "1.0", clean_report(
+        "half", errors={"a": "boom"}, risks=[risk("high", rule="threat-a")]))
+    assert run(requirements("half==1.0")) == 1
+    lines = [line for line in capsys.readouterr().out.splitlines() if "threat-a [" in line]
+    assert len(lines) == 1
+    assert lines[0].endswith(" · exfiltration")
