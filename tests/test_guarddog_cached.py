@@ -942,6 +942,8 @@ def sweep_of_times(guarddog, requirements, isolated_cache, capsys,
     # One instant, written with another offset.
     (MINE, "2026-12-18T01:00:00+01:00", ""),
     (MINE, OTHER, another(OTHER)),
+    # Printed to the second, as the wrapper writes a time.
+    (MINE, "2026-12-17T08:30:00.5+00:00", another(OTHER)),
     # Newer than the entry: two projects can scan one package at once.
     (MINE, "2026-12-19T08:30:00+00:00", another("2026-12-19T08:30:00+00:00")),
     (MISSING, OTHER, another(OTHER)),
@@ -1008,8 +1010,10 @@ UNREADABLE_REPORTS = {
     "a-number": b"3",
     "a-string": b'"text"',
     "null": b"null",
-    # In its place, so that reading it is an OSError.
+    # In its place, and not a file, so it is not opened.
     "a-directory": Path.mkdir,
+    # A file that may not be read, so that reading it is an OSError.
+    "not-permitted": lambda path: path.touch(0),
     # Nothing writes to it, so reading it would not end.
     "a-named-pipe": os.mkfifo,
 }
@@ -1018,6 +1022,8 @@ UNREADABLE_REPORTS = {
 @pytest.mark.parametrize("content", UNREADABLE_REPORTS.values(), ids=UNREADABLE_REPORTS)
 def test_a_report_that_cannot_be_read_does_not_end_the_sweep(
         guarddog, requirements, capsys, content):
+    if content is UNREADABLE_REPORTS["not-permitted"] and os.geteuid() == 0:
+        pytest.skip("root reads any file")
     for name in ("bad", "worse"):
         guarddog.answer(name, "1.0", clean_report(name, risks=[risk("high")]))
     path = requirements("bad==1.0", "worse==1.0", "gone==1.2.3")

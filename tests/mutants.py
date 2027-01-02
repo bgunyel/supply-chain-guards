@@ -2966,7 +2966,9 @@ MUTANTS += [
      "    except (OSError, ValueError, RecursionError):",
      "    except (OSError, ValueError):"),
     ("unsearchable-reports-directory-ends-the-sweep", "guarddog_cached.py",
-     "            if os.path.exists(report):", "            if report.stat():"),
+     "            if os.path.exists(report):", "            if report.exists():"),
+    ("time-printed-with-its-fraction", "guarddog_cached.py",
+     "report_time.isoformat(timespec='seconds')", "report_time.isoformat()"),
     ("report-that-is-not-a-file-is-read", "guarddog_cached.py",
      "        if not path.is_file():", "        if path.is_dir():"),
 ]
