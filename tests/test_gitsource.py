@@ -1158,9 +1158,10 @@ def test_the_listing_is_stopped_early(server, tmp_path, monkeypatch, endless):
     started = started_gits(monkeypatch)
     with within(10):
         assert refused_as(server, commit, tmp_path / "co").rule == "git-too-large"
-    assert any("ls-tree" in proc.args for proc in started)
+    [listing] = [proc for proc in started if "ls-tree" in proc.args]
+    # git writes it to a pipe, and no temporary file is made to hold it.
+    assert listing.stdout is not None and filed == []
     assert all(ended(proc.pid) for proc in started)
-    assert filed == []
 
 
 def empty_folders(server, levels: int) -> str:
@@ -1334,6 +1335,20 @@ def test_a_signal_ends_a_first_listing_and_what_it_started(
     assert proc.returncode == status, out
     assert all(ended(int(pid)) for pid in pids.read_text().split())
     assert list(workspace.iterdir()) == []
+
+
+def test_the_time_limit_holds_for_a_git_that_closes_its_output_and_goes_on(
+        server, tmp_path, monkeypatch):
+    monkeypatch.setattr(gitsource, "GIT_TIMEOUT_SECONDS", 3.0)
+    commit = server.commit("pkg", {"a.py": "a\n"})
+    pid = tmp_path / "pid"
+    git_that(tmp_path, monkeypatch, FIRST_LISTING,
+             f"echo $$ > {pid}; exec >&- 2>&-; exec sleep 20")
+    with within(10):
+        refused = refused_as(server, commit, tmp_path / "co")
+    assert refused.rule == "git-fetch-failed"
+    assert refused.message.startswith("no result after ")
+    assert ended(int(pid.read_text()))
 
 
 def test_what_git_says_while_listing_does_not_stop_it(server, tmp_path, monkeypatch):

@@ -633,13 +633,13 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-2704 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+2705 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
 network beyond the machine and no access to the real cache. The 70 that depend
 on what uv does, when told to build nothing and when run in the private copy,
 run the real `uv`, with a cache and settings of their own. Those that tell which
 Python uv takes need two minor versions of Python on the machine, and are
-skipped, saying so, where there is one. A mutation check plants 1034
+skipped, saying so, where there is one. A mutation check plants 1036
 known defects in the code and the workflow, one at a time, and requires the
 tests to catch each one: to run, and to fail. Both run on every push to a
 `dev-NN` branch and every pull request into one or into main, and the gate

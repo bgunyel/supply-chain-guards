@@ -187,7 +187,7 @@ class _Git:
                                         self.env.get("PATH", os.defpath).split(os.pathsep))),
         )
 
-    def _limit(self) -> float:
+    def _time_limit(self) -> float:
         """How long a git call that starts now may take."""
         limit = GIT_TIMEOUT_SECONDS
         if self.deadline is not None:
@@ -203,7 +203,7 @@ class _Git:
 
     def run(self, *args: str, stdin: bytes | None = None,
             stdout=subprocess.PIPE) -> tuple[int, bytes, str]:
-        limit = self._limit()
+        limit = self._time_limit()
         proc = self._start(args, subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                            stdout)
         try:
@@ -228,7 +228,7 @@ class _Git:
 
         A caller that may stop before the end has to close this, which kills git.
         """
-        limit = self._limit()
+        limit = self._time_limit()
         end = time.monotonic() + limit
         said = bytearray()
         with self._start(args, subprocess.DEVNULL, subprocess.PIPE) as proc:
@@ -342,7 +342,8 @@ def _parsed(chunks: Iterable[bytes]) -> Iterator[tuple[list[bytes], bytes]]:
 def _entries(git: _Git, revision: str) -> Iterator[tuple[bytes, bytes, bytes]]:
     """(mode, object, path) of all a commit lists.
 
-    By way of a file: a hostile tree can list more than memory holds.
+    By way of a file: with long paths it is large even within the limits on
+    what a commit may hold, which are checked before anything is checked out.
     """
     with tempfile.TemporaryFile() as listing:
         git.output("ls-tree", "-r", "-z", revision, stdout=listing)
