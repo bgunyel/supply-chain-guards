@@ -105,8 +105,8 @@ judgement call. From a cache entry alone that is unknowable.
 This wrapper writes a report only when the scan completed, mirroring the
 rule for the cache: it never stores a report for a scan that failed. It is
 replaced by rename like the cache, but needs no lock: it is one file per
-key, and two projects scanning the same package version write the same
-content. Keys are sanitised before use as filenames — `parse_requirements`
+key, and two projects scanning the same package version write reports on the
+same code. Keys are sanitised before use as filenames — `parse_requirements`
 constrains a package name but not a version, and a cache that names files
 after its input must not let that input choose the path.
 
@@ -115,9 +115,14 @@ the directory may hold reports for versions the cache has no entry for.
 Nothing requires the two to be in step: the cache drives the gate and the
 reports are read by people.
 
-The reports are an audit trail, not an input to the verdict. Nothing here
-reads them back, so deleting the directory costs the evidence and never
-the gate.
+A report is not always from the scan a package is judged on: one is left
+when the cache is lost and the next scan fails, or when a new report cannot
+be stored. So where the sweep points at a report it reads the time of the scan
+in it, and says when that is not the time in the entry.
+
+The reports are an audit trail, not an input to the verdict. The sweep reads
+one only to say which scan it is from, and nothing in it reaches the verdict,
+so deleting the directory costs the evidence and never the gate.
 
 Accepted findings
 -----------------
@@ -463,10 +468,12 @@ def save_report(name: str, version: str | None, guarddog_version: str, report: d
                 package: str | None = None) -> Path:
     """Keep GuardDog's full report beside the cache entry that summarises it.
 
-    Written for completed scans only, so that the presence of a report and
-    the presence of a cache entry mean the same thing. No lock is taken:
-    unlike the cache this is one file per key, not a shared document, and two
-    projects scanning the same package version write the same content.
+    Written for completed scans only. A report and the cache entry of its key
+    can still come apart, and either can be there without the other, so the
+    sweep compares their times before it calls them one scan's. No lock is
+    taken: unlike the cache this is one file per key, not a shared document, and
+    two projects scanning the same package version write reports on the same
+    code.
 
     Best-effort. The report is evidence for a human, never an input to the
     verdict, so failing to store it must not fail a scan that succeeded.
@@ -493,6 +500,49 @@ def save_report(name: str, version: str | None, guarddog_version: str, report: d
     except OSError as exc:
         print(f"  · could not store the raw report ({exc})", file=sys.stderr, flush=True)
     return path
+
+
+def _scan_time(value: object) -> datetime | None:
+    """A `scanned_at` as a time, or None for anything but a time with a UTC offset."""
+    if not isinstance(value, str):
+        return None
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return None if when.utcoffset() is None else when
+
+
+def _report_scan_time(path: Path) -> datetime | None:
+    """When the scan a stored report is from ran, or None if that cannot be told.
+
+    Reports can be imported from outside, so nothing of the file is assumed.
+    """
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    provenance = report.get(REPORT_PROVENANCE_KEY) if isinstance(report, dict) else None
+    if not isinstance(provenance, dict):
+        return None
+    return _scan_time(provenance.get("scanned_at"))
+
+
+def _matched_code(report: Path, scanned_at: object) -> str:
+    """The line that points at a report, for an entry scanned at `scanned_at`.
+
+    It says so when the report is not that scan's. `scanned_at` is kept to the
+    second, so two scans in the same second look like one; that is accepted.
+    """
+    theirs = _report_scan_time(report)
+    if theirs is None:
+        return f"matched code (from an unknown scan): {report}"
+    if theirs != _scan_time(scanned_at):
+        # The parsed time, never the stored text: a string that parses can still
+        # hold any character between its date and its time, an ESC included.
+        return (f"matched code (from another scan, "
+                f"{theirs.isoformat(timespec='seconds')}): {report}")
+    return f"matched code: {report}"
 
 
 # --- accepted findings ---------------------------------------------------
@@ -820,9 +870,9 @@ def scan_package(name: str, version: str, guarddog_version: str | None = None,
         # in the entry that the two differ.
         entry["scanned_version"] = scanned_version
 
-    # Only a completed scan is kept, matching the rule for the cache: an
-    # entry and its report appear and disappear together, so a stale report
-    # can never sit beside a package that is currently failing to scan.
+    # Only a completed scan is kept, matching the rule for the cache. A report
+    # an earlier scan left stays, so one can sit beside a package that is now
+    # failing to scan: the sweep says so where it points at it.
     if guarddog_version is not None and not entry["errors"] and report is not None:
         save_report(name, version, guarddog_version, report, entry["scanned_at"],
                     scanned_version)
@@ -1156,7 +1206,7 @@ def _sweep(argv: list[str]) -> int:
     print(f"GuardDog v{guarddog_version} — {len(found)} packages to evaluate", flush=True)
 
     tally = {CLEAN: 0, ADVISORY: 0, BLOCKED: 0, INCOMPLETE: 0, ACCEPTED: 0}
-    problems: list[tuple[str, str, list[str], Path]] = []
+    problems: list[tuple[str, str, list[str], Path, object]] = []
     skipped: list[str] = []
     cached = scanned = 0
     started = time.monotonic()
@@ -1217,7 +1267,8 @@ def _sweep(argv: list[str]) -> int:
                 print(METADATA_NOTE, flush=True)
             if verdict in (BLOCKED, INCOMPLETE):
                 problems.append((label, verdict, rules,
-                                 report_path(name, version, guarddog_version)))
+                                 report_path(name, version, guarddog_version),
+                                 entry.get("scanned_at")))
     except KeyboardInterrupt:
         save_cache(cache)
         print(f"\n⚠ Interrupted. {cached} cached, {scanned} scanned this run; "
@@ -1234,15 +1285,19 @@ def _sweep(argv: list[str]) -> int:
 
     if problems:
         print("\nNot passed:")
-        for label, verdict, rules, report in problems:
+        for label, verdict, rules, report, scanned_at in problems:
             print(f"  {verdict.upper():10s} {label}  ({', '.join(rules)})")
             if set(rules) & NOT_WAIVABLE:
                 print(f"  {'':10s} cannot be waived")
-            # Entries cached before reports existed have none, and an
-            # INCOMPLETE scan never had one; say nothing rather than name a
-            # path that is not there.
-            if report.exists():
-                print(f"  {'':10s} matched code: {report}")
+            # There may be none: entries cached before reports existed have
+            # none, and a failed scan stores none. Say nothing rather than name
+            # a path that is not there. One that is there may be another scan's,
+            # whatever the verdict.
+            try:
+                if report.exists():
+                    print(f"  {'':10s} {_matched_code(report, scanned_at)}")
+            except OSError:  # no search permission on `reports/`: none can be seen
+                pass
         print()
         # An ignored file waives nothing, whatever is added to it.
         if not accepted["ignored"]:
