@@ -152,6 +152,20 @@ def test_a_defect_that_fails_a_fixture_is_caught(mutate):
     assert "1 of 1 mutants caught" in out
 
 
+# --- nothing to plant ---------------------------------------------------------
+
+def test_a_check_with_no_rows_fails(mutate):
+    """"0 of 0 mutants caught" would pass with nothing planted."""
+    assert mutate() == (1, "there are no mutants to plant: tests/mutants.py has no rows\n")
+
+
+def test_a_check_with_no_rows_runs_no_test(mutate, tmp_path):
+    ran = tmp_path / "ran"
+    another(mutate, f"def test_other():\n    open({str(ran)!r}, 'w').close()\n")
+    mutate()
+    assert not ran.exists()
+
+
 # --- the outcomes that were there before ------------------------------------
 
 def test_every_row_caught_is_the_only_pass(mutate):

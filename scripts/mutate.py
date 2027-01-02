@@ -24,6 +24,7 @@ mutant it planted is caught; 1 when
 
 * the arguments are anything but a share of TOTAL at least 1 and INDEX from 0 to
   TOTAL - 1, or none;
+* there are no rows at all, so there is nothing to plant: no test is run;
 * the share has no rows, as when there are more shares than rows;
 * the suite, or one of those sets of files run by itself, does not pass on an
   unmodified copy, which is checked first: no mutant is run, because tests that
@@ -217,6 +218,10 @@ def main(args: list[str]) -> int:
         which = f"share {index}/{total}, {len(rows)} of the {len(MUTANTS)} rows"
         print(which, flush=True)
         of_share = f" in {which}"
+    elif not rows:
+        # "0 of 0 mutants caught" would pass with nothing planted.
+        print("there are no mutants to plant: tests/mutants.py has no rows")
+        return 1
     problem = unmodified_problem()
     if problem:
         print(f"The suite does not pass on the unmodified code, so no mutant was run.\n{problem}")
