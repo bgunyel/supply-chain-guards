@@ -518,3 +518,61 @@ def test_all_lists_reviewed_reports_too(capsys):
     assert "Nothing awaiting review." in capsys.readouterr().out
     gr.main(["guarddog-review", "--all"])
     assert "p==1.0@2.9.0" in capsys.readouterr().out
+
+
+# --- what the review list tells the reader --------------------------------------
+
+def listed(out: str) -> dict[str, list[str]]:
+    """The lines under each report of a list, by its cache key, in the order listed."""
+    reports: dict[str, list[str]] = {}
+    under = None
+    for line in out.splitlines():
+        if line.startswith("    "):
+            if under is not None:
+                under.append(line.strip())
+        elif line.startswith("  "):
+            under = reports.setdefault(line.split()[0], [])
+    return reports
+
+
+@pytest.mark.parametrize("flags", [(), ("--all",)])
+def test_each_listed_report_says_where_it_is(capsys, flags):
+    """The whole path, of a report that fails the gate and of one that does not."""
+    paths = {f"{name}==1.0@2.9.0": store(name, "1.0", finding_report(name, risk(severity)))
+             for name, severity in (("bad", "high"), ("mild", "low"))}
+    assert gr.main(["guarddog-review", *flags]) == 0
+    reports = listed(capsys.readouterr().out)
+    for key, path in paths.items():
+        assert any(str(path) in line for line in reports.get(key, [])), key
+
+
+@pytest.mark.parametrize("flags", [(), ("--all",)])
+def test_the_reports_that_fail_the_gate_are_listed_first(capsys, flags):
+    # By key, and so by filename, one that passes stands before each that fails.
+    for name, severity in (("a", "low"), ("b", "high"), ("c", "medium"), ("d", "high")):
+        store(name, "1.0", finding_report(name, risk(severity)))
+    assert gr.main(["guarddog-review", *flags]) == 0
+    order = [key.partition("==")[0] for key in listed(capsys.readouterr().out)]
+    assert len(order) == 4
+    assert set(order[:2]) == {"b", "d"}
+
+
+@pytest.mark.parametrize("flags, says", [((), "Awaiting review"), (("--all",), "All reports")])
+def test_the_list_says_which_reports_it_holds(capsys, flags, says):
+    store("p", "1.0", finding_report("p", risk("high")))
+    assert gr.main(["guarddog-review", *flags]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    first = [at for at, line in enumerate(lines) if line.startswith("  p==1.0@2.9.0")]
+    assert len(first) == 1
+    assert says in lines[first[0] - 1]
+
+
+@pytest.mark.parametrize("outcome", gr.OUTCOMES)
+def test_recording_a_review_says_what_was_recorded(capsys, outcome):
+    store("p", "1.0", finding_report("p", risk("high")))
+    assert gr.main(["guarddog-review", "--record", "p==1.0@2.9.0",
+                    "--outcome", outcome, "--note", "matched a docstring"]) == 0
+    confirmed = [line for line in capsys.readouterr().out.splitlines()
+                 if "p==1.0@2.9.0" in line]
+    assert len(confirmed) == 1
+    assert outcome in confirmed[0] and "matched a docstring" in confirmed[0]
