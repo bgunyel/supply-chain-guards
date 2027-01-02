@@ -42,7 +42,9 @@ A tree can name the same subtree any number of times, so a few small objects
 can expand until the disk is full. So a commit that lists too many files and
 folders, or whose files add up to too much, is refused before anything is
 written. The listing is judged as git prints it, since it too is as long as
-the expanded tree. The sizes are as listed: `.gitattributes` can make a file
+the expanded tree. A folder's name is printed again in every path under it, so
+the listing itself is limited, and only the start of a path is held while its
+length is counted. The sizes are as listed: `.gitattributes` can make a file
 larger as it is written, and what a server sends is limited only by time.
 """
 from __future__ import annotations
@@ -53,6 +55,7 @@ import selectors
 import shlex
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Iterable, Iterator
@@ -82,6 +85,13 @@ TOO_LARGE = "git-too-large"
 #: up to as listed: GuardDog's own limits for an archive it unpacks.
 _MAX_ENTRIES = 100_000
 _MAX_BYTES = 2 * 1024**3
+#: The most the first listing may be, in bytes. A folder's name has no limit of
+#: its own. No listing of `_MAX_ENTRIES` paths that can each be opened is half
+#: as long.
+_MAX_LISTING_BYTES = 1024**3
+#: As much of a record of that listing as is held: all that git says of an
+#: entry, and more of its path than a message shows.
+_KEPT = 256
 
 #: Folders in folders: more than any real project has, and few enough to
 #: remove again, which holds a file open for each.
@@ -329,14 +339,36 @@ def _is_lfs_pointer(head: bytes) -> bool:
     return False
 
 
-def _parsed(chunks: Iterable[bytes]) -> Iterator[tuple[list[bytes], bytes]]:
-    """(what is said of it, path) of each entry in what `ls-tree -z` prints."""
-    rest = b""
+def _parsed(chunks: Iterable[bytes],
+            kept: int = _KEPT) -> Iterator[tuple[list[bytes], bytes, int, int]]:
+    """(what is said of it, path, its length, its "/") of each entry in `ls-tree -z` output.
+
+    No more than `kept` bytes of a record are held, and the path given ends
+    there; its length and its "/" are those of the whole. A record is never
+    joined up again as it grows, which would cost the square of its length.
+    """
+    start, length, slashes = bytearray(), 0, 0
     for chunk in chunks:
-        *records, rest = (rest + chunk).split(b"\0")
-        for record in records:
-            about, _, path = record.partition(b"\t")
-            yield about.split(), path
+        for number, piece in enumerate(chunk.split(b"\0")):
+            if number:  # A NUL stood before this piece, so a record has ended.
+                about, _, path = bytes(start).partition(b"\t")
+                yield about.split(), path, length - len(about) - 1, slashes
+                start.clear()
+                length = slashes = 0
+            start += piece[:kept - len(start)]
+            length += len(piece)
+            slashes += piece.count(b"/")
+
+
+def _at_most(listing: Iterable[bytes], limit: int) -> Iterator[bytes]:
+    """The listing as it comes, refused once it is more than `limit` bytes."""
+    read = 0
+    for chunk in listing:
+        read += len(chunk)
+        if read > limit:
+            raise FetchError(TOO_LARGE, (
+                f"not scanned: git's listing of the commit is more than {limit:,} bytes"))
+        yield chunk
 
 
 def _entries(git: _Git, revision: str) -> Iterator[tuple[bytes, bytes, bytes]]:
@@ -348,7 +380,8 @@ def _entries(git: _Git, revision: str) -> Iterator[tuple[bytes, bytes, bytes]]:
     with tempfile.TemporaryFile() as listing:
         git.output("ls-tree", "-r", "-z", revision, stdout=listing)
         listing.seek(0)
-        for (mode, _, oid), path in _parsed(iter(lambda: listing.read(1 << 16), b"")):
+        chunks = iter(lambda: listing.read(1 << 16), b"")
+        for (mode, _, oid), path, _, _ in _parsed(chunks, sys.maxsize):  # whole paths
             yield mode, oid, path
 
 
@@ -357,10 +390,10 @@ def _shown(path: bytes) -> str:
     return printable(path[:60].decode("utf-8", errors="replace")) + "…" * (len(path) > 60)
 
 
-def _out_of_reach(path: bytes) -> FetchError:
+def _out_of_reach(path: bytes, length: int, folders: int) -> FetchError:
     return FetchError(OUT_OF_REACH, (
         f"not scanned: the scanner cannot reach {_shown(path)} "
-        f"(length {len(path)}, folders {path.count(b'/')})"))
+        f"(length {length}, folders {folders})"))
 
 
 def _refuse_before_writing(git: _Git, into: Path) -> None:
@@ -374,7 +407,8 @@ def _refuse_before_writing(git: _Git, into: Path) -> None:
     entries = size_listed = 0
     # -t lists the folders too: folders of folders can be any number with no file.
     with closing(git.stream("ls-tree", "-r", "-t", "-l", "-z", "FETCH_HEAD")) as listing:
-        for (_, kind, _, size), path in _parsed(listing):
+        records = _parsed(_at_most(listing, _MAX_LISTING_BYTES))
+        for (_, kind, _, size), path, length, folders in records:
             entries += 1
             if entries > _MAX_ENTRIES:
                 raise FetchError(TOO_LARGE, (
@@ -390,8 +424,8 @@ def _refuse_before_writing(git: _Git, into: Path) -> None:
                     raise FetchError(TOO_LARGE, (
                         "not scanned: the commit's files add up to more than "
                         f"{_MAX_BYTES:,} bytes as listed"))
-            if len(path) > room or path.count(b"/") > _MAX_DEPTH:
-                raise _out_of_reach(path)
+            if length > room or folders > _MAX_DEPTH:
+                raise _out_of_reach(path, length, folders)
 
 
 def _require_reached(into: Path, entries: list[tuple[bytes, bytes, bytes]]) -> None:
@@ -405,7 +439,7 @@ def _require_reached(into: Path, entries: list[tuple[bytes, bytes, bytes]]) -> N
     for _, _, path in entries:
         full = os.path.join(root, path)
         if full not in walked or not os.path.lexists(full):
-            raise _out_of_reach(path)
+            raise _out_of_reach(path, len(path), path.count(b"/"))
 
 
 def _tree(git: _Git, entries: list[tuple[bytes, bytes, bytes]]) -> tuple[list[str], list[str]]:

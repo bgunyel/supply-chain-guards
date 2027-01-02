@@ -442,7 +442,14 @@ to more than 2 GiB (2,147,483,648 bytes) as git lists them. A few git objects
 can name any number of files, so the listing is read as git prints it, and git
 is stopped at the first one too many. These are GuardDog's own limits for an
 archive it unpacks. Only the code sets them, so a real dependency over one
-stays blocked until the limit is raised there. They do not cover everything:
+stays blocked until the limit is raised there.
+
+A third limit is on the listing itself: 1 GiB (1,073,741,824 bytes). A folder's
+name is printed again in every path under it, so a few objects with long names
+make a listing of any length while staying within both limits above. 100,000
+paths that can each be opened are listed in less than half of it.
+
+The limits do not cover everything:
 
 - The sizes are as listed. `.gitattributes` can make a file far larger as it
   is written, so a checkout can take more than 2 GiB of disk.
@@ -502,7 +509,7 @@ it as `accepted unscanned`, not as clean.
 | `git-fetch-failed` | timeout, network, a commit the server does not have, anything else | no: run it again |
 | `git-scan-incomplete` | GuardDog ran out of time on the checkout, or failed, or the checkout could not be removed | no: run it again, with a longer `--scan-timeout` if need be |
 | `git-path-unreachable` | a path too long or too deep for the scanner | no |
-| `git-too-large` | a commit over 100,000 files and folders, or over 2 GiB as listed | no |
+| `git-too-large` | a commit over 100,000 files and folders, over 2 GiB as listed, or with a listing over 1 GiB | no |
 | `git-source-refused` | not https or ssh, or not a full commit hash | no |
 | `source-unidentified` | no hash in `uv.lock` for an archive or another index's file, no lock to say what a path is, a path the export cannot carry, or a registry entry that is neither PyPI's release nor another index's | no |
 | `line-not-understood` | not a line the gate understands | no |
@@ -633,13 +640,13 @@ files agree and the version is one step above the latest tag.
 
 ## How it is tested
 
-2705 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
+2720 tests, run against fake `guarddog`, `uv` and `osv-scanner` executables,
 and the real `git` fetching from repositories on the same machine, with no
 network beyond the machine and no access to the real cache. The 70 that depend
 on what uv does, when told to build nothing and when run in the private copy,
 run the real `uv`, with a cache and settings of their own. Those that tell which
 Python uv takes need two minor versions of Python on the machine, and are
-skipped, saying so, where there is one. A mutation check plants 1036
+skipped, saying so, where there is one. A mutation check plants 1054
 known defects in the code and the workflow, one at a time, and requires the
 tests to catch each one: to run, and to fail. Both run on every push to a
 `dev-NN` branch and every pull request into one or into main, and the gate
